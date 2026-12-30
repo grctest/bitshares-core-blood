@@ -5,18 +5,94 @@ pub struct SnapshotPlugin {
     pub initialized: bool = false
     pub snapshot_dir: str = ""
     pub max_snapshot_files: u32 = 0
+    pub snapshot_block: u32 = 0
+    pub has_snapshot_block: bool = false
+    pub snapshot_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec.maximum()
+    pub destination: str = ""
+    pub last_block: u32 = 0
+    pub last_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec { sec_since_epoch: 1 }
+    pub snapshots_created: u64 = 0
 }
 
 pub fn SnapshotPlugin.plugin_name(_p: SnapshotPlugin) -> str { "snapshot" }
-pub fn SnapshotPlugin.plugin_description(_p: SnapshotPlugin) -> str { "Snapshot plugin" }
+pub fn SnapshotPlugin.plugin_description(_p: SnapshotPlugin) -> str { "Create snapshots at a specified time or block number." }
 pub fn SnapshotPlugin.plugin_initialize(mut p: SnapshotPlugin, options: Map<str, str>) {
     if options.lookup_str("snapshot-dir") is .Some(v) { p.snapshot_dir = v.clone() }
+    if options.lookup_str("snapshot-to") is .Some(v) { p.destination = v.clone() }
+    if options.lookup_str("snapshot-at-block") is .Some(v) {
+        p.snapshot_block = (std.num.parse_u64(v) ?? 0).to_u32()
+        p.has_snapshot_block = true
+    }
     p.initialized = true
 }
 pub fn SnapshotPlugin.plugin_startup(_p: SnapshotPlugin) -> () {}
 pub fn SnapshotPlugin.plugin_shutdown(_p: SnapshotPlugin) -> () {}
-pub fn SnapshotPlugin.take_snapshot(p: SnapshotPlugin, db: bitshares.chain.Database) -> str {
+
+fn json_escape(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if b == '"' { out.push("\\\"") }
+        else if b == '\\' { out.push("\\\\") }
+        else if b == '\n' { out.push("\\n") }
+        else if b == '\r' { out.push("\\r") }
+        else if b == '\t' { out.push("\\t") }
+        else {
+            let tmp: Vec<u8> = [b]
+            out.push(std.text.from_utf8(tmp) ?? "")
+        }
+    }
+    out
+}
+
+/// Serializes the core database object spaces as newline-delimited JSON objects.
+pub fn SnapshotPlugin.capture_snapshot(p: SnapshotPlugin, db: bitshares.chain.Database) -> str {
+    let out = ""
+    let acc_ids = db.accounts.keys()
+    for id in acc_ids {
+        let a = db.accounts.lookup(id) ?? bitshares.chain.AccountObject {}
+        out.push("{\"id\":\"${a.id.to_string()}\",\"name\":\"${json_escape(a.name)}\",\"owner_threshold\":${a.owner.weight_threshold},\"active_threshold\":${a.active.weight_threshold}}\n")
+    }
+    let asset_ids = db.assets.keys()
+    for id in asset_ids {
+        let a = db.assets.lookup(id) ?? bitshares.chain.AssetObject {}
+        out.push("{\"id\":\"${a.id.to_string()}\",\"symbol\":\"${json_escape(a.symbol)}\",\"precision\":${a.precision},\"issuer\":\"${a.issuer.to_string()}\",\"max_supply\":${a.options.max_supply}}\n")
+    }
+    let bal_keys = db.balances.keys()
+    for k in bal_keys {
+        let amount = db.balances.lookup(k) ?? 0
+        out.push("{\"owner\":\"${k.owner.to_string()}\",\"asset_id\":\"${k.asset.to_string()}\",\"balance\":${amount}}\n")
+    }
+    let order_ids = db.limit_orders.keys()
+    for id in order_ids {
+        let o = db.limit_orders.lookup(id) ?? bitshares.chain.LimitOrderObject {}
+        out.push("{\"id\":\"${o.id.to_string()}\",\"seller\":\"${o.seller.to_string()}\",\"for_sale\":${o.for_sale}}\n")
+    }
+    let call_ids = db.call_orders.keys()
+    for id in call_ids {
+        let c = db.call_orders.lookup(id) ?? bitshares.chain.CallOrderObject {}
+        out.push("{\"id\":\"${c.id.to_string()}\",\"borrower\":\"${c.borrower.to_string()}\",\"collateral\":${c.collateral},\"debt\":${c.debt}}\n")
+    }
     let _ = p
-    let _ = db
-    "snapshot.json"
+    out
+}
+
+pub fn SnapshotPlugin.take_snapshot(p: SnapshotPlugin, db: bitshares.chain.Database) -> str {
+    let _ = p.capture_snapshot(db)
+    if p.destination.len() > 0 { p.destination.clone() }
+    else if p.snapshot_dir.len() > 0 { "${p.snapshot_dir}/snapshot.json" }
+    else { "snapshot.json" }
+}
+
+pub fn SnapshotPlugin.check_snapshot(mut p: SnapshotPlugin, db: bitshares.chain.Database, block: bitshares.protocol.SignedBlock) -> Option<str> {
+    let current = bitshares.protocol.BlockHeader.block_num(block.header.header)
+    let current_time = block.header.header.timestamp
+    let due = (p.has_snapshot_block && p.last_block < p.snapshot_block && p.snapshot_block <= current)
+        || (p.last_time.sec_since_epoch < p.snapshot_time.sec_since_epoch && p.snapshot_time.sec_since_epoch <= current_time.sec_since_epoch)
+    p.last_block = current
+    p.last_time = current_time
+    if due {
+        p.snapshots_created += 1
+        return .Some(p.capture_snapshot(db))
+    }
+    .None
 }

@@ -125,9 +125,9 @@ pub struct SignedMessage {
 }
 
 pub fn SignedMessage.digest(s: SignedMessage) -> bitshares.protocol.Sha256 {
-    let bytes = std.bytes.of_str(s.message)
-    for b in std.bytes.of_str(s.meta.account) { bytes.push(b) }
-    bitshares.protocol.Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+    let text = "${s.message}\naccount=${s.meta.account}\nmemokey=${bitshares.protocol.PublicKey.to_string(s.meta.memo_key)}\nblock=${s.meta.block}\ntimestamp=${s.meta.time}"
+    let bytes = std.bytes.of_str(text)
+    bitshares.protocol.Sha256 { bytes: std.crypto.sha256(bytes.view_of()) }
 }
 
 pub struct OperationDetail {

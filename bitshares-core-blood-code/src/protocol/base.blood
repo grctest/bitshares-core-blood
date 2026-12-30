@@ -1,9 +1,11 @@
 // Ported from graphene/protocol/base.hpp
 namespace bitshares.protocol
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct GenericOperationResult {
-    // Simplified fixed-size result; flat_set semantics are provided by helper functions.
+    pub new_objects: Vec<ObjectId> = []
+    pub updated_objects: Vec<ObjectId> = []
+    pub removed_objects: Vec<ObjectId> = []
 }
 
 pub struct GenericExchangeResult {

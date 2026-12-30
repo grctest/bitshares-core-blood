@@ -48,7 +48,7 @@ pub fn evaluate_restriction(op: Operation, r: Restriction) -> PredicateResult {
             }
             let mut_contains = false
             match r.argument {
-                .IdSet(ids) => {
+                .AccountIdSet(ids) => {
                     for id in ids { if id.number == field_id { mut_contains = true } }
                 },
                 .IntSet(vals) => {

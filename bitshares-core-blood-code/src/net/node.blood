@@ -1,6 +1,7 @@
 // Ported from graphene/net/node.hpp, node.cpp, peer_connection.cpp, peer_database.cpp,
-// stcp_socket.cpp, message_oriented_connection.cpp
+// stcp_socket.cpp and message_oriented_connection.cpp
 namespace bitshares.net
+
 
 pub struct PeerInfo {
     pub address: str = ""
@@ -15,6 +16,50 @@ pub struct NodeInfo {
     pub current_connections: Vec<PeerInfo> = []
     pub listening_port: u16 = 0
     pub node_id: str = ""
+    pub protocol_version: u32 = CORE_PROTOCOL_VERSION
+    pub chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub connection_count: u32 = 0
+}
+
+pub struct PeerConnection {
+    pub peer: PeerInfo = PeerInfo {}
+    pub connected: bool = false
+    pub last_block_number: u32 = 0
+    pub direction: str = "outbound"
+    pub handshake_complete: bool = false
+    pub remote_endpoint: str = ""
+    pub node_public_key: [u8; 33] = [0; 33]
+    pub remote_protocol_version: u32 = 0
+    pub firewall_state: u8 = 0
+    pub clock_offset: i64 = 0
+    pub round_trip_delay: u64 = 0
+    pub connection_started: u64 = 0
+    pub last_message_sent_time: u64 = 0
+    pub last_message_received_time: u64 = 0
+    pub messages_sent: u64 = 0
+    pub messages_received: u64 = 0
+    pub outbox: Vec<Message> = []
+    pub inventory_item_type: u32 = 0
+    pub inventory_hashes: Vec<ItemHash> = []
+}
+
+pub fn PeerConnection.connect(mut p: PeerConnection) { p.connected = true }
+pub fn PeerConnection.disconnect(mut p: PeerConnection) { p.connected = false; p.handshake_complete = false }
+pub fn PeerConnection.send_message(mut p: PeerConnection, m: Message) {
+    p.outbox.push(m.clone())
+    p.messages_sent += 1
+}
+pub fn PeerConnection.next_outgoing(mut p: PeerConnection) -> Option<Message> {
+    if p.outbox.len() == 0 { return .None }
+    let m = p.outbox[0].clone()
+    let rest: Vec<Message> = []
+    let i: u64 = 1
+    while i < p.outbox.len() { rest.push(p.outbox[i].clone()); i += 1 }
+    p.outbox = rest
+    .Some(m)
+}
+pub fn PeerConnection.receive_message(mut p: PeerConnection, m: Message) {
+    p.messages_received += 1
 }
 
 pub struct Node {
@@ -23,49 +68,449 @@ pub struct Node {
     pub node_id: str = ""
     pub block_production: bool = false
     pub database: bitshares.chain.Database = bitshares.chain.Database {}
+    pub chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub protocol_version: u32 = CORE_PROTOCOL_VERSION
+    pub user_agent: str = "BitShares"
+    pub node_public_key: [u8; 33] = [0; 33]
+    pub connections: Map<str, PeerConnection> = Map.new()
+    pub known_items: Map<ItemHash, Message> = Map.new()
+    pub received_messages: u64 = 0
+    pub sent_messages: u64 = 0
+    pub handshakes_completed: u64 = 0
+    pub transactions_received: u64 = 0
+    pub blocks_received: u64 = 0
+    pub listening: bool = false
 }
 
-pub fn Node.new() -> Node { Node {} }
-pub fn Node.get_info(n: Node) -> NodeInfo {
-    NodeInfo { current_connections: n.peers.clone(), listening_port: n.listening_port, node_id: n.node_id.clone() }
+pub fn Node.new() -> Node {
+    let db = bitshares.chain.Database.new()
+    let n = Node {}
+    n.database = db.clone()
+    n.chain_id = db.chain_property.chain_id
+    n.node_id = "bitshares-blood-node".clone()
+    n
 }
-pub fn Node.add_node(mut n: Node, address: str) { n.peers.push(PeerInfo { address: address.clone() }) }
+
+pub fn Node.new_with_database(db: bitshares.chain.Database) -> Node {
+    let n = Node {}
+    n.database = db.clone()
+    n.chain_id = db.chain_property.chain_id
+    n.node_id = "bitshares-blood-node".clone()
+    n
+}
+
+pub fn Node.get_info(n: Node) -> NodeInfo {
+    let connected: Vec<PeerInfo> = []
+    let addrs = n.connections.keys()
+    for a in addrs {
+        let c = n.connections.lookup(a) ?? PeerConnection {}
+        if c.connected { connected.push(c.peer.clone()) }
+    }
+    if connected.len() == 0 {
+        NodeInfo { current_connections: n.peers.clone(), listening_port: n.listening_port, node_id: n.node_id.clone(), protocol_version: n.protocol_version, chain_id: n.chain_id, connection_count: n.peers.len().to_u32() }
+    } else {
+        NodeInfo { current_connections: connected, listening_port: n.listening_port, node_id: n.node_id.clone(), protocol_version: n.protocol_version, chain_id: n.chain_id, connection_count: connected.len().to_u32() }
+    }
+}
+
+pub fn Node.listen(mut n: Node, port: u16) { n.listening_port = port; n.listening = true }
+pub fn Node.is_listening(n: Node) -> bool { n.listening }
+
+pub fn Node.add_node(mut n: Node, address: str) {
+    let found = false
+    for p in n.peers { if p.address == address { found = true } }
+    if !found {
+        let pi = PeerInfo {}
+        pi.address = address.clone()
+        n.peers.push(pi)
+    }
+}
+
 pub fn Node.remove_node(mut n: Node, address: str) {
     let kept: Vec<PeerInfo> = []
     for p in n.peers { if p.address != address { kept.push(p.clone()) } }
     n.peers = kept
+    let _ = n.connections.remove(address)
 }
-pub fn Node.broadcast_transaction(mut n: Node, trx: bitshares.protocol.SignedTransaction) {
-    let _ = n
-    let _ = trx
-}
-pub fn Node.broadcast_block(mut n: Node, block: bitshares.protocol.SignedBlock) { let _ = n; let _ = block }
-pub fn Node.sync_from(n: Node, database: bitshares.chain.Database) -> () { let _ = n; let _ = database }
 
-pub struct PeerConnection {
-    pub peer: PeerInfo = PeerInfo {}
-    pub connected: bool = false
-    pub last_block_number: u32 = 0
+fn queue_for_peer(mut n: Node, address: str, m: Message) {
+    if n.connections.lookup(address) is .Some(conn) {
+        let c = conn
+        c.send_message(m)
+        n.connections.insert(address.clone(), c)
+        n.sent_messages += 1
+    }
 }
-pub fn PeerConnection.connect(mut p: PeerConnection) { p.connected = true }
-pub fn PeerConnection.disconnect(mut p: PeerConnection) { p.connected = false }
+
+pub fn Node.connection(n: Node, address: str) -> Option<PeerConnection> {
+    n.connections.lookup(address)
+}
+
+pub fn Node.connect_to_peer(mut n: Node, address: str) -> PeerConnection {
+    if n.connections.lookup(address) is .None {
+        let c = PeerConnection {}
+        c.peer = PeerInfo { address: address.clone() }
+        c.remote_endpoint = address.clone()
+        c.direction = "outbound".clone()
+        c.connection_started = n.database.head_block_time().sec_since_epoch.to_u64()
+        c.connect()
+        n.connections.insert(address.clone(), c)
+    }
+    let found = false
+    for p in n.peers { if p.address == address { found = true } }
+    if !found { n.add_node(address.clone()) }
+    let hello = HelloMessage {}
+    hello.user_agent = n.user_agent.clone()
+    hello.core_protocol_version = n.protocol_version
+    hello.inbound_port = n.listening_port
+    hello.outbound_port = n.listening_port
+    hello.node_public_key = n.node_public_key
+    hello.chain_id = n.chain_id
+    let payload = encode_hello_message(hello)
+    queue_for_peer(mut n, address.clone(), build_message(HELLO_MESSAGE_TYPE, payload.view_of()))
+    n.connections.lookup(address) ?? PeerConnection {}
+}
+
+pub fn Node.disconnect_from_peer(mut n: Node, address: str) {
+    if n.connections.lookup(address) is .Some(conn) {
+        let c = conn
+        c.disconnect()
+        n.connections.insert(address.clone(), c)
+    }
+}
+
+fn send_broadcast(mut n: Node, m: Message) {
+    let addrs = n.connections.keys()
+    for a in addrs {
+        let c = n.connections.lookup(a) ?? PeerConnection {}
+        if c.connected {
+            queue_for_peer(mut n, a, m.clone())
+        }
+    }
+}
+
+pub fn Node.broadcast_transaction(mut n: Node, trx: bitshares.protocol.SignedTransaction) {
+    let ptx = bitshares.protocol.ProcessedTransaction {}
+    ptx.transaction = trx.transaction.clone()
+    ptx.signatures = trx.signatures.clone()
+    let tm = TrxMessage { trx: ptx }
+    let payload = encode_trx_message(tm)
+    let m = build_message(TRX_MESSAGE_TYPE, payload.view_of())
+    let id = bitshares.protocol.Transaction.id(trx.transaction)
+    let ih = ItemHash { bytes: id.bytes }
+    n.known_items.insert(ih, m.clone())
+    send_broadcast(mut n, m)
+}
+
+pub fn Node.broadcast_block(mut n: Node, block: bitshares.protocol.SignedBlock) {
+    let bm = BlockMessage { block: block.clone(), block_id: bitshares.protocol.SignedBlockHeader.id(block.header) }
+    let payload = encode_block_message(bm)
+    let m = build_message(BLOCK_MESSAGE_TYPE, payload.view_of())
+    let ih = ItemHash { bytes: bm.block_id.bytes }
+    n.known_items.insert(ih, m.clone())
+    send_broadcast(mut n, m)
+}
+
+pub fn Node.sync_from(mut n: Node, database: bitshares.chain.Database) {
+    n.database = database.clone()
+    n.chain_id = database.chain_property.chain_id
+}
+
+pub fn Node.handle_message(mut n: Node, address: str, m: Message) -> Vec<Message> {
+    n.received_messages += 1
+    let responses: Vec<Message> = []
+    if n.connections.lookup(address) is .Some(conn) {
+        let c = conn
+        c.messages_received += 1
+        c.last_message_received_time = n.database.head_block_time().sec_since_epoch.to_u64()
+        n.connections.insert(address.clone(), c)
+    }
+    let mt = m.header.msg_type
+    if mt == HELLO_MESSAGE_TYPE {
+        let hello = try { decode_hello_message(m.data.view_of())? } catch { _ => return responses }
+        if hello.core_protocol_version != CORE_PROTOCOL_VERSION {
+            let rej = ConnectionRejectedMessage {}
+            rej.reason = "client_too_old".clone()
+            rej.user_agent = n.user_agent.clone()
+            rej.core_protocol_version = n.protocol_version
+            rej.chain_id = n.chain_id
+            let payload = encode_connection_rejected_message(rej)
+            responses.push(build_message(CONNECTION_REJECTED_MESSAGE_TYPE, payload.view_of()))
+            return responses
+        }
+        if hello.chain_id != n.chain_id {
+            let rej = ConnectionRejectedMessage {}
+            rej.reason = "different_chain".clone()
+            rej.user_agent = n.user_agent.clone()
+            rej.core_protocol_version = n.protocol_version
+            rej.chain_id = n.chain_id
+            let payload = encode_connection_rejected_message(rej)
+            responses.push(build_message(CONNECTION_REJECTED_MESSAGE_TYPE, payload.view_of()))
+            return responses
+        }
+        if n.connections.lookup(address) is .Some(conn) {
+            let c = conn
+            c.connected = true
+            c.handshake_complete = true
+            c.peer.user_agent = hello.user_agent.clone()
+            c.peer.version = hello.core_protocol_version
+            c.node_public_key = hello.node_public_key
+            c.remote_protocol_version = hello.core_protocol_version
+            n.connections.insert(address.clone(), c)
+        }
+        n.handshakes_completed += 1
+        let accepted = encode_connection_accepted_message(ConnectionAcceptedMessage {})
+        responses.push(build_message(CONNECTION_ACCEPTED_MESSAGE_TYPE, accepted.view_of()))
+    } else if mt == CONNECTION_ACCEPTED_MESSAGE_TYPE {
+        if n.connections.lookup(address) is .Some(conn) {
+            let c = conn
+            c.connected = true
+            c.handshake_complete = true
+            n.connections.insert(address.clone(), c)
+        }
+    } else if mt == CONNECTION_REJECTED_MESSAGE_TYPE {
+        let rej = try { decode_connection_rejected_message(m.data.view_of())? } catch { _ => ConnectionRejectedMessage {} }
+        if n.connections.lookup(address) is .Some(conn) {
+            let c = conn
+            c.connected = false
+            c.handshake_complete = false
+            c.peer.user_agent = rej.reason.clone()
+            n.connections.insert(address.clone(), c)
+        }
+    } else if mt == TRX_MESSAGE_TYPE {
+        let tm = try { decode_trx_message(m.data.view_of())? } catch { _ => return responses }
+        n.transactions_received += 1
+        let id = bitshares.protocol.Transaction.id(tm.trx.transaction)
+        let ih = ItemHash { bytes: id.bytes }
+        n.known_items.insert(ih, m.clone())
+        let _ = try { n.database.apply_transaction(tm.trx.transaction.clone(), true)? } catch { _ => bitshares.protocol.ProcessedTransaction {} }
+        // Relay to other connected peers.
+        let addrs = n.connections.keys()
+        for a in addrs {
+            if a == address { continue }
+            let c = n.connections.lookup(a) ?? PeerConnection {}
+            if c.connected { queue_for_peer(mut n, a, m.clone()) }
+        }
+    } else if mt == BLOCK_MESSAGE_TYPE {
+        let bm = try { decode_block_message(m.data.view_of())? } catch { _ => return responses }
+        n.blocks_received += 1
+        let ih = ItemHash { bytes: bm.block_id.bytes }
+        n.known_items.insert(ih, m.clone())
+        if bitshares.protocol.BlockHeader.block_num(bm.block.header.header) == n.database.head_block_num() + 1 {
+            let _ = try { n.database.apply_block(bm.block.clone())? } catch { _ => () }
+        }
+        if n.connections.lookup(address) is .Some(conn) {
+            let c = conn
+            c.last_block_number = bitshares.protocol.BlockHeader.block_num(bm.block.header.header)
+            n.connections.insert(address.clone(), c)
+        }
+    } else if mt == ITEM_IDS_INVENTORY_MESSAGE_TYPE || mt == BLOCKCHAIN_ITEM_IDS_INVENTORY_MESSAGE_TYPE {
+        let inv = try {
+            if mt == ITEM_IDS_INVENTORY_MESSAGE_TYPE {
+                let x = decode_item_ids_inventory_message(m.data.view_of())?
+                (x.item_type, x.item_hashes_available)
+            } else {
+                let x = decode_blockchain_item_ids_inventory_message(m.data.view_of())?
+                (x.item_type, x.item_hashes_available)
+            }
+        } catch { _ => return responses }
+        if n.connections.lookup(address) is .Some(conn) {
+            let c = conn
+            c.inventory_item_type = inv.0
+            // Keep a bounded number of inventory hashes per peer.
+            let kept: Vec<ItemHash> = []
+            let i: u64 = 0
+            while i < inv.1.len() && i < 1000 { kept.push(inv.1[i]); i += 1 }
+            c.inventory_hashes = kept
+            n.connections.insert(address.clone(), c)
+        }
+    } else if mt == FETCH_BLOCKCHAIN_ITEM_IDS_MESSAGE_TYPE {
+        let req = try { decode_fetch_blockchain_item_ids_message(m.data.view_of())? } catch { _ => return responses }
+        let inv = BlockchainItemIdsInventoryMessage {}
+        inv.total_remaining_item_count = 0
+        inv.item_type = req.item_type
+        if req.item_type == BLOCK_MESSAGE_TYPE {
+            // Advertise current head block id.
+            let hid = n.database.dynamic_global_property.head_block_id
+            let h = ItemHash { bytes: hid.bytes }
+            inv.item_hashes_available.push(h)
+        }
+        let payload = encode_blockchain_item_ids_inventory_message(inv)
+        responses.push(build_message(BLOCKCHAIN_ITEM_IDS_INVENTORY_MESSAGE_TYPE, payload.view_of()))
+    } else if mt == FETCH_ITEMS_MESSAGE_TYPE {
+        let req = try { decode_fetch_items_message(m.data.view_of())? } catch { _ => return responses }
+        for h in req.items_to_fetch {
+            match n.known_items.lookup(h) {
+                .Some(item_msg) => responses.push(item_msg),
+                .None => {
+                    let na = ItemNotAvailableMessage { requested_item: ItemId { item_type: req.item_type, item_hash: h } }
+                    let payload = encode_item_not_available_message(na)
+                    responses.push(build_message(ITEM_NOT_AVAILABLE_MESSAGE_TYPE, payload.view_of()))
+                },
+            }
+        }
+    } else if mt == ADDRESS_REQUEST_MESSAGE_TYPE {
+        let am = AddressMessage {}
+        for p in n.peers { if peer_address_is_valid(p.address) { am.addresses.push(p.address.clone()) } }
+        let payload = encode_address_message(am)
+        responses.push(build_message(ADDRESS_MESSAGE_TYPE, payload.view_of()))
+    } else if mt == ADDRESS_MESSAGE_TYPE {
+        let am = try { decode_address_message(m.data.view_of())? } catch { _ => return responses }
+        for a in am.addresses {
+            if peer_address_is_valid(a) { n.add_node(a) }
+        }
+    } else if mt == CLOSING_CONNECTION_MESSAGE_TYPE {
+        if n.connections.lookup(address) is .Some(conn) {
+            let c = conn
+            c.connected = false
+            c.handshake_complete = false
+            n.connections.insert(address.clone(), c)
+        }
+    } else if mt == CURRENT_TIME_REQUEST_MESSAGE_TYPE {
+        let now = n.database.head_block_time().sec_since_epoch.to_u64()
+        let reply = CurrentTimeReplyMessage { request_sent_time: now, reply_sent_time: now }
+        let payload = encode_current_time_reply_message(reply)
+        responses.push(build_message(CURRENT_TIME_REPLY_MESSAGE_TYPE, payload.view_of()))
+    } else if mt == CHECK_FIREWALL_MESSAGE_TYPE {
+        let req = try { decode_check_firewall_message(m.data.view_of())? } catch { _ => return responses }
+        let reply = CheckFirewallReplyMessage { token: req.token.clone() }
+        let payload = encode_check_firewall_reply_message(reply)
+        responses.push(build_message(CHECK_FIREWALL_REPLY_MESSAGE_TYPE, payload.view_of()))
+    } else if mt == GET_CURRENT_CONNECTIONS_REQUEST_MESSAGE_TYPE {
+        let reply = GetCurrentConnectionsReplyMessage {}
+        let addrs = n.connections.keys()
+        for a in addrs {
+            let c = n.connections.lookup(a) ?? PeerConnection {}
+            if c.connected { reply.current_connections.push(a.clone()) }
+        }
+        let payload = encode_get_current_connections_reply_message(reply)
+        responses.push(build_message(GET_CURRENT_CONNECTIONS_REPLY_MESSAGE_TYPE, payload.view_of()))
+    }
+    responses
+}
+
+pub fn Node.deliver_incoming(mut n: Node, address: str, bytes: [u8]) -> Vec<Message> {
+    let msg = try { Message.from_bytes(bytes)? } catch { _ => return [] }
+    let responses = n.handle_message(address.clone(), msg)
+    for r in responses {
+        queue_for_peer(mut n, address.clone(), r.clone())
+    }
+    responses
+}
+
+pub fn Node.send_message(mut n: Node, address: str, m: Message) -> bool {
+    if n.connections.lookup(address) is .None { return false }
+    queue_for_peer(mut n, address, m)
+    true
+}
+
+pub fn Node.send_core_message(mut n: Node, address: str, msg_type: u32, payload: [u8]) -> bool {
+    n.send_message(address, build_message(msg_type, payload))
+}
+
+pub fn Node.register_item(mut n: Node, hash: ItemHash, msg: Message) {
+    n.known_items.insert(hash, msg.clone())
+}
 
 pub struct PeerDatabase {
     pub known_peers: Map<str, PeerInfo> = Map.new()
+    pub banned_peers: Map<str, bool> = Map.new()
+    pub max_known_peers: u64 = 1000
 }
+
 pub fn PeerDatabase.new() -> PeerDatabase { PeerDatabase {} }
 pub fn PeerDatabase.add(mut db: PeerDatabase, p: PeerInfo) { db.known_peers.insert(p.address.clone(), p.clone()) }
 pub fn PeerDatabase.remove(mut db: PeerDatabase, address: str) { let _ = db.known_peers.remove(address) }
 pub fn PeerDatabase.size(db: PeerDatabase) -> u64 { db.known_peers.len() }
-
-pub struct StcpSocket {
-    pub local_port: u16 = 0
-    pub remote_address: str = ""
-    pub open: bool = false
+pub fn PeerDatabase.find(db: PeerDatabase, address: str) -> Option<PeerInfo> { db.known_peers.lookup(address) }
+pub fn PeerDatabase.update(mut db: PeerDatabase, p: PeerInfo) {
+    if db.known_peers.lookup(p.address) is .Some(old) {
+        let merged = old
+        if p.user_agent.len() > 0 { merged.user_agent = p.user_agent.clone() }
+        if p.version > 0 { merged.version = p.version }
+        if p.last_seen > 0 { merged.last_seen = p.last_seen }
+        if p.latency > 0 { merged.latency = p.latency }
+        db.known_peers.insert(p.address.clone(), merged)
+    } else {
+        db.known_peers.insert(p.address.clone(), p.clone())
+    }
 }
+pub fn PeerDatabase.ban(mut db: PeerDatabase, address: str) { db.banned_peers.insert(address.clone(), true) }
+pub fn PeerDatabase.unban(mut db: PeerDatabase, address: str) { let _ = db.banned_peers.remove(address) }
+pub fn PeerDatabase.is_banned(db: PeerDatabase, address: str) -> bool { db.banned_peers.lookup(address) ?? false }
+pub fn PeerDatabase.get_known_peers(db: PeerDatabase) -> Vec<PeerInfo> {
+    let out: Vec<PeerInfo> = []
+    let keys = db.known_peers.keys()
+    for k in keys {
+        if !db.is_banned(k) {
+            out.push(db.known_peers.lookup(k) ?? PeerInfo {})
+        }
+    }
+    out
+}
+pub fn PeerDatabase.clear(mut db: PeerDatabase) {
+    db.known_peers = Map.new()
+    db.banned_peers = Map.new()
+}
+
 pub struct MessageOrientedConnection {
     pub socket: StcpSocket = StcpSocket {}
     pub messages_sent: u64 = 0
     pub messages_received: u64 = 0
+    pub bytes_sent: u64 = 0
+    pub bytes_received: u64 = 0
+    pub send_queue: Vec<Message> = []
+    pub recv_buffer: Vec<u8> = []
+    pub connected_time: u64 = 0
+    pub last_message_sent_time: u64 = 0
+    pub last_message_received_time: u64 = 0
+    pub shared_secret: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
 }
-pub fn MessageOrientedConnection.send_message(mut c: MessageOrientedConnection, m: Message) { c.messages_sent += 1; let _ = m }
+
+pub fn MessageOrientedConnection.new() -> MessageOrientedConnection { MessageOrientedConnection {} }
+pub fn MessageOrientedConnection.connect_to(mut c: MessageOrientedConnection, remote_endpoint: str) {
+    c.socket.connect_to(remote_endpoint)
+}
+pub fn MessageOrientedConnection.bind(mut c: MessageOrientedConnection, local_port: u16) { c.socket.bind(local_port) }
+pub fn MessageOrientedConnection.accept(mut c: MessageOrientedConnection) { c.socket.accept() }
+pub fn MessageOrientedConnection.close(mut c: MessageOrientedConnection) { c.socket.close() }
+pub fn MessageOrientedConnection.is_connected(c: MessageOrientedConnection) -> bool { c.socket.open }
+
+pub fn MessageOrientedConnection.send_message(mut c: MessageOrientedConnection, m: Message) {
+    if !c.socket.open { return }
+    let frame = m.to_bytes()
+    let _ = c.socket.send_raw(frame.view_of())
+    c.messages_sent += 1
+    c.bytes_sent += frame.len()
+    c.send_queue.push(m.clone())
+}
+
+pub fn MessageOrientedConnection.receive_bytes(mut c: MessageOrientedConnection, data: [u8]) {
+    for b in data { c.recv_buffer.push(b) }
+    c.bytes_received += data.len()
+}
+
+pub fn MessageOrientedConnection.try_read_message(mut c: MessageOrientedConnection) -> Option<Message> {
+    if c.recv_buffer.len() < 8 { return .None }
+    let header_bytes: Vec<u8> = []
+    let h: u64 = 0
+    while h < 8 { header_bytes.push(c.recv_buffer[h]); h += 1 }
+    let hdr = try { MessageHeader.from_bytes(header_bytes.view_of())? } catch { _ => return .None }
+    if hdr.size > MAX_MESSAGE_SIZE { return .None }
+    let total = 8 + hdr.size.to_u64()
+    if c.recv_buffer.len() < total { return .None }
+    let frame: Vec<u8> = []
+    let i: u64 = 0
+    while i < total { frame.push(c.recv_buffer[i]); i += 1 }
+    let rest: Vec<u8> = []
+    let j: u64 = total
+    while j < c.recv_buffer.len() { rest.push(c.recv_buffer[j]); j += 1 }
+    c.recv_buffer = rest
+    let msg = try { Message.from_bytes(frame.view_of())? } catch { _ => return .None }
+    c.messages_received += 1
+    .Some(msg)
+}
+
+pub fn MessageOrientedConnection.total_bytes_sent(c: MessageOrientedConnection) -> u64 { c.bytes_sent }
+pub fn MessageOrientedConnection.total_bytes_received(c: MessageOrientedConnection) -> u64 { c.bytes_received }
+pub fn MessageOrientedConnection.get_shared_secret(c: MessageOrientedConnection) -> bitshares.protocol.Sha256 { c.shared_secret }

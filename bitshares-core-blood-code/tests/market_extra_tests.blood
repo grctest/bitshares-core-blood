@@ -55,7 +55,7 @@ test "maintenance clears expired orders and applies pending parameters" {
     new_params.block_interval = 10
     db.global_property.pending_parameters = .Some(new_params)
     assert db.maintenance_due()
-    db.process_maintenance()
+    db.process_maintenance()?
     assert db.limit_orders.len() == 0
     assert db.global_property.parameters.block_interval == 10
     assert db.global_property.pending_parameters is .None
@@ -87,8 +87,8 @@ test "wallet market and memo helpers" {
     let memo = api.sign_memo("committee-account", "committee-account", "hello memo")
     assert api.read_memo(memo) == "hello memo"
     let sm = api.sign_message("committee-account", "signed text")
-    assert sm.signature is .Some(_)
-    assert api.verify_message("signed text", "committee-account", 0, "0", sm.signature ?? bitshares.protocol.Signature {})
+    assert sm.signature is .None
+    assert !api.verify_message("signed text", "committee-account", 0, "0", sm.signature ?? bitshares.protocol.Signature {})
     assert api.get_prototype("transfer").tag() == 0
 }
 

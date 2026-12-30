@@ -344,13 +344,21 @@ pub fn operation_get_required_authorities(op: Operation, ignore_custom_operation
         },
         _ => (),
     }
-    // Owner supersedes active for the same account; DEDUP simple linear scan.
+    // Owner supersedes active, and both sets are flat_sets (deduplicated).
+    let owner2: Vec<ObjectId> = []
+    for o in r.owner {
+        let found = false
+        for x in owner2 { if x == o { found = true } }
+        if !found { owner2.push(o) }
+    }
     let active2: Vec<ObjectId> = []
     for a in r.active {
         let found = false
-        for o in r.owner { if o == a { found = true } }
+        for o in owner2 { if o == a { found = true } }
+        for x in active2 { if x == a { found = true } }
         if !found { active2.push(a) }
     }
+    r.owner = owner2
     r.active = active2
     r
 }

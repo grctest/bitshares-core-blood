@@ -2,7 +2,10 @@
 namespace bitshares.app
 
 pub fn DatabaseApi.get_market_history(api: DatabaseApi, a: str, b: str, bucket_seconds: u32, start: bitshares.protocol.TimePointSec, end: bitshares.protocol.TimePointSec) -> Vec<bitshares.market_history.BucketObject> {
-    []
+    let aid = resolve_asset_id(api, a)
+    let bid = resolve_asset_id(api, b)
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    bitshares.market_history.MarketHistoryPlugin.get_market_history(api.db, plugin, aid, bid, bucket_seconds, start, end)
 }
 
 pub fn DatabaseApi.get_market_history_buckets(api: DatabaseApi) -> Vec<u32> {
@@ -11,11 +14,68 @@ pub fn DatabaseApi.get_market_history_buckets(api: DatabaseApi) -> Vec<u32> {
 }
 
 pub fn DatabaseApi.get_ticker(api: DatabaseApi, base: str, quote: str) -> MarketTicker {
-    MarketTicker {}
+    let ticker = MarketTicker {}
+    let base_id = resolve_asset_id(api, base)
+    let quote_id = resolve_asset_id(api, quote)
+    let base_asset = api.db.assets.lookup(base_id) ?? bitshares.chain.AssetObject {}
+    let quote_asset = api.db.assets.lookup(quote_id) ?? bitshares.chain.AssetObject {}
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    let t = bitshares.market_history.MarketHistoryPlugin.get_ticker(api.db, plugin, base_id, quote_id)
+    ticker.time = api.db.head_block_time()
+    ticker.base = base_asset.symbol.clone()
+    ticker.quote = quote_asset.symbol.clone()
+    let swapped = base_id > quote_id
+    let latest = if swapped { bitshares.protocol.Price.invert(t.latest) } else { t.latest }
+    let lowest_ask = if swapped { bitshares.protocol.Price.invert(t.lowest_ask) } else { t.lowest_ask }
+    let highest_bid = if swapped { bitshares.protocol.Price.invert(t.highest_bid) } else { t.highest_bid }
+    if latest.base.amount > 0 && latest.quote.amount > 0 {
+        ticker.latest = bitshares.app.price_to_string(latest, base_asset.precision, quote_asset.precision)
+    }
+    if lowest_ask.base.amount > 0 && lowest_ask.quote.amount > 0 {
+        ticker.lowest_ask = bitshares.app.price_to_string(lowest_ask, base_asset.precision, quote_asset.precision)
+    }
+    if highest_bid.base.amount > 0 && highest_bid.quote.amount > 0 {
+        ticker.highest_bid = bitshares.app.price_to_string(highest_bid, base_asset.precision, quote_asset.precision)
+    }
+    if swapped {
+        ticker.base_volume = quote_asset.amount_to_string(t.quote_volume)
+        ticker.quote_volume = base_asset.amount_to_string(t.base_volume)
+    } else {
+        ticker.base_volume = base_asset.amount_to_string(t.base_volume)
+        ticker.quote_volume = quote_asset.amount_to_string(t.quote_volume)
+    }
+    ticker.percent_change = "0"
+    ticker
 }
 
 pub fn DatabaseApi.get_trade_history(api: DatabaseApi, a: str, b: str, start: bitshares.protocol.TimePointSec, stop: bitshares.protocol.TimePointSec, limit: u32) -> Vec<MarketTrade> {
-    []
+    let aid = resolve_asset_id(api, a)
+    let bid = resolve_asset_id(api, b)
+    let base_asset = api.db.assets.lookup(aid) ?? bitshares.chain.AssetObject {}
+    let quote_asset = api.db.assets.lookup(bid) ?? bitshares.chain.AssetObject {}
+    let records = bitshares.market_history.collect_market_trades(api.db, aid, bid, start, stop, limit)
+    let out: Vec<MarketTrade> = []
+    for rec in records {
+        let tr = MarketTrade {}
+        tr.sequence = -rec.sequence
+        tr.date = rec.time
+        tr.price = bitshares.app.price_to_string_assets(rec.op.fill_price, base_asset, quote_asset)
+        if base_asset.id == rec.op.receives.asset_id {
+            tr.amount = quote_asset.amount_to_string(rec.op.pays.amount)
+            tr.value = base_asset.amount_to_string(rec.op.receives.amount)
+        } else {
+            tr.amount = quote_asset.amount_to_string(rec.op.receives.amount)
+            tr.value = base_asset.amount_to_string(rec.op.pays.amount)
+        }
+        if rec.op.is_maker {
+            tr.side1_account_id = rec.op.account_id
+            if rec.op.receives.asset_id == base_asset.id { tr.trade_type = "sell" } else { tr.trade_type = "buy" }
+        } else {
+            tr.side2_account_id = rec.op.account_id
+        }
+        out.push(tr)
+    }
+    out
 }
 
 pub fn DatabaseApi.get_liquidity_pools(api: DatabaseApi, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<ExtendedLiquidityPoolObject> {
@@ -25,7 +85,10 @@ pub fn DatabaseApi.get_liquidity_pools(api: DatabaseApi, start: bitshares.protoc
     for id in ids {
         if id >= start {
             let pool = api.db.liquidity_pools.lookup(id) ?? bitshares.chain.LiquidityPoolObject {}
-            out.push(ExtendedLiquidityPoolObject { pool: pool })
+            let item = ExtendedLiquidityPoolObject {}
+            item.pool = pool.clone()
+            item.statistics = .Some(bitshares.market_history.compute_liquidity_pool_ticker(api.db, id))
+            out.push(item)
             if out.len() >= limit.to_u64() { break }
         }
     }
@@ -42,3 +105,4 @@ pub fn DatabaseApi.get_objects_by_id(api: DatabaseApi, id: bitshares.protocol.Ob
     match api.db.tickets.lookup(id) { .Some(_) => return true, .None => () }
     false
 }
+

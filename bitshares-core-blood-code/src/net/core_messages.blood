@@ -79,13 +79,7 @@ pub struct HelloMessage {
     pub chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
 }
 
-pub struct ConnectionAcceptedMessage {
-    pub inbound_address: u32 = 0
-    pub inbound_port: u16 = 0
-    pub outbound_port: u16 = 0
-    pub node_public_key: [u8; 33] = [0; 33]
-    pub signed_shared_secret: [u8; 65] = [0; 65]
-}
+pub struct ConnectionAcceptedMessage {}
 
 pub struct ConnectionRejectedMessage {
     pub reason: str = ""
@@ -98,8 +92,273 @@ pub struct AddressRequestMessage {}
 pub struct AddressMessage { pub addresses: Vec<str> = [] }
 pub struct ClosingConnectionMessage { pub reason: str = "" }
 pub struct CurrentTimeRequestMessage {}
-pub struct CurrentTimeReplyMessage { pub request_sent_time: u64 = 0, pub reply_sent_time: u64 = 0 }
+pub struct CurrentTimeReplyMessage {
+    pub request_sent_time: u64 = 0
+    pub reply_sent_time: u64 = 0
+}
 pub struct CheckFirewallMessage { pub token: str = "" }
 pub struct CheckFirewallReplyMessage { pub token: str = "" }
 pub struct GetCurrentConnectionsRequestMessage {}
 pub struct GetCurrentConnectionsReplyMessage { pub current_connections: Vec<str> = [] }
+
+// ---- fc wire codecs for all P2P core messages ----
+fn write_item_hash(mut w: bitshares.protocol.Writer, h: ItemHash) { w.write_fixed(h.bytes) }
+
+fn read_item_hash(mut r: bitshares.protocol.Reader) -> ItemHash fails { std.Malformed } {
+    ItemHash { bytes: r.read_fixed20()? }
+}
+
+fn write_item_hash_vec(mut w: bitshares.protocol.Writer, hs: Vec<ItemHash>) {
+    w.write_varint(hs.len())
+    for h in hs { write_item_hash(mut w, h) }
+}
+
+fn read_item_hash_vec(mut r: bitshares.protocol.Reader) -> Vec<ItemHash> fails { std.Malformed } {
+    let out: Vec<ItemHash> = []
+    let n = r.read_varint()?
+    let i: u64 = 0
+    while i < n { out.push(read_item_hash(mut r)?); i += 1 }
+    out
+}
+
+pub fn encode_trx_message(m: TrxMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_transaction(m.trx.transaction)
+    w.write_varint(m.trx.signatures.len())
+    for sig in m.trx.signatures { w.write_signature(sig) }
+    w.finish()
+}
+
+pub fn decode_trx_message(data: [u8]) -> TrxMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let p = bitshares.protocol.ProcessedTransaction {}
+    p.transaction = r.read_transaction()?
+    let sc = r.read_varint()?
+    let i: u64 = 0
+    while i < sc { p.signatures.push(r.read_signature()?); i += 1 }
+    TrxMessage { trx: p }
+}
+
+pub fn encode_block_message(m: BlockMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_signed_block(m.block)
+    w.write_ripemd160(m.block_id)
+    w.finish()
+}
+
+pub fn decode_block_message(data: [u8]) -> BlockMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let b = r.read_signed_block()?
+    let id = r.read_ripemd160()?
+    BlockMessage { block: b, block_id: id }
+}
+
+pub fn encode_item_ids_inventory_message(m: ItemIdsInventoryMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_u32(m.item_type)
+    write_item_hash_vec(mut w, m.item_hashes_available)
+    w.finish()
+}
+
+pub fn decode_item_ids_inventory_message(data: [u8]) -> ItemIdsInventoryMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let t = r.read_u32()?
+    let hs = read_item_hash_vec(mut r)?
+    ItemIdsInventoryMessage { item_type: t, item_hashes_available: hs }
+}
+
+pub fn encode_blockchain_item_ids_inventory_message(m: BlockchainItemIdsInventoryMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_u32(m.total_remaining_item_count)
+    w.write_u32(m.item_type)
+    write_item_hash_vec(mut w, m.item_hashes_available)
+    w.finish()
+}
+
+pub fn decode_blockchain_item_ids_inventory_message(data: [u8]) -> BlockchainItemIdsInventoryMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let total = r.read_u32()?
+    let t = r.read_u32()?
+    let hs = read_item_hash_vec(mut r)?
+    BlockchainItemIdsInventoryMessage { total_remaining_item_count: total, item_type: t, item_hashes_available: hs }
+}
+
+pub fn encode_fetch_blockchain_item_ids_message(m: FetchBlockchainItemIdsMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_u32(m.item_type)
+    write_item_hash_vec(mut w, m.blockchain_synopsis)
+    w.finish()
+}
+
+pub fn decode_fetch_blockchain_item_ids_message(data: [u8]) -> FetchBlockchainItemIdsMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let t = r.read_u32()?
+    let hs = read_item_hash_vec(mut r)?
+    FetchBlockchainItemIdsMessage { item_type: t, blockchain_synopsis: hs }
+}
+
+pub fn encode_fetch_items_message(m: FetchItemsMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_u32(m.item_type)
+    write_item_hash_vec(mut w, m.items_to_fetch)
+    w.finish()
+}
+
+pub fn decode_fetch_items_message(data: [u8]) -> FetchItemsMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let t = r.read_u32()?
+    let hs = read_item_hash_vec(mut r)?
+    FetchItemsMessage { item_type: t, items_to_fetch: hs }
+}
+
+pub fn encode_item_not_available_message(m: ItemNotAvailableMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_u32(m.requested_item.item_type)
+    write_item_hash(mut w, m.requested_item.item_hash)
+    w.finish()
+}
+
+pub fn decode_item_not_available_message(data: [u8]) -> ItemNotAvailableMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let t = r.read_u32()?
+    let h = read_item_hash(mut r)?
+    ItemNotAvailableMessage { requested_item: ItemId { item_type: t, item_hash: h } }
+}
+
+pub fn encode_hello_message(m: HelloMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_str(m.user_agent)
+    w.write_u32(m.core_protocol_version)
+    w.write_u32(m.inbound_address)
+    w.write_u16(m.inbound_port)
+    w.write_u16(m.outbound_port)
+    w.write_fixed(m.node_public_key)
+    w.write_fixed(m.signed_shared_secret)
+    w.write_fixed(m.chain_id.bytes)
+    w.finish()
+}
+
+pub fn decode_hello_message(data: [u8]) -> HelloMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let m = HelloMessage {}
+    m.user_agent = r.read_str()?
+    m.core_protocol_version = r.read_u32()?
+    m.inbound_address = r.read_u32()?
+    m.inbound_port = r.read_u16()?
+    m.outbound_port = r.read_u16()?
+    m.node_public_key = r.read_fixed33()?
+    m.signed_shared_secret = r.read_fixed65()?
+    m.chain_id = bitshares.protocol.Sha256 { bytes: r.read_fixed32()? }
+    m
+}
+
+pub fn encode_connection_accepted_message(_m: ConnectionAcceptedMessage) -> Vec<u8> { [] }
+
+pub fn decode_connection_accepted_message(_data: [u8]) -> ConnectionAcceptedMessage fails { std.Malformed } {
+    ConnectionAcceptedMessage {}
+}
+
+pub fn encode_connection_rejected_message(m: ConnectionRejectedMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_str(m.reason)
+    w.write_str(m.user_agent)
+    w.write_u32(m.core_protocol_version)
+    w.write_fixed(m.chain_id.bytes)
+    w.finish()
+}
+
+pub fn decode_connection_rejected_message(data: [u8]) -> ConnectionRejectedMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let m = ConnectionRejectedMessage {}
+    m.reason = r.read_str()?
+    m.user_agent = r.read_str()?
+    m.core_protocol_version = r.read_u32()?
+    m.chain_id = bitshares.protocol.Sha256 { bytes: r.read_fixed32()? }
+    m
+}
+
+pub fn encode_address_request_message(_m: AddressRequestMessage) -> Vec<u8> { [] }
+pub fn decode_address_request_message(_data: [u8]) -> AddressRequestMessage fails { std.Malformed } { AddressRequestMessage {} }
+
+pub fn encode_address_message(m: AddressMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_varint(m.addresses.len())
+    for a in m.addresses { w.write_str(a) }
+    w.finish()
+}
+
+pub fn decode_address_message(data: [u8]) -> AddressMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let m = AddressMessage {}
+    let n = r.read_varint()?
+    let i: u64 = 0
+    while i < n { m.addresses.push(r.read_str()?); i += 1 }
+    m
+}
+
+pub fn encode_closing_connection_message(m: ClosingConnectionMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_str(m.reason)
+    w.finish()
+}
+
+pub fn decode_closing_connection_message(data: [u8]) -> ClosingConnectionMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    ClosingConnectionMessage { reason: r.read_str()? }
+}
+
+pub fn encode_current_time_request_message(_m: CurrentTimeRequestMessage) -> Vec<u8> { [] }
+pub fn decode_current_time_request_message(_data: [u8]) -> CurrentTimeRequestMessage fails { std.Malformed } { CurrentTimeRequestMessage {} }
+
+pub fn encode_current_time_reply_message(m: CurrentTimeReplyMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_u64(m.request_sent_time)
+    w.write_u64(m.reply_sent_time)
+    w.finish()
+}
+
+pub fn decode_current_time_reply_message(data: [u8]) -> CurrentTimeReplyMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    CurrentTimeReplyMessage { request_sent_time: r.read_u64()?, reply_sent_time: r.read_u64()? }
+}
+
+pub fn encode_check_firewall_message(m: CheckFirewallMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_str(m.token)
+    w.finish()
+}
+
+pub fn decode_check_firewall_message(data: [u8]) -> CheckFirewallMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    CheckFirewallMessage { token: r.read_str()? }
+}
+
+pub fn encode_check_firewall_reply_message(m: CheckFirewallReplyMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_str(m.token)
+    w.finish()
+}
+
+pub fn decode_check_firewall_reply_message(data: [u8]) -> CheckFirewallReplyMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    CheckFirewallReplyMessage { token: r.read_str()? }
+}
+
+pub fn encode_get_current_connections_request_message(_m: GetCurrentConnectionsRequestMessage) -> Vec<u8> { [] }
+pub fn decode_get_current_connections_request_message(_data: [u8]) -> GetCurrentConnectionsRequestMessage fails { std.Malformed } { GetCurrentConnectionsRequestMessage {} }
+
+pub fn encode_get_current_connections_reply_message(m: GetCurrentConnectionsReplyMessage) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_varint(m.current_connections.len())
+    for c in m.current_connections { w.write_str(c) }
+    w.finish()
+}
+
+pub fn decode_get_current_connections_reply_message(data: [u8]) -> GetCurrentConnectionsReplyMessage fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let m = GetCurrentConnectionsReplyMessage {}
+    let n = r.read_varint()?
+    let i: u64 = 0
+    while i < n { m.current_connections.push(r.read_str()?); i += 1 }
+    m
+}

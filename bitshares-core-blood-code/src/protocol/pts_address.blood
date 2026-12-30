@@ -8,11 +8,64 @@ pub struct PtsAddress {
 
 pub fn PtsAddress.default_version() -> u8 { 56 }
 pub fn PtsAddress.version(a: PtsAddress) -> u8 { a.addr[0] }
+
 pub fn PtsAddress.is_valid(a: PtsAddress) -> bool {
-    // A valid PTS address has a non-zero version and non-zero payload.
-    let nonzero = false
-    for b in a.addr {
-        if b != 0 { nonzero = true }
+    // Double SHA-256 checksum over version || ripemd160(sha256(pubkey)).
+    let first: [u8; 21] = [0; 21]
+    for i in 0..21u64 { first[i] = a.addr[i] }
+    let h1 = std.crypto.sha256(first)
+    let h2 = std.crypto.sha256(h1)
+    for i in 0..4u64 {
+        if a.addr[21 + i] != h2[i] { return false }
     }
-    a.addr[0] != 0 && nonzero
+    true
+}
+
+pub fn PtsAddress.from_public_key(pub: PublicKey, compressed: bool, version: u8) -> PtsAddress {
+    let data: Vec<u8> = []
+    if compressed {
+        for b in pub.bytes { data.push(b) }
+    } else {
+        let unc = secp256k1_public_key_uncompressed(pub)
+        match unc {
+            .Some(arr) => { for b in arr { data.push(b) } },
+            .None => { for b in pub.bytes { data.push(b) } },
+        }
+    }
+    let h = std.crypto.sha256(data.view_of())
+    let rep = ripemd160(h)
+    let out = PtsAddress {}
+    out.addr[0] = version
+    for i in 0..20u64 { out.addr[1 + i] = rep[i] }
+    let first: [u8; 21] = [0; 21]
+    for i in 0..21u64 { first[i] = out.addr[i] }
+    let c1 = std.crypto.sha256(first)
+    let c2 = std.crypto.sha256(c1)
+    for i in 0..4u64 { out.addr[21 + i] = c2[i] }
+    out
+}
+
+pub fn PtsAddress.to_string(a: PtsAddress) -> str {
+    base58_encode(a.addr)
+}
+
+pub fn PtsAddress.from_string(s: str) -> PtsAddress fails { AssertionFailed, std.Malformed } {
+    let decoded = base58_decode(s)?
+    if decoded.len() != 25 { fail AssertionFailed.new(ERR_VALIDATION, "invalid pts address") }
+    let out = PtsAddress {}
+    for i in 0..25u64 { out.addr[i] = decoded[i] }
+    if !PtsAddress.is_valid(out) { fail AssertionFailed.new(ERR_VALIDATION, "invalid pts address checksum") }
+    out
+}
+
+test "pts address from public key checksum" {
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 1
+    let pk = match secp256k1_public_key(sk) { .Some(k) => k, .None => PublicKey {} }
+    let a = PtsAddress.from_public_key(pk, true, PtsAddress.default_version())
+    assert PtsAddress.is_valid(a)
+    assert a.addr[0] == 56
+    let s = PtsAddress.to_string(a)
+    let parsed = PtsAddress.from_string(s)?
+    assert parsed.addr == a.addr
 }

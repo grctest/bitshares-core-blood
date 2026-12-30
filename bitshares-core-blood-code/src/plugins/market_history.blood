@@ -41,3 +41,12 @@ pub struct LiquidityPoolTickerObject {
     pub base_volume: i64 = 0
     pub quote_volume: i64 = 0
 }
+
+pub struct LiquidityPoolHistoryObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub pool: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub sequence: u64 = 0
+    pub time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub op_type: i64 = 0
+    pub op: bitshares.chain.OperationHistoryObject = bitshares.chain.OperationHistoryObject {}
+}

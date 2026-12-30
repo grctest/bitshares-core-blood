@@ -80,6 +80,10 @@ pub fn operation_impacted_accounts(op: bitshares.protocol.Operation) -> Vec<bits
         .BalanceClaim(o) => notify_add(mut out, o.deposit_to_account),
         .Assert(o) => notify_add(mut out, o.fee_paying_account),
         .Custom(o) => notify_add(mut out, o.payer),
+        .FillOrder(o) => notify_add(mut out, o.account_id),
+        .AssetSettleCancel(o) => notify_add(mut out, o.account),
+        .HtlcRedeemed(o) => { notify_add(mut out, o.from); notify_add(mut out, o.to); notify_add(mut out, o.redeemer) },
+        .HtlcRefund(o) => { notify_add(mut out, o.to); notify_add(mut out, o.original_htlc_recipient) },
         _ => (),
     }
     out

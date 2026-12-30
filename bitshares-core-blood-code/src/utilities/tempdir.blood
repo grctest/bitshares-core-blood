@@ -1,6 +1,16 @@
 // Ported from utilities/tempdir.cpp
 namespace bitshares.utilities
 
+/// Default temporary directory matching fc::temp_directory_path() / "graphene-tmp".
 pub fn temp_directory_path() -> str {
-    "/tmp"
+    "/tmp/graphene-tmp"
+}
+
+pub fn temp_directory_path_or(override_dir: Option<str>) -> str {
+    match override_dir {
+        .Some(v) => {
+            if v.len() > 0 { v.clone() } else { "/tmp/graphene-tmp" }
+        },
+        .None => "/tmp/graphene-tmp",
+    }
 }

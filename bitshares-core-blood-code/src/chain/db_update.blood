@@ -367,7 +367,7 @@ test "global dynamic data update tracks missed blocks" {
     assert db.dynamic_global_property.current_aslot == 1
 
     let block2 = bitshares.protocol.SignedBlock {}
-    block2.header.header.previous.bytes[0] = 1
+    block2.header.header.previous.bytes[3] = 1
     db.update_global_dynamic_data(block2, 2)?
     assert db.head_block_num() == 2
     assert db.dynamic_global_property.recently_missed_count == 8

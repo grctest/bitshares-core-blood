@@ -6,14 +6,50 @@ pub struct DelayedNodePlugin {
     pub delayed_block_num: u32 = 0
     pub max_delay_seconds: u32 = 0
     pub database: bitshares.chain.Database = bitshares.chain.Database {}
+    pub trusted_node: str = ""
+    pub connected: bool = false
+    pub last_received_remote_head: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+    pub last_processed_remote_head: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+    pub blocks: Map<u32, bitshares.protocol.SignedBlock> = Map.new()
 }
 
 pub fn DelayedNodePlugin.plugin_name(_p: DelayedNodePlugin) -> str { "delayed_node" }
 pub fn DelayedNodePlugin.plugin_description(_p: DelayedNodePlugin) -> str { "Delayed node plugin" }
-pub fn DelayedNodePlugin.plugin_initialize(mut p: DelayedNodePlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
-pub fn DelayedNodePlugin.plugin_startup(_p: DelayedNodePlugin) -> () {}
+pub fn DelayedNodePlugin.plugin_initialize(mut p: DelayedNodePlugin, options: Map<str, str>) {
+    match options.lookup_str("trusted-node") {
+        .Some(v) => p.trusted_node = "ws://${v}",
+        .None => (),
+    }
+    p.initialized = true
+}
+pub fn DelayedNodePlugin.plugin_startup(mut p: DelayedNodePlugin) { p.connected = !p.trusted_node.is_empty() }
 pub fn DelayedNodePlugin.plugin_shutdown(_p: DelayedNodePlugin) -> () {}
-pub fn DelayedNodePlugin.delay_block(mut p: DelayedNodePlugin, block: bitshares.protocol.SignedBlock) -> () {
-    let _ = block
+pub fn DelayedNodePlugin.delay_block(mut p: DelayedNodePlugin, block: bitshares.protocol.SignedBlock) {
+    let num = bitshares.protocol.BlockHeader.block_num(block.header.header)
+    p.blocks.insert(num, block.clone())
     p.delayed_block_num += 1
+}
+pub fn DelayedNodePlugin.get_block(p: DelayedNodePlugin, block_num: u32) -> Option<bitshares.protocol.SignedBlock> {
+    p.blocks.lookup(block_num)
+}
+pub fn DelayedNodePlugin.pending_count(p: DelayedNodePlugin) -> u64 {
+    p.blocks.len()
+}
+pub fn DelayedNodePlugin.apply_delayed_blocks(mut p: DelayedNodePlugin, mut db: bitshares.chain.Database) -> u32 fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let nums = p.blocks.keys()
+    nums.sort_by { a, b => a.cmp(b) }
+    let applied: u32 = 0
+    for n in nums {
+        let next_num = db.head_block_num() + 1
+        if n != next_num { continue }
+        match p.blocks.lookup(n) {
+            .Some(block) => {
+                db.apply_block(block)?
+                let _ = p.blocks.remove(n)
+                applied += 1
+            },
+            .None => (),
+        }
+    }
+    applied
 }

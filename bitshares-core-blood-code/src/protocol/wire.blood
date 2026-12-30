@@ -1,0 +1,999 @@
+// Exact fc::raw-compatible binary serialization primitives.
+namespace bitshares.protocol
+
+pub struct Writer {
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Writer.new() -> Writer { Writer {} }
+
+pub fn Writer.finish(w: Writer) -> Vec<u8> { w.buf.view_of().to_vec() }
+
+pub fn Writer.write_u8(mut w: Writer, v: u8) { w.buf.push_byte(v) }
+
+pub fn Writer.write_u16(mut w: Writer, v: u16) {
+    w.buf.push_byte((v & 0xff).to_u8())
+    w.buf.push_byte(((v >> 8) & 0xff).to_u8())
+}
+
+pub fn Writer.write_u32(mut w: Writer, v: u32) {
+    for i in 0..4u32 { w.buf.push_byte(((v >> (i * 8)) & 0xff).to_u8()) }
+}
+
+pub fn Writer.write_u64(mut w: Writer, v: u64) {
+    let x = v
+    for i in 0..8u64 { w.buf.push_byte(((x >> (i * 8)) & 0xff).to_u8()) }
+}
+
+pub fn Writer.write_i64(mut w: Writer, v: i64) { w.write_u64(v.to_u64()) }
+
+pub fn Writer.write_bool(mut w: Writer, v: bool) {
+    w.buf.push_byte(if v { 1 } else { 0 })
+}
+
+pub fn Writer.write_varint(mut w: Writer, v: u64) {
+    let x = v
+    while x >= 0x80 {
+        w.buf.push_byte(((x & 0x7f) | 0x80).to_u8())
+        x >>= 7
+    }
+    w.buf.push_byte(x.to_u8())
+}
+
+pub fn Writer.write_fixed(mut w: Writer, data: [u8]) {
+    for b in data { w.buf.push_byte(b) }
+}
+
+pub fn Writer.write_bytes(mut w: Writer, data: [u8]) {
+    w.write_varint(data.len())
+    w.write_fixed(data)
+}
+
+pub fn Writer.write_str(mut w: Writer, s: str) {
+    let b = std.bytes.of_str(s)
+    w.write_bytes(b.view_of())
+}
+
+pub fn Writer.write_time_point_sec(mut w: Writer, t: TimePointSec) {
+    w.write_u32(t.sec_since_epoch)
+}
+
+pub fn Writer.write_typed_id(mut w: Writer, id: ObjectId) { w.write_varint(id.instance()) }
+pub fn Writer.write_full_id(mut w: Writer, id: ObjectId) { w.write_u64(id.number) }
+pub fn Writer.write_public_key(mut w: Writer, k: PublicKey) { w.write_fixed(k.bytes) }
+pub fn Writer.write_signature(mut w: Writer, s: Signature) { w.write_fixed(s.bytes) }
+pub fn Writer.write_sha256(mut w: Writer, h: Sha256) { w.write_fixed(h.bytes) }
+pub fn Writer.write_ripemd160(mut w: Writer, h: Ripemd160) { w.write_fixed(h.bytes) }
+pub fn Writer.write_address(mut w: Writer, a: Address) { w.write_fixed(a.bytes) }
+pub fn Writer.write_blind_factor(mut w: Writer, b: BlindFactor) { w.write_fixed(b.value) }
+pub fn Writer.write_commitment(mut w: Writer, c: Commitment) { w.write_fixed(c.value) }
+
+pub struct Reader {
+    pub data: Vec<u8> = [],
+    pub pos: u64 = 0
+}
+
+pub fn Reader.new(data: [u8]) -> Reader { Reader { data: data.to_vec(), pos: 0 } }
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.pos < r.data.len() { r.data.len() - r.pos } else { 0 }
+}
+
+pub fn Reader.read_u8(mut r: Reader) -> u8 fails { std.Malformed } {
+    if r.pos >= r.data.len() { fail std.Malformed { at: r.pos } }
+    let b = r.data[r.pos]
+    r.pos += 1
+    b
+}
+
+pub fn Reader.read_u16(mut r: Reader) -> u16 fails { std.Malformed } {
+    let b0 = r.read_u8()?
+    let b1 = r.read_u8()?
+    b0.to_u16() | (b1.to_u16() << 8)
+}
+
+pub fn Reader.read_u32(mut r: Reader) -> u32 fails { std.Malformed } {
+    let out: u32 = 0
+    for i in 0..4u32 { out |= r.read_u8()?.to_u32() << (i * 8) }
+    out
+}
+
+pub fn Reader.read_u64(mut r: Reader) -> u64 fails { std.Malformed } {
+    let out: u64 = 0
+    for i in 0..8u64 { out |= r.read_u8()?.to_u64() << (i * 8) }
+    out
+}
+
+pub fn Reader.read_i64(mut r: Reader) -> i64 fails { std.Malformed } {
+    r.read_u64()?.to_i64()
+}
+
+pub fn Reader.read_bool(mut r: Reader) -> bool fails { std.Malformed } {
+    r.read_u8()? != 0
+}
+
+pub fn Reader.read_varint(mut r: Reader) -> u64 fails { std.Malformed } {
+    loop (shift: u64 = 0, result: u64 = 0) {
+        let b = r.read_u8()?
+        let low = (b.to_u64() & 0x7f) << shift
+        let next = result | low
+        if (b & 0x80) == 0 { break next }
+        if shift >= 56 { fail std.Malformed { at: r.pos } }
+        continue(shift + 7, next)
+    }
+}
+
+pub fn Reader.read_fixed20(mut r: Reader) -> [u8; 20] fails { std.Malformed } {
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20u64 { out[i] = r.read_u8()? }
+    out
+}
+
+pub fn Reader.read_fixed32(mut r: Reader) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = r.read_u8()? }
+    out
+}
+
+pub fn Reader.read_fixed33(mut r: Reader) -> [u8; 33] fails { std.Malformed } {
+    let out: [u8; 33] = [0; 33]
+    for i in 0..33u64 { out[i] = r.read_u8()? }
+    out
+}
+
+pub fn Reader.read_fixed65(mut r: Reader) -> [u8; 65] fails { std.Malformed } {
+    let out: [u8; 65] = [0; 65]
+    for i in 0..65u64 { out[i] = r.read_u8()? }
+    out
+}
+
+pub fn Reader.read_bytes(mut r: Reader) -> Vec<u8> fails { std.Malformed } {
+    let len = r.read_varint()?
+    if len > r.remaining() { fail std.Malformed { at: r.pos } }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        out.push(r.read_u8()?)
+        i += 1
+    }
+    out
+}
+
+pub fn Reader.read_str(mut r: Reader) -> str fails { std.Malformed } {
+    let b = r.read_bytes()?
+    std.text.from_utf8(b)?
+}
+
+pub fn Reader.read_time_point_sec(mut r: Reader) -> TimePointSec fails { std.Malformed } {
+    TimePointSec { sec_since_epoch: r.read_u32()? }
+}
+
+pub fn Reader.read_typed_id(mut r: Reader, space: u8, object_type: u8) -> ObjectId fails { std.Malformed } {
+    let inst = r.read_varint()?
+    ObjectId { number: (space.to_u64() << 56) | (object_type.to_u64() << 48) | inst }
+}
+
+pub fn Reader.read_full_id(mut r: Reader) -> ObjectId fails { std.Malformed } {
+    ObjectId { number: r.read_u64()? }
+}
+
+pub fn Reader.read_public_key(mut r: Reader) -> PublicKey fails { std.Malformed } {
+    PublicKey { bytes: r.read_fixed33()? }
+}
+
+pub fn Reader.read_signature(mut r: Reader) -> Signature fails { std.Malformed } {
+    Signature { bytes: r.read_fixed65()? }
+}
+
+pub fn Reader.read_sha256(mut r: Reader) -> Sha256 fails { std.Malformed } {
+    Sha256 { bytes: r.read_fixed32()? }
+}
+
+pub fn Reader.read_ripemd160(mut r: Reader) -> Ripemd160 fails { std.Malformed } {
+    Ripemd160 { bytes: r.read_fixed20()? }
+}
+
+pub fn Reader.read_address(mut r: Reader) -> Address fails { std.Malformed } {
+    Address { bytes: r.read_fixed20()? }
+}
+
+pub fn Reader.read_blind_factor(mut r: Reader) -> BlindFactor fails { std.Malformed } {
+    let out = BlindFactor {}
+    for i in 0..32u64 { out.value[i] = r.read_u8()? }
+    out
+}
+
+pub fn Reader.read_commitment(mut r: Reader) -> Commitment fails { std.Malformed } {
+    let out = Commitment {}
+    for i in 0..33u64 { out.value[i] = r.read_u8()? }
+    out
+}
+
+pub fn Writer.write_extensions_type(mut w: Writer) { w.write_varint(0) }
+
+pub fn Reader.read_extensions_type(mut r: Reader) -> () fails { std.Malformed } {
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { let _tag = r.read_varint()?; i += 1 }
+}
+
+pub fn cmp_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+pub fn public_key_cmp(a: PublicKey, b: PublicKey) -> std.Ordering {
+    cmp_bytes(ripemd160(std.crypto.sha512(a.bytes)), ripemd160(std.crypto.sha512(b.bytes)))
+}
+
+pub fn sorted_ids(ids: Vec<ObjectId>) -> Vec<ObjectId> {
+    let out: Vec<ObjectId> = []
+    for id in ids { out.push(id) }
+    out.sort_by { a, b => a.number.cmp(b.number) }
+    out
+}
+
+pub fn sorted_vote_ids(vs: Vec<VoteId>) -> Vec<VoteId> {
+    let out: Vec<VoteId> = []
+    for v in vs { out.push(v) }
+    out.sort_by { a, b => a.content.cmp(b.content) }
+    out
+}
+
+pub fn sorted_public_keys(ks: Vec<PublicKey>) -> Vec<PublicKey> {
+    let out: Vec<PublicKey> = []
+    for k in ks { out.push(k) }
+    out.sort_by { a, b => public_key_cmp(a, b) }
+    out
+}
+
+pub fn sorted_addresses(xs: Vec<Address>) -> Vec<Address> {
+    let out: Vec<Address> = []
+    for a in xs { out.push(a) }
+    out.sort_by { a, b => cmp_bytes(a.bytes, b.bytes) }
+    out
+}
+
+pub fn sorted_u16(vs: Vec<u16>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for v in vs { out.push(v) }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+pub fn sorted_i64(vs: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for v in vs { out.push(v) }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+pub fn sorted_strs(vs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in vs { out.push(v.clone()) }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+// ---- core protocol types ----
+pub fn Writer.write_asset(mut w: Writer, a: Asset) {
+    w.write_i64(a.amount)
+    w.write_typed_id(a.asset_id)
+}
+
+pub fn Reader.read_asset(mut r: Reader) -> Asset fails { std.Malformed } {
+    Asset { amount: r.read_i64()?, asset_id: r.read_typed_id(1, ASSET_OBJECT_TYPE)? }
+}
+
+pub fn Writer.write_price(mut w: Writer, p: Price) {
+    w.write_asset(p.base)
+    w.write_asset(p.quote)
+}
+
+pub fn Reader.read_price(mut r: Reader) -> Price fails { std.Malformed } {
+    Price { base: r.read_asset()?, quote: r.read_asset()? }
+}
+
+pub fn Writer.write_price_feed(mut w: Writer, pf: PriceFeed) {
+    w.write_price(pf.settlement_price)
+    w.write_u16(pf.maintenance_collateral_ratio)
+    w.write_u16(pf.maximum_short_squeeze_ratio)
+    w.write_price(pf.core_exchange_rate)
+}
+
+pub fn Reader.read_price_feed(mut r: Reader) -> PriceFeed fails { std.Malformed } {
+    let sp = r.read_price()?
+    let mcr = r.read_u16()?
+    let mssr = r.read_u16()?
+    let cer = r.read_price()?
+    PriceFeed { settlement_price: sp, core_exchange_rate: cer, maintenance_collateral_ratio: mcr, maximum_short_squeeze_ratio: mssr }
+}
+
+pub fn Writer.write_authority(mut w: Writer, a: Authority) {
+    w.write_u32(a.weight_threshold)
+    let accts = sorted_ids(a.account_auths.keys())
+    w.write_varint(accts.len())
+    for id in accts {
+        w.write_typed_id(id)
+        w.write_u16(a.account_auths.lookup(id) ?? 0)
+    }
+    let keys = sorted_public_keys(a.key_auths.keys())
+    w.write_varint(keys.len())
+    for k in keys {
+        w.write_public_key(k)
+        w.write_u16(a.key_auths.lookup(k) ?? 0)
+    }
+    let addrs = sorted_addresses(a.address_auths.keys())
+    w.write_varint(addrs.len())
+    for addr in addrs {
+        w.write_address(addr)
+        w.write_u16(a.address_auths.lookup(addr) ?? 0)
+    }
+}
+
+pub fn Reader.read_authority(mut r: Reader) -> Authority fails { std.Malformed } {
+    let a = Authority {}
+    a.weight_threshold = r.read_u32()?
+    let acct_count = r.read_varint()?
+    let i: u64 = 0
+    while i < acct_count {
+        let id = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+        let wt = r.read_u16()?
+        a.account_auths.insert(id, wt)
+        i += 1
+    }
+    let key_count = r.read_varint()?
+    let j: u64 = 0
+    while j < key_count {
+        let k = r.read_public_key()?
+        let wt = r.read_u16()?
+        a.key_auths.insert(k, wt)
+        j += 1
+    }
+    let addr_count = r.read_varint()?
+    let n: u64 = 0
+    while n < addr_count {
+        let ad = r.read_address()?
+        let wt = r.read_u16()?
+        a.address_auths.insert(ad, wt)
+        n += 1
+    }
+    a
+}
+
+pub fn Writer.write_account_options(mut w: Writer, o: AccountOptions) {
+    w.write_public_key(o.memo_key)
+    w.write_typed_id(o.voting_account)
+    w.write_u16(o.num_witness)
+    w.write_u16(o.num_committee)
+    let votes = sorted_vote_ids(o.votes)
+    w.write_varint(votes.len())
+    for v in votes { w.write_u32(v.content) }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_account_options(mut r: Reader) -> AccountOptions fails { std.Malformed } {
+    let o = AccountOptions {}
+    o.memo_key = r.read_public_key()?
+    o.voting_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.num_witness = r.read_u16()?
+    o.num_committee = r.read_u16()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count {
+        o.votes.push(VoteId { content: r.read_u32()? })
+        i += 1
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_special_authority(mut w: Writer, sa: SpecialAuthority) {
+    match sa {
+        .NoSpecial(_) => w.write_varint(0),
+        .TopHolders(t) => {
+            w.write_varint(1)
+            w.write_typed_id(t.asset)
+            w.write_u8(t.num_top_holders)
+        },
+    }
+}
+
+pub fn Reader.read_special_authority(mut r: Reader) -> SpecialAuthority fails { std.Malformed } {
+    let tag = r.read_varint()?
+    if tag == 0 {
+        .NoSpecial(NoSpecialAuthority {})
+    } else if tag == 1 {
+        let asset_id = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+        let n = r.read_u8()?
+        .TopHolders(TopHoldersSpecialAuthority { asset: asset_id, num_top_holders: n })
+    } else {
+        fail std.Malformed { at: r.pos }
+    }
+}
+
+pub fn Writer.write_buyback_options(mut w: Writer, bb: BuybackAccountOptions) {
+    w.write_typed_id(bb.asset_to_buy)
+    w.write_typed_id(bb.asset_to_buy_issuer)
+    let mk = sorted_ids(bb.markets)
+    w.write_varint(mk.len())
+    for id in mk { w.write_typed_id(id) }
+}
+
+pub fn Reader.read_buyback_options(mut r: Reader) -> BuybackAccountOptions fails { std.Malformed } {
+    let bb = BuybackAccountOptions {}
+    bb.asset_to_buy = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    bb.asset_to_buy_issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count {
+        bb.markets.push(r.read_typed_id(1, ASSET_OBJECT_TYPE)?)
+        i += 1
+    }
+    bb
+}
+
+pub fn Writer.write_asset_options(mut w: Writer, o: AssetOptions) {
+    w.write_i64(o.max_supply)
+    w.write_u16(o.market_fee_percent)
+    w.write_i64(o.max_market_fee)
+    w.write_u16(o.issuer_permissions)
+    w.write_u16(o.flags)
+    w.write_price(o.core_exchange_rate)
+    let wa = sorted_ids(o.whitelist_authorities)
+    w.write_varint(wa.len())
+    for id in wa { w.write_typed_id(id) }
+    let ba = sorted_ids(o.blacklist_authorities)
+    w.write_varint(ba.len())
+    for id in ba { w.write_typed_id(id) }
+    let wm = sorted_ids(o.whitelist_markets)
+    w.write_varint(wm.len())
+    for id in wm { w.write_typed_id(id) }
+    let bm = sorted_ids(o.blacklist_markets)
+    w.write_varint(bm.len())
+    for id in bm { w.write_typed_id(id) }
+    w.write_str(o.description)
+    let ext = o.extensions
+    let count: u64 = 0
+    match ext.reward_percent { .Some(_) => count += 1, .None => () }
+    match ext.whitelist_market_fee_sharing { .Some(_) => count += 1, .None => () }
+    match ext.taker_fee_percent { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match ext.reward_percent { .Some(v) => { w.write_varint(0); w.write_u16(v) }, .None => () }
+    match ext.whitelist_market_fee_sharing {
+        .Some(vs) => {
+            w.write_varint(1)
+            let s = sorted_ids(vs)
+            w.write_varint(s.len())
+            for id in s { w.write_typed_id(id) }
+        },
+        .None => (),
+    }
+    match ext.taker_fee_percent { .Some(v) => { w.write_varint(2); w.write_u16(v) }, .None => () }
+}
+
+pub fn Reader.read_asset_options(mut r: Reader) -> AssetOptions fails { std.Malformed } {
+    let o = AssetOptions {}
+    o.max_supply = r.read_i64()?
+    o.market_fee_percent = r.read_u16()?
+    o.max_market_fee = r.read_i64()?
+    o.issuer_permissions = r.read_u16()?
+    o.flags = r.read_u16()?
+    o.core_exchange_rate = r.read_price()?
+    let wa = r.read_varint()?
+    let i: u64 = 0
+    while i < wa { o.whitelist_authorities.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); i += 1 }
+    let ba = r.read_varint()?
+    let j: u64 = 0
+    while j < ba { o.blacklist_authorities.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); j += 1 }
+    let wm = r.read_varint()?
+    let k: u64 = 0
+    while k < wm { o.whitelist_markets.push(r.read_typed_id(1, ASSET_OBJECT_TYPE)?); k += 1 }
+    let bm = r.read_varint()?
+    let l: u64 = 0
+    while l < bm { o.blacklist_markets.push(r.read_typed_id(1, ASSET_OBJECT_TYPE)?); l += 1 }
+    o.description = r.read_str()?
+    let ext_count = r.read_varint()?
+    let e: u64 = 0
+    while e < ext_count {
+        let idx = r.read_varint()?
+        if idx == 0 { o.extensions.reward_percent = .Some(r.read_u16()?) }
+        else if idx == 1 {
+            let cnt = r.read_varint()?
+            let vs: Vec<ObjectId> = []
+            let q: u64 = 0
+            while q < cnt { vs.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); q += 1 }
+            o.extensions.whitelist_market_fee_sharing = .Some(vs)
+        } else if idx == 2 { o.extensions.taker_fee_percent = .Some(r.read_u16()?) }
+        else { fail std.Malformed { at: r.pos } }
+        e += 1
+    }
+    o
+}
+
+pub fn Writer.write_bitasset_options(mut w: Writer, o: BitassetOptions) {
+    w.write_u32(o.feed_lifetime_sec)
+    w.write_u8(o.minimum_feeds)
+    w.write_u32(o.force_settlement_delay_sec)
+    w.write_u16(o.force_settlement_offset_percent)
+    w.write_u16(o.maximum_force_settlement_volume)
+    w.write_typed_id(o.short_backing_asset)
+    let ext = o.extensions
+    let count: u64 = 0
+    match ext.initial_collateral_ratio { .Some(_) => count += 1, .None => () }
+    match ext.maintenance_collateral_ratio { .Some(_) => count += 1, .None => () }
+    match ext.maximum_short_squeeze_ratio { .Some(_) => count += 1, .None => () }
+    match ext.margin_call_fee_ratio { .Some(_) => count += 1, .None => () }
+    match ext.force_settle_fee_percent { .Some(_) => count += 1, .None => () }
+    match ext.black_swan_response_method { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match ext.initial_collateral_ratio { .Some(v) => { w.write_varint(0); w.write_u16(v) }, .None => () }
+    match ext.maintenance_collateral_ratio { .Some(v) => { w.write_varint(1); w.write_u16(v) }, .None => () }
+    match ext.maximum_short_squeeze_ratio { .Some(v) => { w.write_varint(2); w.write_u16(v) }, .None => () }
+    match ext.margin_call_fee_ratio { .Some(v) => { w.write_varint(3); w.write_u16(v) }, .None => () }
+    match ext.force_settle_fee_percent { .Some(v) => { w.write_varint(4); w.write_u16(v) }, .None => () }
+    match ext.black_swan_response_method { .Some(v) => { w.write_varint(5); w.write_u8(v) }, .None => () }
+}
+
+pub fn Reader.read_bitasset_options(mut r: Reader) -> BitassetOptions fails { std.Malformed } {
+    let o = BitassetOptions {}
+    o.feed_lifetime_sec = r.read_u32()?
+    o.minimum_feeds = r.read_u8()?
+    o.force_settlement_delay_sec = r.read_u32()?
+    o.force_settlement_offset_percent = r.read_u16()?
+    o.maximum_force_settlement_volume = r.read_u16()?
+    o.short_backing_asset = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count {
+        let idx = r.read_varint()?
+        if idx == 0 { o.extensions.initial_collateral_ratio = .Some(r.read_u16()?) }
+        else if idx == 1 { o.extensions.maintenance_collateral_ratio = .Some(r.read_u16()?) }
+        else if idx == 2 { o.extensions.maximum_short_squeeze_ratio = .Some(r.read_u16()?) }
+        else if idx == 3 { o.extensions.margin_call_fee_ratio = .Some(r.read_u16()?) }
+        else if idx == 4 { o.extensions.force_settle_fee_percent = .Some(r.read_u16()?) }
+        else if idx == 5 { o.extensions.black_swan_response_method = .Some(r.read_u8()?) }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_memo_data(mut w: Writer, m: MemoData) {
+    w.write_public_key(m.from)
+    w.write_public_key(m.to)
+    w.write_u64(m.nonce)
+    w.write_bytes(m.message.view_of())
+}
+
+pub fn Reader.read_memo_data(mut r: Reader) -> MemoData fails { std.Malformed } {
+    let m = MemoData {}
+    m.from = r.read_public_key()?
+    m.to = r.read_public_key()?
+    m.nonce = r.read_u64()?
+    m.message = r.read_bytes()?
+    m
+}
+
+pub fn Writer.write_htlc_hash(mut w: Writer, h: HtlcHash) {
+    match h {
+        .Ripemd160(a) => { w.write_varint(0); w.write_fixed(a.hash) },
+        .Sha1(a) => { w.write_varint(1); w.write_fixed(a.hash) },
+        .Sha256(a) => { w.write_varint(2); w.write_fixed(a.hash) },
+        .Hash160(a) => { w.write_varint(3); w.write_fixed(a.hash) },
+    }
+}
+
+pub fn Reader.read_htlc_hash(mut r: Reader) -> HtlcHash fails { std.Malformed } {
+    let tag = r.read_varint()?
+    if tag == 0 {
+        let a = HtlcAlgoRipemd160 {}
+        a.hash = r.read_fixed20()?
+        .Ripemd160(a)
+    } else if tag == 1 {
+        let a = HtlcAlgoSha1 {}
+        a.hash = r.read_fixed20()?
+        .Sha1(a)
+    } else if tag == 2 {
+        let a = HtlcAlgoSha256 {}
+        a.hash = r.read_fixed32()?
+        .Sha256(a)
+    } else if tag == 3 {
+        let a = HtlcAlgoHash160 {}
+        a.hash = r.read_fixed20()?
+        .Hash160(a)
+    } else {
+        fail std.Malformed { at: r.pos }
+    }
+}
+
+pub fn Writer.write_vesting_policy(mut w: Writer, p: VestingPolicyInitializer) {
+    match p {
+        .Linear(x) => {
+            w.write_varint(0)
+            w.write_time_point_sec(x.begin_timestamp)
+            w.write_u32(x.vesting_cliff_seconds)
+            w.write_u32(x.vesting_duration_seconds)
+        },
+        .Cdd(x) => {
+            w.write_varint(1)
+            w.write_time_point_sec(x.start_claim)
+            w.write_u32(x.vesting_seconds)
+        },
+        .Instant(_) => w.write_varint(2),
+    }
+}
+
+pub fn Reader.read_vesting_policy(mut r: Reader) -> VestingPolicyInitializer fails { std.Malformed } {
+    let tag = r.read_varint()?
+    if tag == 0 {
+        let x = LinearVestingPolicyInitializer {}
+        x.begin_timestamp = r.read_time_point_sec()?
+        x.vesting_cliff_seconds = r.read_u32()?
+        x.vesting_duration_seconds = r.read_u32()?
+        .Linear(x)
+    } else if tag == 1 {
+        let x = CddVestingPolicyInitializer {}
+        x.start_claim = r.read_time_point_sec()?
+        x.vesting_seconds = r.read_u32()?
+        .Cdd(x)
+    } else if tag == 2 {
+        .Instant(InstantVestingPolicyInitializer {})
+    } else {
+        fail std.Malformed { at: r.pos }
+    }
+}
+
+pub fn Writer.write_worker_initializer(mut w: Writer, p: WorkerInitializer) {
+    match p {
+        .Refund(_) => w.write_varint(0),
+        .VestingBalance(x) => { w.write_varint(1); w.write_u16(x.pay_vesting_period_days) },
+        .Burn(_) => w.write_varint(2),
+    }
+}
+
+pub fn Reader.read_worker_initializer(mut r: Reader) -> WorkerInitializer fails { std.Malformed } {
+    let tag = r.read_varint()?
+    if tag == 0 { .Refund(RefundWorkerInitializer {}) }
+    else if tag == 1 { .VestingBalance(VestingBalanceWorkerInitializer { pay_vesting_period_days: r.read_u16()? }) }
+    else if tag == 2 { .Burn(BurnWorkerInitializer {}) }
+    else { fail std.Malformed { at: r.pos } }
+}
+
+pub fn Writer.write_predicate(mut w: Writer, p: Predicate) {
+    match p {
+        .AccountNameEqLit(x) => {
+            w.write_varint(0)
+            w.write_typed_id(x.account_id)
+            w.write_str(x.name)
+        },
+        .AssetSymbolEqLit(x) => {
+            w.write_varint(1)
+            w.write_typed_id(x.asset_id)
+            w.write_str(x.symbol)
+        },
+        .BlockId(x) => {
+            w.write_varint(2)
+            w.write_ripemd160(x.id)
+        },
+    }
+}
+
+pub fn Reader.read_predicate(mut r: Reader) -> Predicate fails { std.Malformed } {
+    let tag = r.read_varint()?
+    if tag == 0 {
+        .AccountNameEqLit(AccountNameEqLitPredicate {
+            account_id: r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?,
+            name: r.read_str()?,
+        })
+    } else if tag == 1 {
+        .AssetSymbolEqLit(AssetSymbolEqLitPredicate {
+            asset_id: r.read_typed_id(1, ASSET_OBJECT_TYPE)?,
+            symbol: r.read_str()?,
+        })
+    } else if tag == 2 {
+        .BlockId(BlockIdPredicate { id: r.read_ripemd160()? })
+    } else {
+        fail std.Malformed { at: r.pos }
+    }
+}
+
+pub fn Writer.write_limit_order_action(mut w: Writer, a: LimitOrderAutoAction) {
+    match a {
+        .CreateTakeProfit(x) => {
+            w.write_varint(0)
+            w.write_typed_id(x.fee_asset_id)
+            w.write_u16(x.spread_percent)
+            w.write_u16(x.size_percent)
+            w.write_u32(x.expiration_seconds)
+            w.write_bool(x.repeat)
+            w.write_extensions_type()
+        },
+    }
+}
+
+pub fn Reader.read_limit_order_action(mut r: Reader) -> LimitOrderAutoAction fails { std.Malformed } {
+    let tag = r.read_varint()?
+    if tag != 0 { fail std.Malformed { at: r.pos } }
+    let x = CreateTakeProfitOrderAction {}
+    x.fee_asset_id = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    x.spread_percent = r.read_u16()?
+    x.size_percent = r.read_u16()?
+    x.expiration_seconds = r.read_u32()?
+    x.repeat = r.read_bool()?
+    r.read_extensions_type()?
+    .CreateTakeProfit(x)
+}
+
+pub fn Writer.write_blind_input(mut w: Writer, i: BlindInput) {
+    w.write_commitment(i.commitment)
+    w.write_authority(i.owner)
+}
+
+pub fn Reader.read_blind_input(mut r: Reader) -> BlindInput fails { std.Malformed } {
+    BlindInput { commitment: r.read_commitment()?, owner: r.read_authority()? }
+}
+
+pub fn Writer.write_stealth_confirmation(mut w: Writer, c: StealthConfirmation) {
+    w.write_public_key(c.one_time_key)
+    match c.to {
+        .Some(k) => { w.write_bool(true); w.write_public_key(k) },
+        .None => w.write_bool(false),
+    }
+    w.write_bytes(c.encrypted_memo.view_of())
+}
+
+pub fn Reader.read_stealth_confirmation(mut r: Reader) -> StealthConfirmation fails { std.Malformed } {
+    let c = StealthConfirmation {}
+    c.one_time_key = r.read_public_key()?
+    c.to = match r.read_bool()? { true => .Some(r.read_public_key()?), false => .None }
+    c.encrypted_memo = r.read_bytes()?
+    c
+}
+
+pub fn Writer.write_blind_output(mut w: Writer, o: BlindOutput) {
+    w.write_commitment(o.commitment)
+    w.write_bytes(o.range_proof.view_of())
+    w.write_authority(o.owner)
+    match o.stealth_memo {
+        .Some(m) => { w.write_bool(true); w.write_stealth_confirmation(m) },
+        .None => w.write_bool(false),
+    }
+}
+
+pub fn Reader.read_blind_output(mut r: Reader) -> BlindOutput fails { std.Malformed } {
+    let o = BlindOutput {}
+    o.commitment = r.read_commitment()?
+    o.range_proof = r.read_bytes()?
+    o.owner = r.read_authority()?
+    o.stealth_memo = match r.read_bool()? { true => .Some(r.read_stealth_confirmation()?), false => .None }
+    o
+}
+
+pub fn write_id_vec(mut w: Writer, ids: Vec<ObjectId>) {
+    let s = sorted_ids(ids)
+    w.write_varint(s.len())
+    for id in s { w.write_typed_id(id) }
+}
+
+pub fn read_id_vec(mut r: Reader, space: u8, object_type: u8) -> Vec<ObjectId> fails { std.Malformed } {
+    let out: Vec<ObjectId> = []
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { out.push(r.read_typed_id(space, object_type)?); i += 1 }
+    out
+}
+
+pub fn write_time_vec(mut w: Writer, ts: Vec<TimePointSec>) {
+    let out: Vec<TimePointSec> = []
+    for t in ts { out.push(t) }
+    out.sort_by { a, b => a.sec_since_epoch.cmp(b.sec_since_epoch) }
+    w.write_varint(out.len())
+    for t in out { w.write_time_point_sec(t) }
+}
+
+pub fn Writer.write_restriction(mut w: Writer, x: Restriction) {
+    w.write_varint(x.member_index.to_u64())
+    w.write_varint(x.restriction_type.to_u64())
+    match x.argument {
+        .VoidArg => w.write_varint(0),
+        .BoolArg(v) => { w.write_varint(1); w.write_bool(v) },
+        .IntArg(v) => { w.write_varint(2); w.write_i64(v) },
+        .StrArg(v) => { w.write_varint(3); w.write_str(v) },
+        .TimeArg(v) => { w.write_varint(4); w.write_time_point_sec(v) },
+        .KeyArg(v) => { w.write_varint(5); w.write_public_key(v) },
+        .ShaArg(v) => { w.write_varint(6); w.write_sha256(v) },
+        .IdArg(v) => { w.write_varint(7); w.write_typed_id(v) },
+        .AccountIdArg(v) => { w.write_varint(7); w.write_typed_id(v) },
+        .AssetIdArg(v) => { w.write_varint(8); w.write_typed_id(v) },
+        .ForceSettlementIdArg(v) => { w.write_varint(9); w.write_typed_id(v) },
+        .CommitteeMemberIdArg(v) => { w.write_varint(10); w.write_typed_id(v) },
+        .WitnessIdArg(v) => { w.write_varint(11); w.write_typed_id(v) },
+        .LimitOrderIdArg(v) => { w.write_varint(12); w.write_typed_id(v) },
+        .CallOrderIdArg(v) => { w.write_varint(13); w.write_typed_id(v) },
+        .CustomIdArg(v) => { w.write_varint(14); w.write_typed_id(v) },
+        .ProposalIdArg(v) => { w.write_varint(15); w.write_typed_id(v) },
+        .WithdrawPermissionIdArg(v) => { w.write_varint(16); w.write_typed_id(v) },
+        .VestingBalanceIdArg(v) => { w.write_varint(17); w.write_typed_id(v) },
+        .WorkerIdArg(v) => { w.write_varint(18); w.write_typed_id(v) },
+        .BalanceIdArg(v) => { w.write_varint(19); w.write_typed_id(v) },
+        .BoolSet(vs) => { w.write_varint(20); w.write_varint(vs.len()); for v in vs { w.write_bool(v) } },
+        .IntSet(vs) => { w.write_varint(21); let s = sorted_i64(vs); w.write_varint(s.len()); for v in s { w.write_i64(v) } },
+        .StrSet(vs) => { w.write_varint(22); let s = sorted_strs(vs); w.write_varint(s.len()); for v in s { w.write_str(v) } },
+        .TimeSet(vs) => { w.write_varint(23); write_time_vec(mut w, vs) },
+        .KeySet(vs) => { w.write_varint(24); let s = sorted_public_keys(vs); w.write_varint(s.len()); for v in s { w.write_public_key(v) } },
+        .ShaSet(vs) => {
+            w.write_varint(25)
+            let out: Vec<Sha256> = []
+            for v in vs { out.push(v) }
+            out.sort_by { a, b => cmp_bytes(a.bytes, b.bytes) }
+            w.write_varint(out.len())
+            for v in out { w.write_sha256(v) }
+        },
+        .AccountIdSet(vs) => { w.write_varint(26); write_id_vec(mut w, vs) },
+        .AssetIdSet(vs) => { w.write_varint(27); write_id_vec(mut w, vs) },
+        .ForceSettlementIdSet(vs) => { w.write_varint(28); write_id_vec(mut w, vs) },
+        .CommitteeMemberIdSet(vs) => { w.write_varint(29); write_id_vec(mut w, vs) },
+        .WitnessIdSet(vs) => { w.write_varint(30); write_id_vec(mut w, vs) },
+        .LimitOrderIdSet(vs) => { w.write_varint(31); write_id_vec(mut w, vs) },
+        .CallOrderIdSet(vs) => { w.write_varint(32); write_id_vec(mut w, vs) },
+        .CustomIdSet(vs) => { w.write_varint(33); write_id_vec(mut w, vs) },
+        .ProposalIdSet(vs) => { w.write_varint(34); write_id_vec(mut w, vs) },
+        .WithdrawPermissionIdSet(vs) => { w.write_varint(35); write_id_vec(mut w, vs) },
+        .VestingBalanceIdSet(vs) => { w.write_varint(36); write_id_vec(mut w, vs) },
+        .WorkerIdSet(vs) => { w.write_varint(37); write_id_vec(mut w, vs) },
+        .BalanceIdSet(vs) => { w.write_varint(38); write_id_vec(mut w, vs) },
+        .RestrictionList(vs) => {
+            w.write_varint(39)
+            w.write_varint(vs.len())
+            for v in vs { w.write_restriction(v) }
+        },
+        .RestrictionListList(vs) => {
+            w.write_varint(40)
+            w.write_varint(vs.len())
+            for sub in vs {
+                w.write_varint(sub.len())
+                for v in sub { w.write_restriction(v) }
+            }
+        },
+        .VariantAssert { tag, restrictions } => {
+            w.write_varint(41)
+            w.write_i64(tag)
+            w.write_varint(restrictions.len())
+            for v in restrictions { w.write_restriction(v) }
+        },
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_restriction(mut r: Reader) -> Restriction fails { std.Malformed } {
+    let member_index = r.read_varint()?.to_u32()
+    let restriction_type = r.read_varint()?.to_u32()
+    let tag = r.read_varint()?
+    let arg: RestrictionArgument = if tag == 0 {
+        .VoidArg
+    } else if tag == 1 {
+        .BoolArg(r.read_bool()?)
+    } else if tag == 2 {
+        .IntArg(r.read_i64()?)
+    } else if tag == 3 {
+        .StrArg(r.read_str()?)
+    } else if tag == 4 {
+        .TimeArg(r.read_time_point_sec()?)
+    } else if tag == 5 {
+        .KeyArg(r.read_public_key()?)
+    } else if tag == 6 {
+        .ShaArg(r.read_sha256()?)
+    } else if tag == 7 {
+        .AccountIdArg(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?)
+    } else if tag == 8 {
+        .AssetIdArg(r.read_typed_id(1, ASSET_OBJECT_TYPE)?)
+    } else if tag == 9 {
+        .ForceSettlementIdArg(r.read_typed_id(1, FORCE_SETTLEMENT_OBJECT_TYPE)?)
+    } else if tag == 10 {
+        .CommitteeMemberIdArg(r.read_typed_id(1, COMMITTEE_MEMBER_OBJECT_TYPE)?)
+    } else if tag == 11 {
+        .WitnessIdArg(r.read_typed_id(1, WITNESS_OBJECT_TYPE)?)
+    } else if tag == 12 {
+        .LimitOrderIdArg(r.read_typed_id(1, LIMIT_ORDER_OBJECT_TYPE)?)
+    } else if tag == 13 {
+        .CallOrderIdArg(r.read_typed_id(1, CALL_ORDER_OBJECT_TYPE)?)
+    } else if tag == 14 {
+        .CustomIdArg(r.read_typed_id(1, CUSTOM_OBJECT_TYPE)?)
+    } else if tag == 15 {
+        .ProposalIdArg(r.read_typed_id(1, PROPOSAL_OBJECT_TYPE)?)
+    } else if tag == 16 {
+        .WithdrawPermissionIdArg(r.read_typed_id(1, WITHDRAW_PERMISSION_OBJECT_TYPE)?)
+    } else if tag == 17 {
+        .VestingBalanceIdArg(r.read_typed_id(1, VESTING_BALANCE_OBJECT_TYPE)?)
+    } else if tag == 18 {
+        .WorkerIdArg(r.read_typed_id(1, WORKER_OBJECT_TYPE)?)
+    } else if tag == 19 {
+        .BalanceIdArg(r.read_typed_id(1, BALANCE_OBJECT_TYPE)?)
+    } else if tag == 20 {
+        let cnt = r.read_varint()?
+        let vs: Vec<bool> = []
+        let i: u64 = 0
+        while i < cnt { vs.push(r.read_bool()?); i += 1 }
+        .BoolSet(vs)
+    } else if tag == 21 {
+        let cnt = r.read_varint()?
+        let vs: Vec<i64> = []
+        let i: u64 = 0
+        while i < cnt { vs.push(r.read_i64()?); i += 1 }
+        .IntSet(vs)
+    } else if tag == 22 {
+        let cnt = r.read_varint()?
+        let vs: Vec<str> = []
+        let i: u64 = 0
+        while i < cnt { vs.push(r.read_str()?); i += 1 }
+        .StrSet(vs)
+    } else if tag == 23 {
+        let cnt = r.read_varint()?
+        let vs: Vec<TimePointSec> = []
+        let i: u64 = 0
+        while i < cnt { vs.push(r.read_time_point_sec()?); i += 1 }
+        .TimeSet(vs)
+    } else if tag == 24 {
+        let cnt = r.read_varint()?
+        let vs: Vec<PublicKey> = []
+        let i: u64 = 0
+        while i < cnt { vs.push(r.read_public_key()?); i += 1 }
+        .KeySet(vs)
+    } else if tag == 25 {
+        let cnt = r.read_varint()?
+        let vs: Vec<Sha256> = []
+        let i: u64 = 0
+        while i < cnt { vs.push(r.read_sha256()?); i += 1 }
+        .ShaSet(vs)
+    } else if tag == 26 { .AccountIdSet(read_id_vec(mut r, 1, ACCOUNT_OBJECT_TYPE)?) }
+    else if tag == 27 { .AssetIdSet(read_id_vec(mut r, 1, ASSET_OBJECT_TYPE)?) }
+    else if tag == 28 { .ForceSettlementIdSet(read_id_vec(mut r, 1, FORCE_SETTLEMENT_OBJECT_TYPE)?) }
+    else if tag == 29 { .CommitteeMemberIdSet(read_id_vec(mut r, 1, COMMITTEE_MEMBER_OBJECT_TYPE)?) }
+    else if tag == 30 { .WitnessIdSet(read_id_vec(mut r, 1, WITNESS_OBJECT_TYPE)?) }
+    else if tag == 31 { .LimitOrderIdSet(read_id_vec(mut r, 1, LIMIT_ORDER_OBJECT_TYPE)?) }
+    else if tag == 32 { .CallOrderIdSet(read_id_vec(mut r, 1, CALL_ORDER_OBJECT_TYPE)?) }
+    else if tag == 33 { .CustomIdSet(read_id_vec(mut r, 1, CUSTOM_OBJECT_TYPE)?) }
+    else if tag == 34 { .ProposalIdSet(read_id_vec(mut r, 1, PROPOSAL_OBJECT_TYPE)?) }
+    else if tag == 35 { .WithdrawPermissionIdSet(read_id_vec(mut r, 1, WITHDRAW_PERMISSION_OBJECT_TYPE)?) }
+    else if tag == 36 { .VestingBalanceIdSet(read_id_vec(mut r, 1, VESTING_BALANCE_OBJECT_TYPE)?) }
+    else if tag == 37 { .WorkerIdSet(read_id_vec(mut r, 1, WORKER_OBJECT_TYPE)?) }
+    else if tag == 38 { .BalanceIdSet(read_id_vec(mut r, 1, BALANCE_OBJECT_TYPE)?) }
+    else if tag == 39 {
+        let cnt = r.read_varint()?
+        let vs: Vec<Restriction> = []
+        let i: u64 = 0
+        while i < cnt { vs.push(r.read_restriction()?); i += 1 }
+        .RestrictionList(vs)
+    } else if tag == 40 {
+        let cnt = r.read_varint()?
+        let vs: Vec<Vec<Restriction>> = []
+        let i: u64 = 0
+        while i < cnt {
+            let sub_cnt = r.read_varint()?
+            let sub: Vec<Restriction> = []
+            let j: u64 = 0
+            while j < sub_cnt { sub.push(r.read_restriction()?); j += 1 }
+            vs.push(sub)
+            i += 1
+        }
+        .RestrictionListList(vs)
+    } else if tag == 41 {
+        let vtag = r.read_i64()?
+        let cnt = r.read_varint()?
+        let vs: Vec<Restriction> = []
+        let i: u64 = 0
+        while i < cnt { vs.push(r.read_restriction()?); i += 1 }
+        .VariantAssert { tag: vtag, restrictions: vs }
+    } else {
+        fail std.Malformed { at: r.pos }
+    }
+    r.read_extensions_type()?
+    Restriction { member_index: member_index, restriction_type: restriction_type, argument: arg }
+}

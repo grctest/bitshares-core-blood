@@ -1,0 +1,426 @@
+// Real signature recovery and authority checking against chain state.
+namespace bitshares.app
+
+pub struct AuthorityChecker {
+    pub signed_keys: Vec<bitshares.protocol.PublicKey> = []
+    pub used: Vec<bool> = []
+    pub available_keys: Vec<bitshares.protocol.PublicKey> = []
+    pub approved_by: Vec<bitshares.protocol.ObjectId> = []
+    pub allow_owner: bool = true
+    pub max_depth: u32 = 2
+}
+
+pub fn AuthorityChecker.new(
+    signed_keys: Vec<bitshares.protocol.PublicKey>,
+    available_keys: Vec<bitshares.protocol.PublicKey>,
+    allow_owner: bool,
+    max_depth: u32
+) -> AuthorityChecker {
+    let st = AuthorityChecker {}
+    let i: u64 = 0
+    while i < signed_keys.len() {
+        st.signed_keys.push(signed_keys[i])
+        st.used.push(false)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < available_keys.len() {
+        st.available_keys.push(available_keys[j])
+        j += 1
+    }
+    st.approved_by.push(bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_TEMP_ACCOUNT))
+    st.allow_owner = allow_owner
+    st.max_depth = max_depth
+    st
+}
+
+fn key_in(xs: Vec<bitshares.protocol.PublicKey>, k: bitshares.protocol.PublicKey) -> bool {
+    for x in xs { if x == k { return true } }
+    false
+}
+
+fn id_in(xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+fn checker_signed_by(mut st: AuthorityChecker, k: bitshares.protocol.PublicKey) -> bool {
+    let i: u64 = 0
+    while i < st.signed_keys.len() {
+        if st.signed_keys[i] == k {
+            st.used[i] = true
+            return true
+        }
+        i += 1
+    }
+    if key_in(st.available_keys, k) {
+        st.signed_keys.push(k)
+        st.used.push(true)
+        return true
+    }
+    false
+}
+
+fn checker_signed_by_address(mut st: AuthorityChecker, addr: bitshares.protocol.Address) -> bool {
+    let i: u64 = 0
+    while i < st.signed_keys.len() {
+        if bitshares.protocol.public_key_matches_address(st.signed_keys[i], addr) {
+            st.used[i] = true
+            return true
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < st.available_keys.len() {
+        let k = st.available_keys[j]
+        if bitshares.protocol.public_key_matches_address(k, addr) {
+            return checker_signed_by(mut st, k)
+        }
+        j += 1
+    }
+    false
+}
+
+fn checker_check_auth(
+    mut st: AuthorityChecker,
+    db: bitshares.chain.Database,
+    auth: bitshares.protocol.Authority,
+    depth: u32
+) -> bool {
+    let total: u64 = 0
+    let keys = auth.key_auths.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let wt = auth.key_auths.lookup(k) ?? 0
+        if checker_signed_by(mut st, k) {
+            total += wt.to_u64()
+            if total >= auth.weight_threshold.to_u64() { return true }
+        }
+        i += 1
+    }
+    let addrs = auth.address_auths.keys()
+    let j: u64 = 0
+    while j < addrs.len() {
+        let a = addrs[j]
+        let wt = auth.address_auths.lookup(a) ?? 0
+        if checker_signed_by_address(mut st, a) {
+            total += wt.to_u64()
+            if total >= auth.weight_threshold.to_u64() { return true }
+        }
+        j += 1
+    }
+    let accts = auth.account_auths.keys()
+    let n: u64 = 0
+    while n < accts.len() {
+        let acct = accts[n]
+        let wt = auth.account_auths.lookup(acct) ?? 0
+        if id_in(st.approved_by, acct) {
+            total += wt.to_u64()
+            if total >= auth.weight_threshold.to_u64() { return true }
+        } else if depth < st.max_depth {
+            let ok = false
+            match db.accounts.lookup(acct) {
+                .Some(acc) => {
+                    let active = acc.active.clone()
+                    if checker_check_auth(mut st, db, active, depth + 1) { ok = true }
+                    if !ok && st.allow_owner {
+                        let owner = acc.owner.clone()
+                        if checker_check_auth(mut st, db, owner, depth + 1) { ok = true }
+                    }
+                },
+                .None => (),
+            }
+            if ok {
+                st.approved_by.push(acct)
+                total += wt.to_u64()
+                if total >= auth.weight_threshold.to_u64() { return true }
+            }
+        }
+        n += 1
+    }
+    total >= auth.weight_threshold.to_u64()
+}
+
+pub fn transaction_signature_keys(
+    trx: bitshares.protocol.SignedTransaction,
+    chain_id: bitshares.protocol.Sha256
+) -> (Vec<bitshares.protocol.PublicKey>, bool) {
+    let sig_keys: Vec<bitshares.protocol.PublicKey> = []
+    let digest = bitshares.protocol.Transaction.sig_digest(trx.transaction, chain_id)
+    for sig in trx.signatures {
+        let recovered = bitshares.protocol.secp256k1_recover(digest.bytes, sig)
+        match recovered {
+            .Some(k) => {
+                if key_in(sig_keys, k) { return (sig_keys, false) }
+                sig_keys.push(k)
+            },
+            .None => return (sig_keys, false),
+        }
+    }
+    (sig_keys, true)
+}
+
+fn custom_authority_ok(
+    mut st: AuthorityChecker,
+    db: bitshares.chain.Database,
+    acct: bitshares.protocol.ObjectId,
+    op: bitshares.protocol.Operation
+) -> bool {
+    let now = db.head_block_time()
+    let viable = db.get_viable_custom_authorities(acct, op.tag().to_u32(), now)
+    for ca in viable {
+        let ok = true
+        for pair in ca.restrictions {
+            let res = bitshares.protocol.evaluate_restriction(op, pair.1.clone())
+            if !res.success { ok = false }
+        }
+        if ok {
+            let auth = ca.auth.clone()
+            if checker_check_auth(mut st, db, auth, 0) { return true }
+        }
+    }
+    false
+}
+
+fn check_transaction_authorities(
+    mut st: AuthorityChecker,
+    db: bitshares.chain.Database,
+    trx: bitshares.protocol.SignedTransaction,
+    ignore_custom_op_auths: bool
+) -> bool {
+    let required_owner: Vec<bitshares.protocol.ObjectId> = []
+    let required_active: Vec<bitshares.protocol.ObjectId> = []
+    let other: Vec<bitshares.protocol.Authority> = []
+
+    let ops = trx.transaction.operations
+    let oi: u64 = 0
+    while oi < ops.len() {
+        let op = ops[oi].clone()
+        let req = bitshares.protocol.operation_get_required_authorities(op.clone(), ignore_custom_op_auths)
+        // Active accounts may be satisfied by a viable custom authority for this operation.
+        for acct in req.active {
+            let satisfied = false
+            if custom_authority_ok(mut st, db, acct, op.clone()) { satisfied = true }
+            if !satisfied && !id_in(required_active, acct) {
+                required_active.push(acct)
+            }
+        }
+        for o in req.owner {
+            if !id_in(required_owner, o) { required_owner.push(o) }
+        }
+        for a in req.other { other.push(a.clone()) }
+        oi += 1
+    }
+
+    for auth in other {
+        if !checker_check_auth(mut st, db, auth, 0) { return false }
+    }
+    for id in required_owner {
+        match db.accounts.lookup(id) {
+            .Some(acc) => {
+                let owner = acc.owner.clone()
+                if !checker_check_auth(mut st, db, owner, 0) { return false }
+            },
+            .None => return false,
+        }
+    }
+    for id in required_active {
+        let ok = false
+        match db.accounts.lookup(id) {
+            .Some(acc) => {
+                let active = acc.active.clone()
+                if checker_check_auth(mut st, db, active, 0) { ok = true }
+                if !ok {
+                    let owner = acc.owner.clone()
+                    if checker_check_auth(mut st, db, owner, 0) { ok = true }
+                }
+            },
+            .None => (),
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn verify_signed_transaction(
+    db: bitshares.chain.Database,
+    trx: bitshares.protocol.SignedTransaction
+) -> bool {
+    let valid = try {
+        bitshares.protocol.Transaction.validate(trx.transaction)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !valid { return false }
+    let chain_id = db.chain_property.chain_id
+    let res = transaction_signature_keys(trx.clone(), chain_id)
+    let sig_keys = res.0
+    if !res.1 { return false }
+    let chain_time = db.head_block_time().sec_since_epoch
+    let allow_owner = chain_time >= bitshares.chain.HARDFORK_CORE_584_TIME
+    let ignore_custom = chain_time <= bitshares.chain.HARDFORK_CORE_210_TIME
+    let max_depth = db.global_property.parameters.max_authority_depth.to_u32()
+    let st = AuthorityChecker.new(sig_keys.clone(), [], allow_owner, max_depth)
+    let ok = check_transaction_authorities(mut st, db, trx, ignore_custom)
+    if !ok { return false }
+    // chain::verify_authority rejects unused signatures.
+    let i: u64 = 0
+    while i < st.used.len() {
+        if !st.used[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn required_transaction_signatures(
+    db: bitshares.chain.Database,
+    trx: bitshares.protocol.SignedTransaction,
+    available_keys: Vec<bitshares.protocol.PublicKey>
+) -> Vec<bitshares.protocol.PublicKey> {
+    let chain_id = db.chain_property.chain_id
+    let res = transaction_signature_keys(trx.clone(), chain_id)
+    if !res.1 { return [] }
+    let sig_keys = res.0
+    let orig_len = sig_keys.len()
+    let chain_time = db.head_block_time().sec_since_epoch
+    let allow_owner = chain_time >= bitshares.chain.HARDFORK_CORE_584_TIME
+    let ignore_custom = chain_time <= bitshares.chain.HARDFORK_CORE_210_TIME
+    let max_depth = db.global_property.parameters.max_authority_depth.to_u32()
+    let st = AuthorityChecker.new(sig_keys.clone(), available_keys.clone(), allow_owner, max_depth)
+    let _ = check_transaction_authorities(mut st, db, trx, ignore_custom)
+    let out: Vec<bitshares.protocol.PublicKey> = []
+    let i: u64 = orig_len
+    while i < st.signed_keys.len() {
+        let k = st.signed_keys[i]
+        if i < st.used.len() && st.used[i] && !key_in(sig_keys, k) && !key_in(out, k) {
+            out.push(k)
+        }
+        i += 1
+    }
+    out
+}
+
+fn collect_auth_info(
+    db: bitshares.chain.Database,
+    auth: bitshares.protocol.Authority,
+    depth: u32,
+    max_depth: u32,
+    allow_owner: bool,
+    mut keys: Vec<bitshares.protocol.PublicKey>,
+    mut addrs: Vec<bitshares.protocol.Address>
+) {
+    for k in auth.key_auths.keys() { if !key_in(keys, k) { keys.push(k) } }
+    for a in auth.address_auths.keys() {
+        let found = false
+        for x in addrs { if x == a { found = true } }
+        if !found { addrs.push(a) }
+    }
+    if depth >= max_depth { return }
+    let accts = auth.account_auths.keys()
+    let i: u64 = 0
+    while i < accts.len() {
+        match db.accounts.lookup(accts[i]) {
+            .Some(acc) => {
+                let active = acc.active.clone()
+                collect_auth_info(db, active, depth + 1, max_depth, allow_owner, mut keys, mut addrs)
+                if allow_owner {
+                    let owner = acc.owner.clone()
+                    collect_auth_info(db, owner, depth + 1, max_depth, allow_owner, mut keys, mut addrs)
+                }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+}
+
+pub fn potential_signature_keys(
+    db: bitshares.chain.Database,
+    trx: bitshares.protocol.SignedTransaction
+) -> Vec<bitshares.protocol.PublicKey> {
+    let keys: Vec<bitshares.protocol.PublicKey> = []
+    let addrs: Vec<bitshares.protocol.Address> = []
+    let max_depth = db.global_property.parameters.max_authority_depth.to_u32()
+    let chain_time = db.head_block_time().sec_since_epoch
+    let ignore_custom = chain_time <= bitshares.chain.HARDFORK_CORE_210_TIME
+    for op in trx.transaction.operations {
+        let req = bitshares.protocol.operation_get_required_authorities(op, ignore_custom)
+        for id in req.active {
+            match db.accounts.lookup(id) {
+                .Some(acc) => {
+                    collect_auth_info(db, acc.active.clone(), 0, max_depth, true, mut keys, mut addrs)
+                    collect_auth_info(db, acc.owner.clone(), 0, max_depth, true, mut keys, mut addrs)
+                },
+                .None => (),
+            }
+        }
+        for id in req.owner {
+            match db.accounts.lookup(id) {
+                .Some(acc) => collect_auth_info(db, acc.owner.clone(), 0, max_depth, true, mut keys, mut addrs),
+                .None => (),
+            }
+        }
+        for auth in req.other {
+            collect_auth_info(db, auth, 0, max_depth, true, mut keys, mut addrs)
+        }
+    }
+    keys
+}
+
+pub fn potential_address_signatures(
+    db: bitshares.chain.Database,
+    trx: bitshares.protocol.SignedTransaction
+) -> Vec<bitshares.protocol.Address> {
+    let addrs: Vec<bitshares.protocol.Address> = []
+    let keys: Vec<bitshares.protocol.PublicKey> = []
+    let max_depth = db.global_property.parameters.max_authority_depth.to_u32()
+    let chain_time = db.head_block_time().sec_since_epoch
+    let ignore_custom = chain_time <= bitshares.chain.HARDFORK_CORE_210_TIME
+    for op in trx.transaction.operations {
+        let req = bitshares.protocol.operation_get_required_authorities(op, ignore_custom)
+        for id in req.active {
+            match db.accounts.lookup(id) {
+                .Some(acc) => {
+                    collect_auth_info(db, acc.active.clone(), 0, max_depth, true, mut keys, mut addrs)
+                },
+                .None => (),
+            }
+        }
+        for id in req.owner {
+            match db.accounts.lookup(id) {
+                .Some(acc) => collect_auth_info(db, acc.owner.clone(), 0, max_depth, true, mut keys, mut addrs),
+                .None => (),
+            }
+        }
+    }
+    addrs
+}
+
+pub fn verify_account_authority_db(
+    db: bitshares.chain.Database,
+    account_id: bitshares.protocol.ObjectId,
+    signers: Vec<bitshares.protocol.PublicKey>
+) -> bool {
+    let acct = match db.accounts.lookup(account_id) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let max_depth = db.global_property.parameters.max_authority_depth.to_u32()
+    let st = AuthorityChecker.new(signers.clone(), [], true, max_depth)
+    let ok = false
+    let active = acct.active.clone()
+    if checker_check_auth(mut st, db, active, 0) { ok = true }
+    if !ok {
+        let owner = acct.owner.clone()
+        if checker_check_auth(mut st, db, owner, 0) { ok = true }
+    }
+    if !ok { return false }
+    let i: u64 = 0
+    while i < st.used.len() {
+        if !st.used[i] { return false }
+        i += 1
+    }
+    true
+}

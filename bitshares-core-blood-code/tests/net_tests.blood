@@ -32,3 +32,132 @@ test "node peers and peer database" {
     let merged = bitshares.net.merge_peer_lists([peer.clone()], [peer.clone()])
     assert merged.len() == 1
 }
+
+test "message serialization and connection framing" {
+    let payload: Vec<u8> = [9, 8, 7, 6, 5]
+    let m = bitshares.net.build_message(bitshares.net.TRX_MESSAGE_TYPE, payload.view_of())
+    let bytes = m.to_bytes()
+    assert bytes.len() == 13
+    let parsed = bitshares.net.Message.from_bytes(bytes.view_of())?
+    assert parsed.header.msg_type == 1000
+    assert parsed.header.size == 5
+    assert parsed.data.len() == 5
+    assert parsed.data[0] == 9
+    let conn = bitshares.net.MessageOrientedConnection.new()
+    conn.connect_to("127.0.0.1:1776".clone())
+    conn.send_message(m.clone())
+    assert conn.messages_sent == 1
+    assert conn.total_bytes_sent() == 13
+    let peer_conn = bitshares.net.MessageOrientedConnection.new()
+    peer_conn.accept()
+    peer_conn.receive_bytes(bytes.view_of())
+    let got = peer_conn.try_read_message()
+    assert got is .Some(_)
+    match got {
+        .Some(x) => assert x.header.msg_type == 1000 && x.data.len() == 5,
+        .None => assert false,
+    }
+}
+
+test "core message codecs roundtrip" {
+    let hello = bitshares.net.HelloMessage {}
+    hello.user_agent = "agent".clone()
+    hello.core_protocol_version = bitshares.net.CORE_PROTOCOL_VERSION
+    hello.inbound_port = 1776
+    let hb = bitshares.net.encode_hello_message(hello)
+    let hd = bitshares.net.decode_hello_message(hb.view_of())?
+    assert hd.user_agent == "agent"
+    assert hd.core_protocol_version == bitshares.net.CORE_PROTOCOL_VERSION
+    assert hd.inbound_port == 1776
+    let inv = bitshares.net.ItemIdsInventoryMessage {}
+    inv.item_type = bitshares.net.BLOCK_MESSAGE_TYPE
+    let h = bitshares.net.ItemHash { bytes: [3; 20] }
+    inv.item_hashes_available.push(h)
+    let ib = bitshares.net.encode_item_ids_inventory_message(inv)
+    let id = bitshares.net.decode_item_ids_inventory_message(ib.view_of())?
+    assert id.item_type == bitshares.net.BLOCK_MESSAGE_TYPE
+    assert id.item_hashes_available.len() == 1 && id.item_hashes_available[0] == h
+    let addr = bitshares.net.AddressMessage { addresses: ["1.2.3.4:5".clone()] }
+    let ab = bitshares.net.encode_address_message(addr)
+    let ad = bitshares.net.decode_address_message(ab.view_of())?
+    assert ad.addresses.len() == 1 && ad.addresses[0] == "1.2.3.4:5"
+    let tr = bitshares.protocol.Transaction {}
+    tr.operations.push(.Transfer(bitshares.protocol.TransferOperation {}))
+    let p = bitshares.protocol.ProcessedTransaction {}
+    p.transaction = tr
+    let tm = bitshares.net.TrxMessage { trx: p }
+    let tmb = bitshares.net.encode_trx_message(tm)
+    let tmd = bitshares.net.decode_trx_message(tmb.view_of())?
+    assert tmd.trx.transaction.operations.len() == 1
+}
+
+test "node handshake broadcast inventory and sync" {
+    let db1 = bitshares.chain.Database.new()
+    let db2 = bitshares.chain.Database.new()
+    let n1 = bitshares.net.Node.new_with_database(db1)
+    let n2 = bitshares.net.Node.new_with_database(db2)
+    n1.connect_to_peer("peer2".clone())
+    n2.connect_to_peer("peer1".clone())
+    let c2 = n2.connection("peer1") ?? bitshares.net.PeerConnection {}
+    assert c2.outbox[0].header.msg_type == bitshares.net.HELLO_MESSAGE_TYPE
+    let hello_bytes = c2.outbox[0].to_bytes()
+    let resp = n1.deliver_incoming("peer2".clone(), hello_bytes.view_of())
+    assert resp.len() == 1
+    assert resp[0].header.msg_type == bitshares.net.CONNECTION_ACCEPTED_MESSAGE_TYPE
+    let c1 = n1.connection("peer2") ?? bitshares.net.PeerConnection {}
+    assert c1.connected && c1.handshake_complete
+    let c2b = n2.connection("peer1") ?? bitshares.net.PeerConnection {}
+    let accept_bytes = c2b.outbox[0].to_bytes()
+    let _ = n2.deliver_incoming("peer1".clone(), accept_bytes.view_of())
+    let c2c = n2.connection("peer1") ?? bitshares.net.PeerConnection {}
+    assert c2c.connected && c2c.handshake_complete
+    // Transaction broadcast and relay
+    let trx = bitshares.protocol.SignedTransaction {}
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = bitshares.protocol.account_id(0)
+    tr.to = bitshares.protocol.account_id(1)
+    tr.amount = bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0))
+    trx.transaction.operations.push(.Transfer(tr))
+    n1.broadcast_transaction(trx.clone())
+    let c1b = n1.connection("peer2") ?? bitshares.net.PeerConnection {}
+    let last_idx = c1b.outbox.len() - 1
+    let trx_msg = c1b.outbox[last_idx].to_bytes()
+    let _ = n2.deliver_incoming("peer1".clone(), trx_msg.view_of())
+    assert n2.transactions_received == 1
+    // Fetch the transaction item from n2.
+    let fetch = bitshares.net.FetchItemsMessage {}
+    fetch.item_type = bitshares.net.TRX_MESSAGE_TYPE
+    let txid = bitshares.protocol.Transaction.id(trx.transaction)
+    fetch.items_to_fetch.push(bitshares.net.ItemHash { bytes: txid.bytes })
+    let fbytes = bitshares.net.encode_fetch_items_message(fetch)
+    let fresp = n2.handle_message("peer1".clone(), bitshares.net.build_message(bitshares.net.FETCH_ITEMS_MESSAGE_TYPE, fbytes.view_of()))
+    assert fresp.len() == 1
+    assert fresp[0].header.msg_type == bitshares.net.TRX_MESSAGE_TYPE
+    // Block broadcast is applied by peer.
+    let block = bitshares.protocol.SignedBlock {}
+    block.header.header.witness = bitshares.protocol.ObjectId { number: 10 }
+    n1.broadcast_block(block)
+    let c1c = n1.connection("peer2") ?? bitshares.net.PeerConnection {}
+    let blk_msg = c1c.outbox[c1c.outbox.len() - 1].to_bytes()
+    let _ = n2.deliver_incoming("peer1".clone(), blk_msg.view_of())
+    assert n2.blocks_received == 1
+    assert n2.database.head_block_num() == 1
+    // Address, time, firewall and connection listing requests.
+    let resp_addr = n1.handle_message("peer2".clone(), bitshares.net.build_message(bitshares.net.ADDRESS_REQUEST_MESSAGE_TYPE, []))
+    assert resp_addr.len() == 1 && resp_addr[0].header.msg_type == bitshares.net.ADDRESS_MESSAGE_TYPE
+    let resp_time = n1.handle_message("peer2".clone(), bitshares.net.build_message(bitshares.net.CURRENT_TIME_REQUEST_MESSAGE_TYPE, []))
+    assert resp_time.len() == 1 && resp_time[0].header.msg_type == bitshares.net.CURRENT_TIME_REPLY_MESSAGE_TYPE
+    let fw = bitshares.net.encode_check_firewall_message(bitshares.net.CheckFirewallMessage { token: "tok".clone() })
+    let resp_fw = n1.handle_message("peer2".clone(), bitshares.net.build_message(bitshares.net.CHECK_FIREWALL_MESSAGE_TYPE, fw.view_of()))
+    assert resp_fw.len() == 1 && resp_fw[0].header.msg_type == bitshares.net.CHECK_FIREWALL_REPLY_MESSAGE_TYPE
+    let resp_cc = n1.handle_message("peer2".clone(), bitshares.net.build_message(bitshares.net.GET_CURRENT_CONNECTIONS_REQUEST_MESSAGE_TYPE, []))
+    assert resp_cc.len() == 1 && resp_cc[0].header.msg_type == bitshares.net.GET_CURRENT_CONNECTIONS_REPLY_MESSAGE_TYPE
+    // Peer database banning.
+    let pdb = bitshares.net.PeerDatabase.new()
+    let p = bitshares.net.PeerInfo { address: "10.0.0.2:1776".clone() }
+    pdb.add(p)
+    assert pdb.find("10.0.0.2:1776") is .Some(_)
+    pdb.ban("10.0.0.2:1776")
+    assert pdb.is_banned("10.0.0.2:1776")
+    assert pdb.get_known_peers().len() == 0
+}

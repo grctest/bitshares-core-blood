@@ -20,3 +20,69 @@ pub fn EsObjects.should_include(e: EsObjects, id: bitshares.protocol.ObjectId) -
     for s in e.spaces_to_exclude { if s == id.space() { return false } }
     true
 }
+
+pub struct EsObjectsPlugin {
+    pub initialized: bool = false
+    pub running: bool = false
+    pub elasticsearch_url: str = "http://localhost:9200"
+    pub auth: str = ""
+    pub index_prefix: str = ""
+    pub bulk_replay: u32 = 10000
+    pub bulk_sync: u32 = 1000
+    pub start_es_after_block: u32 = 0
+    pub max_mapping_depth: u16 = 10
+    pub proposals_enabled: bool = true
+    pub proposals_store_updates: bool = false
+    pub proposals_no_delete: bool = true
+    pub accounts_enabled: bool = true
+    pub accounts_store_updates: bool = false
+    pub assets_enabled: bool = true
+    pub assets_store_updates: bool = false
+    pub balances_enabled: bool = true
+    pub balances_store_updates: bool = false
+    pub limit_orders_enabled: bool = true
+    pub limit_orders_store_updates: bool = false
+    pub limit_orders_no_delete: bool = false
+    pub asset_bitasset_enabled: bool = true
+    pub asset_bitasset_store_updates: bool = false
+    pub budget_enabled: bool = true
+    pub indexed_objects: Vec<bitshares.protocol.ObjectId> = []
+    pub filter: EsObjects = EsObjects {}
+}
+
+pub fn EsObjectsPlugin.plugin_name(_p: EsObjectsPlugin) -> str { "es_objects" }
+pub fn EsObjectsPlugin.plugin_description(_p: EsObjectsPlugin) -> str { "ElasticSearch objects plugin" }
+pub fn EsObjectsPlugin.plugin_initialize(mut p: EsObjectsPlugin, options: Map<str, str>) {
+    if options.lookup_str("es-objects-elasticsearch-url") is .Some(v) { p.elasticsearch_url = v.clone() }
+    if options.lookup_str("es-objects-auth") is .Some(v) { p.auth = v.clone() }
+    if options.lookup_str("es-objects-index-prefix") is .Some(v) { p.index_prefix = v.clone() }
+    if options.lookup_str("es-objects-bulk-replay") is .Some(v) { p.bulk_replay = (std.num.parse_u64(v) ?? 10000).to_u32() }
+    if options.lookup_str("es-objects-bulk-sync") is .Some(v) { p.bulk_sync = (std.num.parse_u64(v) ?? 1000).to_u32() }
+    if options.lookup_str("es-objects-start-es-after-block") is .Some(v) { p.start_es_after_block = (std.num.parse_u64(v) ?? 0).to_u32() }
+    if options.lookup_str("es-objects-max-mapping-depth") is .Some(v) { p.max_mapping_depth = (std.num.parse_u64(v) ?? 10).to_u16() }
+    if options.lookup_str("es-objects-proposals") is .Some(v) { p.proposals_enabled = v == "true" }
+    if options.lookup_str("es-objects-accounts") is .Some(v) { p.accounts_enabled = v == "true" }
+    if options.lookup_str("es-objects-assets") is .Some(v) { p.assets_enabled = v == "true" }
+    if options.lookup_str("es-objects-balances") is .Some(v) { p.balances_enabled = v == "true" }
+    if options.lookup_str("es-objects-limit-orders") is .Some(v) { p.limit_orders_enabled = v == "true" }
+    if options.lookup_str("es-objects-asset-bitasset") is .Some(v) { p.asset_bitasset_enabled = v == "true" }
+    if options.lookup_str("es-objects-budget-records") is .Some(v) { p.budget_enabled = v == "true" }
+    p.initialized = true
+}
+pub fn EsObjectsPlugin.plugin_startup(mut p: EsObjectsPlugin) { p.running = true }
+pub fn EsObjectsPlugin.plugin_shutdown(mut p: EsObjectsPlugin) { p.running = false }
+pub fn EsObjectsPlugin.is_running(p: EsObjectsPlugin) -> bool { p.running }
+
+pub fn EsObjectsPlugin.should_index_object(p: EsObjectsPlugin, id: bitshares.protocol.ObjectId) -> bool {
+    if !p.filter.should_include(id) { return false }
+    if id.object_type() == bitshares.protocol.ACCOUNT_OBJECT_TYPE { return p.accounts_enabled }
+    if id.object_type() == bitshares.protocol.ASSET_OBJECT_TYPE { return p.assets_enabled }
+    if id.object_type() == bitshares.protocol.PROPOSAL_OBJECT_TYPE { return p.proposals_enabled }
+    if id.object_type() == bitshares.protocol.LIMIT_ORDER_OBJECT_TYPE { return p.limit_orders_enabled }
+    if id.space() == 2 && id.object_type() == bitshares.chain.IMPL_ACCOUNT_BALANCE_TYPE { return p.balances_enabled }
+    true
+}
+
+pub fn EsObjectsPlugin.enqueue_object(mut p: EsObjectsPlugin, id: bitshares.protocol.ObjectId) {
+    if p.should_index_object(id) { p.indexed_objects.push(id) }
+}

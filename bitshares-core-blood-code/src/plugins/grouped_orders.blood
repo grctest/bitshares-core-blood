@@ -18,10 +18,168 @@ pub struct GroupedLimitOrders {
 
 pub struct GroupedOrdersPlugin {
     pub initialized: bool = false
+    pub tracked_groups: Vec<u16> = [10, 100]
 }
 
 pub fn GroupedOrdersPlugin.plugin_name(_p: GroupedOrdersPlugin) -> str { "grouped_orders" }
 pub fn GroupedOrdersPlugin.plugin_description(_p: GroupedOrdersPlugin) -> str { "Grouped orders plugin" }
-pub fn GroupedOrdersPlugin.plugin_initialize(mut p: GroupedOrdersPlugin, options: Map<str, str>) -> () { let _ = options; p.initialized = true }
+pub fn GroupedOrdersPlugin.plugin_initialize(mut p: GroupedOrdersPlugin, options: Map<str, str>) {
+    match options.lookup_str("tracked-groups") {
+        .Some(s) => {
+            let parsed: Vec<u16> = []
+            for part in s.split("[") {
+                for piece in part.split("]") {
+                    for item in piece.split(",") {
+                        let t = item.trim()
+                        if t.len() > 0 {
+                            let v = std.num.parse_u64(t) ?? 0
+                            if v > 0 && v <= 65535 { parsed.push(v.to_u16()) }
+                        }
+                    }
+                }
+            }
+            if parsed.len() > 0 { p.tracked_groups = parsed }
+        },
+        .None => (),
+    }
+    p.initialized = true
+}
 pub fn GroupedOrdersPlugin.plugin_startup(_p: GroupedOrdersPlugin) -> () {}
 pub fn GroupedOrdersPlugin.plugin_shutdown(_p: GroupedOrdersPlugin) -> () {}
+pub fn GroupedOrdersPlugin.get_tracked_groups(p: GroupedOrdersPlugin) -> Vec<u16> { p.tracked_groups.clone() }
+
+fn group_orders_side(
+    orders: Vec<bitshares.chain.LimitOrderObject>,
+    group: u16,
+    reject_above: Option<bitshares.protocol.Price>
+) -> Vec<GroupedLimitOrder> {
+    let sorted: Vec<bitshares.chain.LimitOrderObject> = []
+    for o in orders { sorted.push(o.clone()) }
+    sorted.sort_by { a, b => bitshares.protocol.Price.cmp_price(a.sell_price, b.sell_price) }
+    let out: Vec<GroupedLimitOrder> = []
+    let have_cur = false
+    let cur_min = bitshares.protocol.Price {}
+    let cur_max = bitshares.protocol.Price {}
+    let cur_total: i64 = 0
+    for o in sorted {
+        match reject_above {
+            .Some(p) => { if bitshares.protocol.Price.gt_price(o.sell_price, p) { continue } },
+            .None => (),
+        }
+        if !have_cur {
+            cur_min = o.sell_price
+            cur_max = o.sell_price
+            cur_total = o.for_sale
+            have_cur = true
+        } else {
+            let cap = bitshares.protocol.Price.mul_ratio(cur_min, 10000i64 + group.to_i64(), 10000) ?? cur_min
+            if !bitshares.protocol.Price.gt_price(o.sell_price, cap) {
+                if bitshares.protocol.Price.gt_price(o.sell_price, cur_max) { cur_max = o.sell_price }
+                cur_total += o.for_sale
+            } else {
+                let g = GroupedLimitOrder {}
+                g.key = "${group}"
+                g.price = cur_min
+                g.total_for_sale = cur_total
+                g.total_to_receive = try { bitshares.protocol.Price.mul_asset(cur_min, bitshares.protocol.Asset.new(cur_total, cur_min.base.asset_id))?.amount } catch { _ => 0 }
+                out.push(g)
+                cur_min = o.sell_price
+                cur_max = o.sell_price
+                cur_total = o.for_sale
+            }
+        }
+    }
+    if have_cur {
+        let g = GroupedLimitOrder {}
+        g.key = "${group}"
+        g.price = cur_min
+        g.total_for_sale = cur_total
+        g.total_to_receive = 0
+        out.push(g)
+    }
+    out
+}
+
+pub fn GroupedOrdersPlugin.get_grouped_orders(
+    p: GroupedOrdersPlugin,
+    db: bitshares.chain.Database,
+    base_id: bitshares.protocol.ObjectId,
+    quote_id: bitshares.protocol.ObjectId
+) -> GroupedLimitOrders {
+    let result = GroupedLimitOrders {}
+    result.base = base_id
+    result.quote = quote_id
+    for grp in p.tracked_groups {
+        let asks: Vec<bitshares.chain.LimitOrderObject> = []
+        let bids: Vec<bitshares.chain.LimitOrderObject> = []
+        let ids = db.limit_orders.keys()
+        for id in ids {
+            let o = db.limit_orders.lookup(id) ?? bitshares.chain.LimitOrderObject {}
+            if o.sell_price.base.asset_id == base_id && o.sell_price.quote.asset_id == quote_id { asks.push(o) }
+            else if o.sell_price.base.asset_id == quote_id && o.sell_price.quote.asset_id == base_id { bids.push(o) }
+        }
+        let a = group_orders_side(asks, grp, .None)
+        for x in a { result.asks.push(x.clone()) }
+        let b = group_orders_side(bids, grp, .None)
+        for x in b { result.bids.push(x.clone()) }
+    }
+    result
+}
+
+/// Returns groups of orders selling base for quote (used by OrdersApi).
+pub fn compute_limit_order_groups(
+    db: bitshares.chain.Database,
+    base_id: bitshares.protocol.ObjectId,
+    quote_id: bitshares.protocol.ObjectId,
+    group: u16,
+    start: Option<bitshares.protocol.Price>,
+    limit: u32
+) -> Vec<(bitshares.protocol.Price, bitshares.protocol.Price, i64)> {
+    let orders: Vec<bitshares.chain.LimitOrderObject> = []
+    let ids = db.limit_orders.keys()
+    for id in ids {
+        let o = db.limit_orders.lookup(id) ?? bitshares.chain.LimitOrderObject {}
+        if o.sell_price.base.asset_id == base_id && o.sell_price.quote.asset_id == quote_id {
+            match start {
+                .Some(p) => { if bitshares.protocol.Price.gt_price(o.sell_price, p) { continue } },
+                .None => (),
+            }
+            orders.push(o)
+        }
+    }
+    orders.sort_by { a, b => bitshares.protocol.Price.cmp_price(a.sell_price, b.sell_price) }
+    let out: Vec<(bitshares.protocol.Price, bitshares.protocol.Price, i64)> = []
+    let have_cur = false
+    let cur_min = bitshares.protocol.Price {}
+    let cur_max = bitshares.protocol.Price {}
+    let cur_total: i64 = 0
+    for o in orders {
+        if !have_cur {
+            cur_min = o.sell_price
+            cur_max = o.sell_price
+            cur_total = o.for_sale
+            have_cur = true
+        } else {
+            let cap = bitshares.protocol.Price.mul_ratio(cur_min, 10000i64 + group.to_i64(), 10000) ?? cur_min
+            if !bitshares.protocol.Price.gt_price(o.sell_price, cap) {
+                if bitshares.protocol.Price.gt_price(o.sell_price, cur_max) { cur_max = o.sell_price }
+                cur_total += o.for_sale
+            } else {
+                out.push((cur_min, cur_max, cur_total))
+                cur_min = o.sell_price
+                cur_max = o.sell_price
+                cur_total = o.for_sale
+            }
+        }
+    }
+    if have_cur { out.push((cur_min, cur_max, cur_total)) }
+    // API returns groups in descending price order.
+    let desc: Vec<(bitshares.protocol.Price, bitshares.protocol.Price, i64)> = []
+    let idx = out.len()
+    while idx > 0 {
+        idx -= 1
+        desc.push(out[idx])
+        if limit > 0 && desc.len() >= limit.to_u64() { break }
+    }
+    desc
+}

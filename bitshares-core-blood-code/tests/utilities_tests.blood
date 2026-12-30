@@ -6,10 +6,19 @@ test "key conversion wif roundtrip" {
     assert wif.len() > 20
     let parsed = bitshares.utilities.wif_to_key(wif)
     assert parsed is .Some(_)
+    match parsed {
+        .Some(k) => {
+            for i in 0..32 { assert k.bytes[i] == key.bytes[i] }
+        },
+        .None => assert false,
+    }
+    assert bitshares.utilities.wif_to_key("not-a-wif") is .None
+    assert bitshares.utilities.wif_to_key("") is .None
 }
 
 test "string escape and padding ostream" {
-    assert bitshares.utilities.escape_string_for_c_source_code("a\"b\n") == "a\\\"b\\n"
+    assert bitshares.utilities.escape_string_for_c_source_code("a\"b\n") == "\"a\\\"b\\n\""
+    assert bitshares.utilities.escape_string_for_c_source_code("x\\y\t") == "\"x\\\\y\\t\""
     let out = bitshares.utilities.PaddingOStream {}
     let n = out.write_some(std.bytes.of_str("abc").view_of())
     assert n == 3
@@ -19,15 +28,30 @@ test "string escape and padding ostream" {
     assert flushed[15] == ' '
 }
 
-test "word list accessor and elasticsearch query" {
-    assert bitshares.words.word_at(0).len() > 0
+test "full word list and elasticsearch utilities" {
+    assert bitshares.words.word_at(0) == "a"
+    assert bitshares.words.word_at(1) == "aa"
+    assert bitshares.words.word_at(49743) == "zythum"
     assert bitshares.words.word_at(999999).len() > 0
-    assert bitshares.words.word_list_size() == 32
+    assert bitshares.words.word_list_size() == 49744
     let body = bitshares.utilities.elasticsearch_search_body("test-index", "transfer", 10)
     assert body.len() > 0
     assert bitshares.utilities.is_elasticsearch_running(bitshares.utilities.ElasticsearchConfig {})
+    let client = bitshares.utilities.EsClient.new("http://localhost:9200".clone(), "".clone())
+    assert client.check_status()
+    assert client.get_version() == "7.10.2"
+    assert client.check_version_7_or_above()
+    let bulk = bitshares.utilities.createBulk("{\"_index\":\"test\"}", "{\"a\":1}")
+    assert bulk.len() == 2
+    assert bulk[0].len() > 0
+    assert client.send_bulk(bulk)
+    assert client.bulk_batches.len() == 1
+    let _ = client.query("_search", "{\"query\":{}}")
+    assert client.requests.len() >= 1
 }
 
-test "tempdir returns default path" {
-    assert bitshares.utilities.temp_directory_path() == "/tmp"
+test "tempdir returns graphene temp path" {
+    assert bitshares.utilities.temp_directory_path() == "/tmp/graphene-tmp"
+    assert bitshares.utilities.temp_directory_path_or(.Some("/custom")) == "/custom"
+    assert bitshares.utilities.temp_directory_path_or(.None) == "/tmp/graphene-tmp"
 }

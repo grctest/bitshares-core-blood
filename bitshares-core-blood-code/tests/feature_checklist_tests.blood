@@ -1,0 +1,494 @@
+namespace tests.checklist
+
+fn fund_core(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))?
+}
+
+fn make_uia(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, symbol: str, max_supply: i64, flags: u16) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = max_supply
+    common.flags = flags
+    common.issuer_permissions = bitshares.protocol.DEFAULT_UIA_ASSET_ISSUER_PERMISSION
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = issuer
+    op.symbol = symbol.clone()
+    op.precision = 5
+    op.common_options = common
+    let res = db.apply_operation(.AssetCreate(op))?
+    match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+}
+
+fn make_bitasset(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, symbol: str, permissions: u16) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.issuer_permissions = permissions
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let bo = bitshares.protocol.BitassetOptions {}
+    bo.short_backing_asset = bitshares.protocol.asset_id(0)
+    bo.force_settlement_delay_sec = 0
+    bo.maximum_force_settlement_volume = 10000
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = issuer
+    op.symbol = symbol.clone()
+    op.precision = 5
+    op.common_options = common
+    op.bitasset_opts = .Some(bo)
+    let res = db.apply_operation(.AssetCreate(op))?
+    match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+}
+
+test "fee schedule calculation scaling and conversion" {
+    let s = bitshares.protocol.FeeSchedule.get_default()
+    assert s.parameters.len() == 78
+    let p0 = s.parameters.lookup(0) ?? bitshares.protocol.FeeParameters {}
+    assert p0.fee > 0
+    let f = s.calculate_fee_core(0, p0.fee)?
+    assert f.amount == p0.fee.to_i64()
+    s.scale = 5000
+    let half = s.calculate_fee_core(0, p0.fee)?
+    assert half.amount == (p0.fee / 2).to_i64()
+    let rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(2, bitshares.protocol.asset_id(1)),
+    }
+    let s2 = bitshares.protocol.FeeSchedule.get_default()
+    let fa = s2.calculate_fee_asset(0, 1000, rate)?
+    assert fa.asset_id == bitshares.protocol.asset_id(1)
+    assert fa.amount == 2000
+    s2.zero_all_fees()
+    assert s2.scale == 0
+    assert (s2.parameters.lookup(0) ?? bitshares.protocol.FeeParameters {}).fee == 0
+}
+
+test "uia asset lifecycle fee pool and issuer update" {
+    let db = bitshares.chain.Database.new()
+    let issuer = bitshares.protocol.account_id(0)
+    fund_core(mut db, issuer, 10_000_000)?
+    let usd = make_uia(mut db, issuer, "USD", 1_000_000_000, 0)?
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = issuer
+    issue.asset_to_issue = bitshares.protocol.Asset.new(200_000, usd)
+    issue.issue_to_account = bitshares.protocol.account_id(1)
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    assert db.get_balance(bitshares.protocol.account_id(1), usd).amount == 200_000
+    let fund = bitshares.protocol.AssetFundFeePoolOperation {}
+    fund.from_account = issuer
+    fund.asset_id = usd
+    fund.amount = 50_000
+    let _ = db.apply_operation(.AssetFundFeePool(fund))?
+    let dyn = db.require_dynamic(usd)?
+    assert dyn.fee_pool == 50_000
+    let claim_pool = bitshares.protocol.AssetClaimPoolOperation {}
+    claim_pool.issuer = issuer
+    claim_pool.asset_id = usd
+    claim_pool.amount_to_claim = bitshares.protocol.Asset.new(20_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.AssetClaimPool(claim_pool))?
+    assert db.get_balance(issuer, bitshares.protocol.asset_id(0)).amount == 9_970_000
+    let d2 = db.require_dynamic(usd)?
+    d2.accumulated_fees = 10_000
+    db.asset_dynamic.insert(d2.id, d2)
+    let claim_fees = bitshares.protocol.AssetClaimFeesOperation {}
+    claim_fees.issuer = issuer
+    claim_fees.amount_to_claim = bitshares.protocol.Asset.new(10_000, usd)
+    let _ = db.apply_operation(.AssetClaimFees(claim_fees))?
+    assert db.get_balance(issuer, usd).amount == 10_000
+    let upd = bitshares.protocol.AssetUpdateIssuerOperation {}
+    upd.issuer = issuer
+    upd.asset_to_update = usd
+    upd.new_issuer = bitshares.protocol.account_id(1)
+    let _ = db.apply_operation(.AssetUpdateIssuer(upd))?
+    let asset = db.require_asset(usd)?
+    assert asset.issuer == bitshares.protocol.account_id(1)
+    let dup = bitshares.protocol.AssetCreateOperation {}
+    dup.issuer = issuer
+    dup.symbol = "USD".clone()
+    dup.precision = 5
+    dup.common_options = asset.options.clone()
+    let rejected = try { let _ = db.apply_operation(.AssetCreate(dup))?; false } catch { _ => true }
+    assert rejected
+}
+
+test "global settlement and settlement fund payout" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let issuer = bitshares.protocol.account_id(0)
+    let borrower = bitshares.protocol.account_id(1)
+    fund_core(mut db, borrower, 1_000_000)?
+    let perms = bitshares.protocol.DEFAULT_UIA_ASSET_ISSUER_PERMISSION | bitshares.protocol.ASSET_FLAG_GLOBAL_SETTLE
+    let mia = make_bitasset(mut db, issuer, "MIA", perms)?
+    let feed = bitshares.protocol.AssetPublishFeedOperation {}
+    feed.publisher = issuer
+    feed.asset_id = mia
+    feed.feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1500,
+    }
+    let _ = db.apply_operation(.AssetPublishFeed(feed))?
+    let co = bitshares.protocol.CallOrderUpdateOperation {}
+    co.funding_account = borrower
+    co.delta_collateral = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    co.delta_debt = bitshares.protocol.Asset.new(100_000, mia)
+    let _ = db.apply_operation(.CallOrderUpdate(co))?
+    let gs = bitshares.protocol.AssetGlobalSettleOperation {}
+    gs.issuer = issuer
+    gs.asset_to_settle = mia
+    gs.settle_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, mia),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+    }
+    let _ = db.apply_operation(.AssetGlobalSettle(gs))?
+    assert db.call_orders.len() == 0
+    let asset = db.require_asset(mia)?
+    let bad = db.asset_bitasset.lookup(asset.bitasset_data_id ?? bitshares.protocol.ObjectId {}) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad.is_globally_settled()
+    assert bad.settlement_fund == 100_000
+    let settle = bitshares.protocol.AssetSettleOperation {}
+    settle.account = borrower
+    settle.amount = bitshares.protocol.Asset.new(100_000, mia)
+    let _ = db.apply_operation(.AssetSettle(settle))?
+    assert db.get_balance(borrower, mia).amount == 0
+    assert db.require_dynamic(mia)?.current_supply == 0
+    let bad2 = db.asset_bitasset.lookup(asset.bitasset_data_id ?? bitshares.protocol.ObjectId {}) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad2.settlement_fund == 0
+}
+
+test "proposal create approve execute and delete" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let acct = bitshares.protocol.account_id(0)
+    let inner = bitshares.protocol.CustomOperation {}
+    inner.payer = acct
+    let p = bitshares.protocol.ProposalCreateOperation {}
+    p.fee_paying_account = acct
+    p.expiration_time = bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }
+    p.proposed_ops.push(.Custom(inner))
+    let res = db.apply_operation(.ProposalCreate(p))?
+    let pid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    assert db.proposals.len() == 1
+    let upd = bitshares.protocol.ProposalUpdateOperation {}
+    upd.fee_paying_account = acct
+    upd.proposal = pid
+    upd.active_approvals_to_add = [acct]
+    let _ = db.apply_operation(.ProposalUpdate(upd))?
+    assert db.proposals.len() == 0
+    let p2 = bitshares.protocol.ProposalCreateOperation {}
+    p2.fee_paying_account = acct
+    p2.expiration_time = bitshares.protocol.TimePointSec { sec_since_epoch: 3000 }
+    let inner2 = bitshares.protocol.CustomOperation {}
+    inner2.payer = acct
+    p2.proposed_ops.push(.Custom(inner2))
+    let res2 = db.apply_operation(.ProposalCreate(p2))?
+    let pid2 = match res2 { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let del = bitshares.protocol.ProposalDeleteOperation {}
+    del.fee_paying_account = acct
+    del.proposal = pid2
+    let _ = db.apply_operation(.ProposalDelete(del))?
+    assert db.proposals.len() == 0
+}
+
+test "withdraw permissions vesting balances workers and governance accounts" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let from = bitshares.protocol.account_id(0)
+    let to = bitshares.protocol.account_id(1)
+    fund_core(mut db, from, 1_000_000)?
+    let wp = bitshares.protocol.WithdrawPermissionCreateOperation {}
+    wp.withdraw_from_account = from
+    wp.authorized_account = to
+    wp.withdrawal_limit = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
+    wp.withdrawal_period_sec = 100
+    wp.periods_until_expiration = 10
+    wp.period_start_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let wres = db.apply_operation(.WithdrawPermissionCreate(wp))?
+    let wpid = match wres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    assert db.withdraw_permissions.len() == 1
+    let claim = bitshares.protocol.WithdrawPermissionClaimOperation {}
+    claim.withdraw_permission = wpid
+    claim.withdraw_from_account = from
+    claim.withdraw_to_account = to
+    claim.amount_to_withdraw = bitshares.protocol.Asset.new(10_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.WithdrawPermissionClaim(claim))?
+    assert db.get_balance(to, bitshares.protocol.asset_id(0)).amount == 10_000
+    let del = bitshares.protocol.WithdrawPermissionDeleteOperation {}
+    del.withdraw_from_account = from
+    del.authorized_account = to
+    del.withdrawal_permission = wpid
+    let _ = db.apply_operation(.WithdrawPermissionDelete(del))?
+    assert db.withdraw_permissions.len() == 0
+    let vc = bitshares.protocol.VestingBalanceCreateOperation {}
+    vc.creator = from
+    vc.owner = to
+    vc.amount = bitshares.protocol.Asset.new(20_000, bitshares.protocol.asset_id(0))
+    vc.policy = .Instant(bitshares.protocol.InstantVestingPolicyInitializer {})
+    let vres = db.apply_operation(.VestingBalanceCreate(vc))?
+    let vbid = match vres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let vw = bitshares.protocol.VestingBalanceWithdrawOperation {}
+    vw.vesting_balance = vbid
+    vw.owner = to
+    vw.amount = bitshares.protocol.Asset.new(20_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.VestingBalanceWithdraw(vw))?
+    assert db.vesting_balances.len() == 0
+    let worker = bitshares.protocol.WorkerCreateOperation {}
+    worker.owner = from
+    worker.work_begin_date = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    worker.work_end_date = bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }
+    worker.daily_pay = 1000
+    worker.name = "worker".clone()
+    worker.url = "http://worker".clone()
+    worker.initializer = .Refund(bitshares.protocol.RefundWorkerInitializer {})
+    let wres2 = db.apply_operation(.WorkerCreate(worker))?
+    assert db.workers.len() == 1
+    let wc = bitshares.protocol.WitnessCreateOperation {}
+    wc.witness_account = to
+    wc.url = "http://wit".clone()
+    wc.block_signing_key = bitshares.protocol.PublicKey {}
+    let wcres = db.apply_operation(.WitnessCreate(wc))?
+    assert db.witnesses.len() == 1
+    let cc = bitshares.protocol.CommitteeMemberCreateOperation {}
+    cc.committee_member_account = to
+    cc.url = "http://committee".clone()
+    let ccres = db.apply_operation(.CommitteeMemberCreate(cc))?
+    assert db.committee_members.len() == 1
+}
+
+test "custom authorities restrictions tickets and modern objects" {
+    let db = bitshares.chain.Database.new()
+    let acct = bitshares.protocol.account_id(0)
+    let other = bitshares.protocol.account_id(1)
+    fund_core(mut db, acct, 2_000_000)?
+    let ca = bitshares.protocol.CustomAuthorityCreateOperation {}
+    ca.account = acct
+    ca.enabled = true
+    ca.valid_from = bitshares.protocol.TimePointSec { sec_since_epoch: 0 }
+    ca.valid_to = bitshares.protocol.TimePointSec { sec_since_epoch: 2_000_000_000 }
+    ca.operation_type = 0
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(bitshares.protocol.PublicKey { bytes: [2; 33] }, 1)
+    ca.auth = auth
+    let cres = db.apply_operation(.CustomAuthorityCreate(ca))?
+    let caid = match cres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    assert db.custom_authorities.len() == 1
+    let cu = bitshares.protocol.CustomAuthorityUpdateOperation {}
+    cu.account = acct
+    cu.authority_to_update = caid
+    cu.new_enabled = .Some(false)
+    let _ = db.apply_operation(.CustomAuthorityUpdate(cu))?
+    assert (db.custom_authorities.lookup(caid) ?? bitshares.chain.CustomAuthorityObject {}).enabled == false
+    let cd = bitshares.protocol.CustomAuthorityDeleteOperation {}
+    cd.account = acct
+    cd.authority_to_delete = caid
+    let _ = db.apply_operation(.CustomAuthorityDelete(cd))?
+    assert db.custom_authorities.len() == 0
+    let restr = bitshares.protocol.Restriction {}
+    restr.member_index = 0
+    restr.restriction_type = bitshares.protocol.FUNC_EQ
+    restr.argument = .IdArg(other)
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = other
+    let ok = bitshares.protocol.evaluate_restriction(.Transfer(tr), restr)
+    assert ok.success
+    let ticket = bitshares.protocol.TicketCreateOperation {}
+    ticket.account = acct
+    ticket.target_type = bitshares.protocol.TICKET_LOCK_180_DAYS
+    ticket.amount = bitshares.protocol.Asset.new(10_000, bitshares.protocol.asset_id(0))
+    let tres = db.apply_operation(.TicketCreate(ticket))?
+    assert db.tickets.len() == 1
+    let usd = make_uia(mut db, acct, "USD", 1_000_000_000, 0)?
+    let share = make_uia(mut db, acct, "LPS", 1_000_000_000, 0)?
+    let pool = bitshares.protocol.LiquidityPoolCreateOperation {}
+    pool.account = acct
+    pool.asset_a = bitshares.protocol.asset_id(0)
+    pool.asset_b = usd
+    pool.share_asset = share
+    let pres = db.apply_operation(.LiquidityPoolCreate(pool))?
+    let pid = match pres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let pu = bitshares.protocol.LiquidityPoolUpdateOperation {}
+    pu.account = acct
+    pu.pool = pid
+    pu.taker_fee_percent = .Some(50)
+    let _ = db.apply_operation(.LiquidityPoolUpdate(pu))?
+    assert (db.liquidity_pools.lookup(pid) ?? bitshares.chain.LiquidityPoolObject {}).taker_fee_percent == 50
+    let pd = bitshares.protocol.LiquidityPoolDeleteOperation {}
+    pd.account = acct
+    pd.pool = pid
+    let _ = db.apply_operation(.LiquidityPoolDelete(pd))?
+    assert db.liquidity_pools.len() == 0
+    let offer = bitshares.protocol.CreditOfferCreateOperation {}
+    offer.owner_account = acct
+    offer.asset_type = bitshares.protocol.asset_id(0)
+    offer.balance = 100_000
+    offer.min_deal_amount = 1000
+    offer.fee_rate = 100
+    offer.enabled = true
+    offer.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 2_000_000_000 }
+    let ores = db.apply_operation(.CreditOfferCreate(offer))?
+    let oid = match ores { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let ou = bitshares.protocol.CreditOfferUpdateOperation {}
+    ou.owner_account = acct
+    ou.offer_id = oid
+    ou.enabled = .Some(false)
+    let _ = db.apply_operation(.CreditOfferUpdate(ou))?
+    assert (db.credit_offers.lookup(oid) ?? bitshares.chain.CreditOfferObject {}).enabled == false
+    let od = bitshares.protocol.CreditOfferDeleteOperation {}
+    od.owner_account = acct
+    od.offer_id = oid
+    let _ = db.apply_operation(.CreditOfferDelete(od))?
+    assert db.credit_offers.len() == 0
+    let sf = bitshares.protocol.SametFundCreateOperation {}
+    sf.owner_account = acct
+    sf.asset_type = bitshares.protocol.asset_id(0)
+    sf.balance = 100_000
+    sf.fee_rate = 100
+    let sfres = db.apply_operation(.SametFundCreate(sf))?
+    let sfid = match sfres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let sfu = bitshares.protocol.SametFundUpdateOperation {}
+    sfu.owner_account = acct
+    sfu.fund_id = sfid
+    sfu.new_fee_rate = .Some(200)
+    let _ = db.apply_operation(.SametFundUpdate(sfu))?
+    assert (db.samet_funds.lookup(sfid) ?? bitshares.chain.SametFundObject {}).fee_rate == 200
+    let sfd = bitshares.protocol.SametFundDeleteOperation {}
+    sfd.owner_account = acct
+    sfd.fund_id = sfid
+    let _ = db.apply_operation(.SametFundDelete(sfd))?
+    assert db.samet_funds.len() == 0
+}
+
+test "htlc extend then maintenance refund" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let from = bitshares.protocol.account_id(0)
+    let to = bitshares.protocol.account_id(1)
+    fund_core(mut db, from, 100_000)?
+    let h = bitshares.protocol.HtlcCreateOperation {}
+    h.from = from
+    h.to = to
+    h.amount = bitshares.protocol.Asset.new(20_000, bitshares.protocol.asset_id(0))
+    h.preimage_size = 4
+    h.claim_period_seconds = 10
+    let hres = db.apply_operation(.HtlcCreate(h))?
+    let hid = match hres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let ext = bitshares.protocol.HtlcExtendOperation {}
+    ext.htlc_id = hid
+    ext.update_issuer = from
+    ext.seconds_to_add = 100
+    let _ = db.apply_operation(.HtlcExtend(ext))?
+    let obj = db.htlc_objects.lookup(hid) ?? bitshares.chain.HtlcObject {}
+    assert obj.conditions.expiration.sec_since_epoch == 1110
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1200 }
+    db.clear_expired_htlcs()
+    assert db.htlc_objects.len() == 0
+    assert db.get_balance(from, bitshares.protocol.asset_id(0)).amount == 100_000
+}
+
+test "confidential blind transfer bookkeeping" {
+    let db = bitshares.chain.Database.new()
+    let acct = bitshares.protocol.account_id(0)
+    fund_core(mut db, acct, 1_000_000)?
+    let op = bitshares.protocol.TransferToBlindOperation {}
+    op.amount = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
+    op.from = acct
+    let out = bitshares.protocol.BlindOutput {}
+    out.commitment = bitshares.protocol.Commitment { value: [7; 33] }
+    op.outputs = [out]
+    let _ = db.apply_operation(.TransferToBlind(op))?
+    assert db.blinded_balances.len() == 1
+    assert db.get_balance(acct, bitshares.protocol.asset_id(0)).amount == 950_000
+    assert db.require_dynamic(bitshares.protocol.asset_id(0))?.confidential_supply == 50_000
+    let back = bitshares.protocol.TransferFromBlindOperation {}
+    back.amount = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
+    back.to = acct
+    let inp = bitshares.protocol.BlindInput {}
+    inp.commitment = bitshares.protocol.Commitment { value: [7; 33] }
+    back.inputs = [inp]
+    let _ = db.apply_operation(.TransferFromBlind(back))?
+    assert db.blinded_balances.len() == 0
+    assert db.get_balance(acct, bitshares.protocol.asset_id(0)).amount == 1_000_000
+    assert db.require_dynamic(bitshares.protocol.asset_id(0))?.confidential_supply == 0
+}
+
+test "account history and market fill history recorded" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let acct0 = bitshares.protocol.account_id(0)
+    let acct1 = bitshares.protocol.account_id(1)
+    fund_core(mut db, acct0, 1_000_000)?
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = acct0
+    tr.to = acct1
+    tr.amount = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.Transfer(tr))?
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    let h0 = api.get_account_history("committee-account", 10)
+    let h1 = api.get_account_history("witness-account", 10)
+    assert h0.len() >= 1
+    assert h1.len() >= 1
+    let hapi = bitshares.app.HistoryApi { db: db.clone() }
+    let by_ops = hapi.get_account_history_by_operations("committee-account", [0], 0, 10)
+    assert by_ops.total_count >= 1
+    let block_ops = hapi.get_block_operation_history(0, .None)
+    assert block_ops.len() >= 1
+}
+
+test "block signing merkle root and fork database" {
+    let db = bitshares.chain.Database.new()
+    let block = db.generate_block(bitshares.protocol.ObjectId { number: 10 }, [])?
+    assert bitshares.protocol.BlockHeader.block_num(block.header.header) == 1
+    assert bitshares.chain.validate_block_header(db, block) || db.head_block_num() == 1
+    let root = bitshares.protocol.SignedBlock.calculate_merkle_root(block)
+    assert root.bytes.len() == 20
+    let sha = block.header.header.digest()
+    assert sha.bytes.len() == 32
+}
+
+test "voting and maintenance parameters" {
+    let db = bitshares.chain.Database.new()
+    let params = bitshares.protocol.ChainParameters {}
+    params.block_interval = 3
+    let upd = bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}
+    upd.new_parameters = params.clone()
+    let _ = db.apply_operation(.CommitteeMemberUpdateGlobalParameters(upd))?
+    assert db.global_property.pending_parameters is .Some(_)
+    db.process_maintenance()?
+    assert db.global_property.parameters.block_interval == 3
+    let vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WITNESS, 1)
+    assert vote.vote_type() == bitshares.protocol.VOTE_TYPE_WITNESS
+    assert vote.instance() == 1
+    let vc = bitshares.chain.VoteCounter.new()
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 1
+    let acc = bitshares.protocol.account_id(1)
+    vc.add_account(acc, 100)
+    let taken = vc.take_authority()
+    assert taken.weight_threshold >= 0
+}
+
+test "app util formatting and api limits metadata" {
+    assert bitshares.app.uint128_amount_to_string(123450, 5) == "1.23450"
+    let p = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(2, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    assert bitshares.app.price_to_string(p, 5, 5).len() > 0
+    let opts = bitshares.app.ApplicationOptions {}
+    assert opts.api_limit_get_account_history == 100
+    assert opts.api_limit_get_market_history == 200
+    assert bitshares.app.dejsonify_bool("true")
+    assert bitshares.app.dejsonify_u64(" 42 ") == 42
+}

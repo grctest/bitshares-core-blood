@@ -1,0 +1,142 @@
+namespace tests.app_api_extra
+
+fn funded_db() -> bitshares.chain.Database fails { std.Overflow, bitshares.chain.ChainError } {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    db
+}
+
+test "block api and network broadcast api" {
+    let db = bitshares.chain.Database.new()
+    let bapi = bitshares.app.BlockApi { db: db.clone() }
+    assert bapi.get_block_header(0) is .None
+    assert bapi.get_blocks(0, 2).len() == 3
+    let napi = bitshares.app.NetworkBroadcastApi { db: db.clone() }
+    let trx = bitshares.protocol.SignedTransaction {}
+    let op = bitshares.protocol.CustomOperation {}
+    op.payer = bitshares.protocol.account_id(0)
+    trx.transaction.operations.push(.Custom(op))
+    napi.broadcast_transaction(trx.clone())?
+    napi.broadcast_transaction_with_callback(77, trx.clone())?
+    assert napi.pending_callback_count() == 1
+    napi.on_applied_block(bitshares.protocol.SignedBlock {})
+    assert napi.pending_callback_count() == 0
+    let conf = napi.broadcast_transaction_synchronous(trx)?
+    assert conf.id.bytes.len() == 20
+    assert conf.block_num == 0
+    napi.broadcast_block(bitshares.protocol.SignedBlock {})?
+    assert napi.applied_blocks == 1
+}
+
+test "network node api parameters and peers" {
+    let napi = bitshares.app.NetworkNodeApi {}
+    napi.add_node("127.0.0.1:1776".clone())
+    assert napi.get_potential_peers().len() == 1
+    assert napi.get_connected_peers().len() == 1
+    let params: Map<str, str> = Map.new()
+    params.insert("max_connections", "20")
+    napi.set_advanced_node_parameters(params)
+    assert (napi.get_advanced_node_parameters().get_str("max_connections") ?? "") == "20"
+    napi.remove_node("127.0.0.1:1776".clone())
+    assert napi.get_potential_peers().len() == 0
+    napi.start_sync()
+    assert napi.get_info().listening_port == 0
+}
+
+test "crypto api range proofs and blind sums" {
+    let capi = bitshares.app.CryptoApi {}
+    let blind = bitshares.protocol.BlindFactor {}
+    blind.value[0] = 5
+    let commit = capi.blind(blind, 12345)
+    assert commit.value.len() == 33
+    assert commit.value[0] == 2
+    let sum = capi.blind_sum([blind.clone(), blind.clone()], 1)
+    assert sum.value.len() == 32
+    assert capi.verify_sum([], [], 0)
+    assert capi.verify_sum([commit.clone()], [commit.clone()], 0)
+    let proof = capi.range_proof_sign(0, commit.clone(), blind.clone(), blind.clone(), 0, 32, 12345)
+    assert proof.len() >= 34
+    let vr = capi.verify_range(commit.clone(), proof.clone())
+    assert vr.success
+    let rw = capi.verify_range_proof_rewind(blind.clone(), commit.clone(), proof.clone())
+    assert rw.success
+    let info = capi.range_get_info(proof)
+    assert info.mantissa >= 0
+}
+
+test "asset api holders queries" {
+    let db = funded_db()?
+    let api = bitshares.app.AssetApi { db: db }
+    let holders = api.get_asset_holders("BTS", 0, 10)
+    assert holders.len() == 1
+    assert holders[0].name == "committee-account"
+    assert holders[0].amount == 1_000_000
+    assert api.get_asset_holders_count("BTS") == 1
+    assert api.get_all_asset_holders().len() == 1
+    assert api.get_asset_holders("BTS", 1, 10).len() == 0
+}
+
+test "orders and custom operations apis" {
+    let db = funded_db()?
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let create = bitshares.protocol.AssetCreateOperation {
+        issuer: bitshares.protocol.account_id(0),
+        symbol: "USD".clone(),
+        precision: 5,
+        common_options: common,
+    }
+    let cres = db.apply_operation(.AssetCreate(create))?
+    let usd = match cres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    let order = bitshares.chain.LimitOrderObject {}
+    order.id = bitshares.protocol.ObjectId { number: 500 }
+    order.seller = bitshares.protocol.account_id(0)
+    order.for_sale = 100
+    order.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(2, usd),
+    }
+    db.limit_orders.insert(order.id, order)
+    let oapi = bitshares.app.OrdersApi { db: db.clone() }
+    assert oapi.get_tracked_groups().len() == 3
+    let groups = oapi.get_grouped_limit_orders("BTS", "USD", 1, .None, 10)
+    assert groups.len() == 1
+    assert groups[0].total_for_sale == 100
+    let cdb = funded_db()?
+    cdb.custom_storage.insert("${bitshares.protocol.account_id(0).to_string()}|docs|title", "hello")
+    let capi = bitshares.app.CustomOperationsApi { db: cdb }
+    assert capi.get_storage_info(.Some("committee-account".clone()), .Some("docs".clone()), .Some("title".clone()), .Some(10), .None).len() == 1
+    assert capi.get_storage_info(.None, .Some("docs".clone()), .None, .None, .None).len() == 1
+    assert capi.get_storage_info(.None, .Some("other".clone()), .None, .None, .None).len() == 0
+}
+
+test "dummy and login api surface" {
+    let dapi = bitshares.app.DummyApi {}
+    assert !dapi.dummy()
+    let app = bitshares.app.Application.new()
+    let lapi = bitshares.app.LoginApi { app: app }
+    assert lapi.login("user", "pass")
+    assert !lapi.logout()
+    assert lapi.get_info().len() > 0
+    assert lapi.get_config().api_limit_get_account_history == 100
+    assert lapi.get_available_api_sets().len() == 11
+    assert lapi.is_database_api_allowed()
+    assert lapi.get_available_api_sets().contains("database")
+    let _ = lapi.block()
+    let _ = lapi.network_broadcast()
+    let _ = lapi.database()
+    let _ = lapi.history()
+    let _ = lapi.network_node()
+    let _ = lapi.crypto()
+    let _ = lapi.asset()
+    let _ = lapi.orders()
+    let _ = lapi.debug()
+    let _ = lapi.custom_operations()
+    let _ = lapi.dummy()
+    let hist = bitshares.app.HistoryApi { db: bitshares.chain.Database.new() }
+    assert hist.get_liquidity_pool_history_by_sequence(bitshares.protocol.ObjectId { number: 1 }, .None, .None, .Some(10), .None).len() == 0
+}

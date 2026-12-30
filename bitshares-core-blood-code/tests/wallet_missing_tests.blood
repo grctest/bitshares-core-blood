@@ -1,0 +1,118 @@
+namespace tests.wallet_missing
+
+fn wallet_db() -> bitshares.chain.Database fails { std.Overflow, bitshares.chain.ChainError } {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(10_000_000, bitshares.protocol.asset_id(0)))?
+    db
+}
+
+fn create_usd(mut api: bitshares.wallet.WalletApi) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let _ = api.create_asset("committee-account", "USD", 5, common, .None, true)?
+    api.get_asset_id("USD")
+}
+
+test "wallet account storage and labels" {
+    let db = wallet_db()?
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.set_password("secret")
+    api.account_store_map("committee-account", "docs", false, [("title", Option.Some("hello")), ("body", Option.Some("world"))], true)?
+    let stored = api.get_account_storage("committee-account", "docs")
+    assert stored.len() == 2
+    api.account_store_map("committee-account", "docs", true, [("title", Option.Some("hello"))], true)?
+    let stored2 = api.get_account_storage("committee-account", "docs")
+    assert stored2.len() == 1
+    let pubkey = api.create_blind_account("blind1", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi")
+    let accounts = api.get_blind_accounts()
+    assert accounts.len() == 1
+    assert api.get_public_key("blind1") is .Some(_)
+    assert api.set_key_label(pubkey, "mylabel")
+    assert api.get_key_label(pubkey) == "mylabel"
+}
+
+test "wallet blind transfer roundtrip" {
+    let db = wallet_db()?
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.set_password("secret")
+    let conf = api.transfer_to_blind("committee-account", "BTS", [("blind1", "1")], true)?
+    assert conf.trx.transaction.operations.len() == 1
+    assert api.impl.db.blinded_balances.len() == 1
+    assert api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 9_900_000
+    let conf2 = api.transfer_from_blind("blind1", "committee-account", "1", "BTS", true)?
+    assert conf2.trx.transaction.operations.len() == 1
+    assert api.impl.db.blinded_balances.len() == 0
+    assert api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 10_000_000
+    let receipt = api.receive_blind_transfer("receipt", "from", "memo")
+    assert receipt.memo == "memo"
+    assert api.blind_history("blind1").len() == 1
+    assert api.get_blind_balances("blind1").len() == 0
+}
+
+test "wallet witnesses committee workers and orders" {
+    let db = wallet_db()?
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.set_password("secret")
+    let _ = api.create_committee_member("committee-account", "url", true)?
+    assert api.get_committee_member("committee-account") is .Some(_)
+    assert api.list_committee_members("", 10).len() == 1
+    let _ = api.create_witness("committee-account", "url", true)?
+    assert api.get_witness("committee-account") is .Some(_)
+    assert api.list_witnesses("", 10).len() == 1
+    let _ = api.update_witness("committee-account", "new-url", "", true)?
+    let _ = api.create_worker("committee-account", bitshares.protocol.TimePointSec { sec_since_epoch: 0 }, bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }, 100, "worker1", "url", "burn", true)?
+    assert api.impl.db.workers.len() == 1
+    let usd = create_usd(mut api)?
+    let _ = api.sell_asset("committee-account", "1", "BTS", "1", "USD", 0, false, true)?
+    assert api.impl.db.limit_orders.len() == 1
+    let oid = api.impl.db.limit_orders.keys()[0]
+    let _ = api.cancel_order(oid, true)?
+    assert api.impl.db.limit_orders.len() == 0
+}
+
+test "wallet proposals help keys and serialization" {
+    let db = wallet_db()?
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.set_password("secret")
+    assert api.is_new()
+    let info = bitshares.wallet.suggest_brain_key(7)
+    api.import_key("committee-account", info.wif_priv_key)
+    assert api.dump_private_keys().len() == 1
+    assert api.get_wallet_filename() == "wallet.json"
+    api.set_wallet_filename("new.json")
+    assert api.get_wallet_filename() == "new.json"
+    assert api.help().len() > 0
+    assert api.gethelp("transfer").len() > 0
+    let changes: Map<str, str> = Map.new()
+    changes.insert("block_interval", "10")
+    let _ = api.propose_parameter_change("committee-account", bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }, changes, true)?
+    assert api.impl.db.proposals.len() == 1
+    let fee_changes: Map<str, str> = Map.new()
+    fee_changes.insert("scale", "5000")
+    let _ = api.propose_fee_change("committee-account", bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }, fee_changes, true)?
+    assert api.impl.db.proposals.len() == 2
+    let op = bitshares.protocol.TransferOperation {}
+    op.from = bitshares.protocol.account_id(0)
+    op.to = bitshares.protocol.account_id(1)
+    op.amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    let tx = bitshares.protocol.SignedTransaction {}
+    tx.transaction.operations.push(.Transfer(op))
+    assert api.serialize_transaction(tx).len() > 0
+    assert api.get_object(bitshares.protocol.account_id(0)).len() > 0
+    assert api.verify_encapsulated_message("${bitshares.wallet.ENC_HEADER}${bitshares.wallet.ENC_FOOTER}")
+    let sm = api.sign_message("committee-account", "msg")
+    assert sm.signature is .None
+    assert !api.verify_signed_message(sm)
+    assert !api.is_public_key_registered("not-a-key")
+    assert !api.import_account_keys("missing", "pw", "a", "b")
+    assert api.import_accounts("missing", "pw").len() == 0
+    assert !api.verify_encapsulated_message("bad")
+    assert api.load_wallet_file("")
+    api.save_wallet_file("")
+    api.encrypt_keys()
+    api.quit()
+}

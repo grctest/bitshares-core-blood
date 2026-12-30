@@ -2,8 +2,7 @@
 namespace bitshares.programs.size_checker
 
 pub fn operation_size(op: bitshares.protocol.Operation) -> u64 {
-    let fp = bitshares.protocol.operation_fingerprint(op)
-    fp.len()
+    bitshares.protocol.pack_operation_bytes(op).len()
 }
 
 pub fn transaction_size(tx: bitshares.protocol.Transaction) -> u64 {

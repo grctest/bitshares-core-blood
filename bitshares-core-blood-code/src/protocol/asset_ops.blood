@@ -217,7 +217,7 @@ pub struct AssetFundFeePoolOperation {
 pub fn AssetFundFeePoolOperation.fee_payer(op: AssetFundFeePoolOperation) -> ObjectId { op.from_account }
 pub fn AssetFundFeePoolOperation.validate(op: AssetFundFeePoolOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
-    if !op.fee.asset_id.is_null() { fail AssertionFailed.new(ERR_VALIDATION, "fee must be in core asset") }
+    if !op.fee.asset_id.is_null() && op.fee.asset_id != asset_id(0) { fail AssertionFailed.new(ERR_VALIDATION, "fee must be in core asset") }
     if op.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
 }
 
@@ -354,7 +354,10 @@ pub fn AssetClaimPoolOperation.fee_payer(op: AssetClaimPoolOperation) -> ObjectI
 pub fn AssetClaimPoolOperation.validate(op: AssetClaimPoolOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.fee.asset_id == op.asset_id { fail AssertionFailed.new(ERR_VALIDATION, "fee asset must differ from pool asset") }
-    if !op.amount_to_claim.asset_id.is_null() { fail AssertionFailed.new(ERR_VALIDATION, "claim must be in core asset") }
+    if op.amount_to_claim.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "claim amount must be positive") }
+    if !(op.amount_to_claim.asset_id == asset_id(0) || op.amount_to_claim.asset_id.is_null()) {
+        fail AssertionFailed.new(ERR_VALIDATION, "claim must be in core asset")
+    }
 }
 
 test "asset symbol validation" {

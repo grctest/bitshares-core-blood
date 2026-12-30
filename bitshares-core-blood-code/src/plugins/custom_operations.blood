@@ -37,13 +37,17 @@ pub struct CustomGenericEvaluator {
 pub fn CustomGenericEvaluator.do_apply(mut db: bitshares.chain.Database, account: bitshares.protocol.ObjectId, o: AccountStorageMap) -> Vec<bitshares.protocol.ObjectId> {
     let created: Vec<bitshares.protocol.ObjectId> = []
     for kv in o.key_values {
+        let storage_key = "${account.to_string()}|${o.catalog}|${kv.0}"
+        match kv.1 {
+            .Some(v) => { if !o.remove { db.custom_storage.insert(storage_key, v.clone()) } else { let _ = db.custom_storage.remove(storage_key) } },
+            .None => { let _ = db.custom_storage.remove(storage_key) },
+        }
         let one = AccountStorageObject {}
         one.id = db.next_id(CUSTOM_OPERATIONS_SPACE_ID, CUSTOM_OPERATIONS_ACCOUNT_MAP_TYPE)
         one.account = account
         one.catalog = o.catalog.clone()
         one.key = kv.0.clone()
         one.value = kv.1.clone()
-        let _ = one
         created.push(one.id)
     }
     created
@@ -58,3 +62,46 @@ pub fn CustomOperationsPlugin.plugin_description(_p: CustomOperationsPlugin) -> 
 pub fn CustomOperationsPlugin.plugin_initialize(mut p: CustomOperationsPlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
 pub fn CustomOperationsPlugin.plugin_startup(_p: CustomOperationsPlugin) -> () {}
 pub fn CustomOperationsPlugin.plugin_shutdown(_p: CustomOperationsPlugin) -> () {}
+
+
+pub fn CustomOperationsPlugin.get_storage(
+    p: CustomOperationsPlugin,
+    db: bitshares.chain.Database,
+    account: Option<bitshares.protocol.ObjectId>,
+    catalog: Option<str>,
+    key: Option<str>,
+    limit: Option<u32>,
+    start_id: Option<bitshares.protocol.ObjectId>
+) -> Vec<AccountStorageObject> {
+    let _ = p
+    let out: Vec<AccountStorageObject> = []
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let keys = db.custom_storage.keys()
+    let idx: u64 = 0
+    for k in keys {
+        let parts = k.split("|")
+        let parts_vec: Vec<str> = []
+        for part in parts { parts_vec.push(part.clone()) }
+        if parts_vec.len() < 3 { continue }
+        let mut_account = try { bitshares.protocol.ObjectId.parse(parts_vec[0])? } catch { _ => bitshares.protocol.ObjectId { number: 0 } }
+        let mut_catalog = parts_vec[1].clone()
+        let mut_key = parts_vec[2].clone()
+        let ok_acct = match account { .Some(a) => a == mut_account, .None => true }
+        let ok_cat = match catalog { .Some(c) => c == mut_catalog, .None => true }
+        let ok_key = match key { .Some(kk) => kk == mut_key, .None => true }
+        if !ok_acct || !ok_cat || !ok_key { continue }
+        let obj = AccountStorageObject {}
+        obj.id = bitshares.protocol.ObjectId { number: idx + 1 }
+        obj.account = mut_account
+        obj.catalog = mut_catalog
+        obj.key = mut_key
+        obj.value = db.custom_storage.lookup(k)
+        if obj.id >= start {
+            out.push(obj)
+            if out.len() >= max.to_u64() { break }
+        }
+        idx += 1
+    }
+    out
+}

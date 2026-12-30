@@ -30,25 +30,40 @@ pub fn WalletApi.sign_message(api: WalletApi, signer: str, message: str) -> Sign
             sm.meta.account = a.name.clone()
             sm.meta.memo_key = a.options.memo_key
             sm.meta.block = api.impl.db.head_block_num()
-            sm.meta.time = "${api.impl.db.head_block_time().sec_since_epoch}"
+            sm.meta.time = "${api.impl.db.head_block_time().to_iso_string()}Z"
+            match api.impl.keys.lookup(a.options.memo_key) {
+                .Some(privkey) => {
+                    let digest = sm.digest()
+                    match bitshares.protocol.secp256k1_sign_digest(privkey.bytes, digest.bytes) {
+                        .Some(sig) => sm.signature = .Some(sig),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
         },
         .None => sm.meta.account = signer.clone(),
     }
-    let digest = sm.digest()
-    let sig = bitshares.protocol.Signature {}
-    for i in 0..32 { sig.bytes[i] = digest.bytes[i] }
-    for i in 0..32 { sig.bytes[32 + i] = digest.bytes[i] }
-    sm.signature = .Some(sig)
     sm
 }
 
 pub fn WalletApi.verify_message(api: WalletApi, message: str, account: str, block: i32, msg_time: str, sig: bitshares.protocol.Signature) -> bool {
     let sm = SignedMessage {}
     sm.message = message.clone()
-    sm.meta.account = account.clone()
-    let digest = sm.digest()
-    let _ = sig
-    digest.bytes.len() == 32
+    match api.get_account(account) {
+        .Some(a) => {
+            sm.meta.account = a.name.clone()
+            sm.meta.memo_key = a.options.memo_key
+        },
+        .None => {
+            sm.meta.account = account.clone()
+            return false
+        },
+    }
+    sm.meta.block = block.to_u32()
+    sm.meta.time = msg_time.clone()
+    sm.signature = .Some(sig)
+    api.verify_signed_message(sm)
 }
 
 pub fn WalletApi.get_prototype(api: WalletApi, operation_type: str) -> bitshares.protocol.Operation {

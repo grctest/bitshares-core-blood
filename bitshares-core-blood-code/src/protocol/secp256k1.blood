@@ -1,0 +1,728 @@
+// Pure Blood secp256k1 ECDSA (sign, verify, recover) using fixed 256-bit field limbs.
+namespace bitshares.protocol
+
+const SECP_P_LIMBS: [u32; 8] = [
+    0xfffffc2fu32, 0xfffffffeu32, 0xffffffffu32, 0xffffffffu32,
+    0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32,
+]
+const SECP_INV_EXP: [u32; 8] = [
+    0xfffffc2du32, 0xfffffffeu32, 0xffffffffu32, 0xffffffffu32,
+    0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32,
+]
+const SECP_SQRT_EXP: [u32; 8] = [
+    0xbfffff0cu32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32,
+    0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0x3fffffffu32,
+]
+
+@derive(Copy, Eq)
+pub struct Fe {
+    pub v: [u32; 8] = [0u32; 8]
+}
+
+pub fn fe_zero() -> Fe { Fe {} }
+pub fn fe_one() -> Fe { Fe { v: [1u32, 0, 0, 0, 0, 0, 0, 0] } }
+pub fn fe_u(n: u32) -> Fe { Fe { v: [n, 0, 0, 0, 0, 0, 0, 0] } }
+
+fn fe_p() -> Fe { Fe { v: SECP_P_LIMBS } }
+
+fn fe_cmp(a: Fe, b: Fe) -> std.Ordering {
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        if a.v[i] < b.v[i] { return .Less }
+        if a.v[i] > b.v[i] { return .Greater }
+    }
+    .Equal
+}
+
+fn fe_is_zero(a: Fe) -> bool {
+    for i in 0..8u64 { if a.v[i] != 0 { return false } }
+    true
+}
+
+fn fe_bit0(a: Fe) -> bool { (a.v[0] & 1u32) == 1u32 }
+
+fn fe_sub_p(a: Fe) -> Fe {
+    let out = Fe {}
+    let borrow: u64 = 0
+    for i in 0..8u64 {
+        let av = a.v[i].to_u64()
+        let sub = SECP_P_LIMBS[i].to_u64() + borrow
+        if av >= sub {
+            out.v[i] = (av - sub).to_u32()
+            borrow = 0
+        } else {
+            out.v[i] = (av + 0x100000000u64 - sub).to_u32()
+            borrow = 1
+        }
+    }
+    out
+}
+
+fn fe_add_p(a: Fe) -> Fe {
+    let out = Fe {}
+    let carry: u64 = 0
+    for i in 0..8u64 {
+        let s = a.v[i].to_u64() + SECP_P_LIMBS[i].to_u64() + carry
+        out.v[i] = (s & 0xffffffffu64).to_u32()
+        carry = s >> 32
+    }
+    out
+}
+
+pub fn fe_add(a: Fe, b: Fe) -> Fe {
+    let out = Fe {}
+    let carry: u64 = 0
+    for i in 0..8u64 {
+        let s = a.v[i].to_u64() + b.v[i].to_u64() + carry
+        out.v[i] = (s & 0xffffffffu64).to_u32()
+        carry = s >> 32
+    }
+    if carry != 0 || fe_cmp(out, fe_p()) != .Less {
+        out = fe_sub_p(out)
+    }
+    out
+}
+
+pub fn fe_sub(a: Fe, b: Fe) -> Fe {
+    let out = Fe {}
+    let borrow: u64 = 0
+    for i in 0..8u64 {
+        let av = a.v[i].to_u64()
+        let sub = b.v[i].to_u64() + borrow
+        if av >= sub {
+            out.v[i] = (av - sub).to_u32()
+            borrow = 0
+        } else {
+            out.v[i] = (av + 0x100000000u64 - sub).to_u32()
+            borrow = 1
+        }
+    }
+    if borrow != 0 {
+        out = fe_add_p(out)
+    }
+    out
+}
+
+fn fe_fold(lo: [u32; 8], hi: [u32; 8]) -> [u32; 10] {
+    let t: [u32; 10] = [0u32; 10]
+    for i in 0..8u64 { t[i] = lo[i] }
+    // add hi * 977
+    let carry: u64 = 0
+    for i in 0..8u64 {
+        let s = t[i].to_u64() + hi[i].to_u64() * 977u64 + carry
+        t[i] = (s & 0xffffffffu64).to_u32()
+        carry = s >> 32
+    }
+    let s8 = t[8].to_u64() + carry
+    t[8] = (s8 & 0xffffffffu64).to_u32()
+    let c8 = s8 >> 32
+    let s9 = t[9].to_u64() + c8
+    t[9] = (s9 & 0xffffffffu64).to_u32()
+    // add hi << 32
+    let carry2: u64 = 0
+    for i in 0..8u64 {
+        let s = t[i + 1].to_u64() + hi[i].to_u64() + carry2
+        t[i + 1] = (s & 0xffffffffu64).to_u32()
+        carry2 = s >> 32
+    }
+    let s9b = t[9].to_u64() + carry2
+    t[9] = (s9b & 0xffffffffu64).to_u32()
+    t
+}
+
+fn fe_fold_small(lo: [u32; 8], hi0: u32, hi1: u32) -> Fe {
+    let t: [u32; 10] = [0u32; 10]
+    for i in 0..8u64 { t[i] = lo[i] }
+    // add hi * 977 where hi = hi0 + hi1*2^32
+    let carry: u64 = 0
+    let h0 = hi0.to_u64()
+    let h1 = hi1.to_u64()
+    let s0 = t[0].to_u64() + h0 * 977u64 + carry
+    t[0] = (s0 & 0xffffffffu64).to_u32()
+    carry = s0 >> 32
+    let s1 = t[1].to_u64() + h1 * 977u64 + carry
+    t[1] = (s1 & 0xffffffffu64).to_u32()
+    carry = s1 >> 32
+    let idx: u64 = 2
+    while idx < 10 && carry != 0 {
+        let s = t[idx].to_u64() + carry
+        t[idx] = (s & 0xffffffffu64).to_u32()
+        carry = s >> 32
+        idx += 1
+    }
+    // add hi << 32
+    let carry2: u64 = 0
+    let a0 = t[1].to_u64() + h0 + carry2
+    t[1] = (a0 & 0xffffffffu64).to_u32()
+    carry2 = a0 >> 32
+    let a1 = t[2].to_u64() + h1 + carry2
+    t[2] = (a1 & 0xffffffffu64).to_u32()
+    carry2 = a1 >> 32
+    let idx2: u64 = 3
+    while idx2 < 10 && carry2 != 0 {
+        let s = t[idx2].to_u64() + carry2
+        t[idx2] = (s & 0xffffffffu64).to_u32()
+        carry2 = s >> 32
+        idx2 += 1
+    }
+    let out = Fe {}
+    for i in 0..8u64 { out.v[i] = t[i] }
+    // remaining limb t[8] (t[9] should be zero on second fold)
+    if t[8] != 0u32 || t[9] != 0u32 {
+        let prod0 = t[8].to_u64() * 977u64
+        let add0 = (prod0 & 0xffffffffu64).to_u32()
+        let add1 = (prod0 >> 32).to_u32() + t[8]
+        let carry3: u64 = add0.to_u64()
+        let s0 = out.v[0].to_u64() + carry3
+        out.v[0] = (s0 & 0xffffffffu64).to_u32()
+        let carry4: u64 = (s0 >> 32) + add1.to_u64()
+        let j: u64 = 1
+        while j < 8u64 {
+            let sj = out.v[j].to_u64() + (carry4 & 0xffffffffu64)
+            out.v[j] = (sj & 0xffffffffu64).to_u32()
+            carry4 = (sj >> 32) + (carry4 >> 32)
+            j += 1
+        }
+    }
+    if fe_cmp(out, fe_p()) != .Less { out = fe_sub_p(out) }
+    out
+}
+
+pub fn fe_mul(a: Fe, b: Fe) -> Fe {
+    let p: [u32; 16] = [0u32; 16]
+    for i in 0..8u64 {
+        let carry: u64 = 0
+        let j: u64 = 0
+        while j < 8u64 {
+            let idx = i + j
+            let t = a.v[i].to_u64() * b.v[j].to_u64() + p[idx].to_u64() + carry
+            p[idx] = (t & 0xffffffffu64).to_u32()
+            carry = t >> 32
+            j += 1
+        }
+        p[i + 8] = carry.to_u32()
+    }
+    let lo: [u32; 8] = [0u32; 8]
+    let hi: [u32; 8] = [0u32; 8]
+    for i in 0..8u64 {
+        lo[i] = p[i]
+        hi[i] = p[i + 8]
+    }
+    let t = fe_fold(lo, hi)
+    let lo2: [u32; 8] = [0u32; 8]
+    for i in 0..8u64 { lo2[i] = t[i] }
+    fe_fold_small(lo2, t[8], t[9])
+}
+
+fn fe_sqr(a: Fe) -> Fe { fe_mul(a, a) }
+fn fe_double(a: Fe) -> Fe { fe_add(a, a) }
+fn fe_triple(a: Fe) -> Fe { fe_add(fe_double(a), a) }
+
+pub fn fe_pow(base: Fe, exp: [u32; 8]) -> Fe {
+    let result = fe_one()
+    let bit: u64 = 256
+    while bit > 0 {
+        bit -= 1
+        result = fe_sqr(result)
+        let limb = bit / 32
+        let off = (bit % 32).to_u32()
+        if ((exp[limb] >> off) & 1u32) != 0u32 {
+            result = fe_mul(result, base)
+        }
+    }
+    result
+}
+
+pub fn fe_inv(a: Fe) -> Fe {
+    fe_pow(a, SECP_INV_EXP)
+}
+
+pub fn fe_from_bytes(data: [u8]) -> Fe {
+    let out = Fe {}
+    let n = data.len
+    for i in 0..8u64 {
+        let base = n - 4 - i * 4
+        out.v[i] = (data[base].to_u32() << 24) | (data[base + 1].to_u32() << 16)
+            | (data[base + 2].to_u32() << 8) | data[base + 3].to_u32()
+    }
+    out
+}
+
+pub fn fe_to_bytes32(a: Fe) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let v = a.v[i]
+        let pos = 28 - i * 4
+        out[pos] = ((v >> 24) & 0xff).to_u8()
+        out[pos + 1] = ((v >> 16) & 0xff).to_u8()
+        out[pos + 2] = ((v >> 8) & 0xff).to_u8()
+        out[pos + 3] = (v & 0xff).to_u8()
+    }
+    out
+}
+
+// ---- scalar helpers (std.bigint) ----
+fn bi_z() -> std.bigint.BigInt { std.bigint.BigInt.zero() }
+fn bi_1() -> std.bigint.BigInt { std.bigint.BigInt.one() }
+fn bi_u(v: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(v) }
+
+pub fn secp_n() -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16) ?? bi_z()
+}
+
+pub fn bi_from_bytes_be(data: [u8]) -> std.bigint.BigInt {
+    let x = bi_z()
+    for b in data { x = x.shl(8).add(bi_u(b.to_u64())) }
+    x
+}
+
+pub fn bi_to_bytes32_be(x: std.bigint.BigInt) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        let shift = (31 - i) * 8
+        out[i] = (x.shr(shift).to_u64_wrapping() & 0xff).to_u8()
+    }
+    out
+}
+
+pub fn bi_bit(x: std.bigint.BigInt, i: u64) -> bool {
+    (x.shr(i).to_u64_wrapping() & 1) == 1
+}
+
+pub fn bi_norm(x: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = x.rem(m) ?? bi_z()
+    if r.is_neg() { r.add(m) } else { r }
+}
+
+pub fn sc_add(a: std.bigint.BigInt, b: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt {
+    bi_norm(a.add(b), n)
+}
+pub fn sc_sub(a: std.bigint.BigInt, b: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt {
+    let d = a.sub(b)
+    if d.is_neg() { d.add(n) } else { d }
+}
+pub fn sc_mul(a: std.bigint.BigInt, b: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt {
+    bi_norm(a.mul(b), n)
+}
+pub fn bi_pow_mod(base: std.bigint.BigInt, exp: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let result = bi_1()
+    let b = bi_norm(base, m)
+    let e = exp.clone()
+    while !e.is_zero() {
+        if bi_bit(e, 0) { result = bi_norm(result.mul(b), m) }
+        b = bi_norm(b.mul(b), m)
+        e = e.shr(1)
+    }
+    result
+}
+pub fn sc_inv(x: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt {
+    bi_pow_mod(x, n.sub(bi_u(2)), n)
+}
+
+// ---- group operations in Fe ----
+const GX_BYTES: [u8; 32] = [0x79u8, 0xbeu8, 0x66u8, 0x7eu8, 0xf9u8, 0xdcu8, 0xbbu8, 0xacu8, 0x55u8, 0xa0u8, 0x62u8, 0x95u8, 0xceu8, 0x87u8, 0x0bu8, 0x07u8, 0x02u8, 0x9bu8, 0xfcu8, 0xdbu8, 0x2du8, 0xceu8, 0x28u8, 0xd9u8, 0x59u8, 0xf2u8, 0x81u8, 0x5bu8, 0x16u8, 0xf8u8, 0x17u8, 0x98u8]
+const GY_BYTES: [u8; 32] = [0x48u8, 0x3au8, 0xdau8, 0x77u8, 0x26u8, 0xa3u8, 0xc4u8, 0x65u8, 0x5du8, 0xa4u8, 0xfbu8, 0xfcu8, 0x0eu8, 0x11u8, 0x08u8, 0xa8u8, 0xfdu8, 0x17u8, 0xb4u8, 0x48u8, 0xa6u8, 0x85u8, 0x54u8, 0x19u8, 0x9cu8, 0x47u8, 0xd0u8, 0x8fu8, 0xfbu8, 0x10u8, 0xd4u8, 0xb8u8]
+
+@derive(Copy, Eq)
+pub struct ECPoint {
+    pub x: Fe = Fe {}
+    pub y: Fe = Fe {}
+    pub infinity: bool = true
+}
+
+@derive(Copy, Eq)
+struct JPoint {
+    x: Fe = Fe {}
+    y: Fe = Fe {}
+    z: Fe = Fe {}
+    infinity: bool = true
+}
+
+fn ec_inf() -> ECPoint { ECPoint { infinity: true } }
+fn j_inf() -> JPoint { JPoint { infinity: true } }
+fn ec_generator() -> ECPoint {
+    ECPoint { x: fe_from_bytes(GX_BYTES), y: fe_from_bytes(GY_BYTES), infinity: false }
+}
+
+fn point_double(p: JPoint) -> JPoint {
+    if p.infinity || fe_is_zero(p.y) { return j_inf() }
+    let y2 = fe_sqr(p.y)
+    let s = fe_double(fe_double(fe_mul(p.x, y2)))
+    let m = fe_triple(fe_sqr(p.x))
+    let x3 = fe_sub(fe_sqr(m), fe_double(s))
+    let y4 = fe_sqr(y2)
+    let y3 = fe_sub(fe_mul(m, fe_sub(s, x3)), fe_double(fe_double(fe_double(y4))))
+    let z3 = fe_double(fe_mul(p.y, p.z))
+    JPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+fn point_add_mixed(p: JPoint, q: ECPoint) -> JPoint {
+    if q.infinity { return p }
+    if p.infinity { return JPoint { x: q.x, y: q.y, z: fe_one(), infinity: false } }
+    let z1_2 = fe_sqr(p.z)
+    let u2 = fe_mul(q.x, z1_2)
+    let z1_3 = fe_mul(z1_2, p.z)
+    let s2 = fe_mul(q.y, z1_3)
+    let h = fe_sub(u2, p.x)
+    let r = fe_sub(s2, p.y)
+    if fe_is_zero(h) {
+        if fe_is_zero(r) { return point_double(p) }
+        return j_inf()
+    }
+    let h2 = fe_sqr(h)
+    let h3 = fe_mul(h2, h)
+    let u1h2 = fe_mul(p.x, h2)
+    let x3 = fe_sub(fe_sub(fe_sqr(r), h3), fe_double(u1h2))
+    let y3 = fe_sub(fe_mul(r, fe_sub(u1h2, x3)), fe_mul(p.y, h3))
+    let z3 = fe_mul(h, p.z)
+    JPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+fn point_to_affine(j: JPoint) -> ECPoint {
+    if j.infinity { return ec_inf() }
+    let zinv = fe_inv(j.z)
+    let z2 = fe_sqr(zinv)
+    let z3 = fe_mul(z2, zinv)
+    ECPoint { x: fe_mul(j.x, z2), y: fe_mul(j.y, z3), infinity: false }
+}
+
+fn scalar_bit(kb: [u8; 32], bitpos: u64) -> bool {
+    let byte_index = 31 - bitpos / 8
+    let off = (bitpos % 8).to_u8()
+    (((kb[byte_index] >> off) & 1u8) == 1u8)
+}
+
+fn scalar_mul_j_bytes(kb: [u8; 32], q: ECPoint) -> JPoint {
+    if q.infinity { return j_inf() }
+    let res = j_inf()
+    let step: u64 = 0
+    while step < 256 {
+        res = point_double(res)
+        let bitpos = 255 - step
+        if scalar_bit(kb, bitpos) { res = point_add_mixed(res, q) }
+        step += 1
+    }
+    res
+}
+
+pub fn ec_scalar_mul_bytes(kb: [u8; 32], q: ECPoint) -> ECPoint {
+    point_to_affine(scalar_mul_j_bytes(kb, q))
+}
+
+pub fn ec_scalar_mul(k: std.bigint.BigInt, q: ECPoint) -> ECPoint {
+    ec_scalar_mul_bytes(bi_to_bytes32_be(k), q)
+}
+
+pub fn ec_add(p: ECPoint, q: ECPoint) -> ECPoint {
+    if p.infinity { return q }
+    if q.infinity { return p }
+    if p.x == q.x {
+        if p.y != q.y { return ec_inf() }
+        let x2 = fe_sqr(p.x)
+        let num = fe_triple(x2)
+        let den = fe_double(p.y)
+        if fe_is_zero(den) { return ec_inf() }
+        let lam = fe_mul(num, fe_inv(den))
+        let x3 = fe_sub(fe_sub(fe_sqr(lam), p.x), p.x)
+        let y3 = fe_sub(fe_mul(lam, fe_sub(p.x, x3)), p.y)
+        return ECPoint { x: x3, y: y3, infinity: false }
+    }
+    let den = fe_sub(q.x, p.x)
+    let num = fe_sub(q.y, p.y)
+    let lam = fe_mul(num, fe_inv(den))
+    let x3 = fe_sub(fe_sub(fe_sqr(lam), p.x), q.x)
+    let y3 = fe_sub(fe_mul(lam, fe_sub(p.x, x3)), p.y)
+    ECPoint { x: x3, y: y3, infinity: false }
+}
+
+pub fn ec_compress(p: ECPoint) -> [u8; 33] {
+    let out: [u8; 33] = [0; 33]
+    if p.infinity { return out }
+    out[0] = if fe_bit0(p.y) { 0x03u8 } else { 0x02u8 }
+    let xb = fe_to_bytes32(p.x)
+    for i in 0..32u64 { out[i + 1] = xb[i] }
+    out
+}
+
+fn decompress_x(x: Fe, odd: bool) -> Option<ECPoint> {
+    let x2 = fe_sqr(x)
+    let x3 = fe_mul(x2, x)
+    let rhs = fe_add(x3, fe_u(7))
+    let y0 = fe_pow(rhs, SECP_SQRT_EXP)
+    if fe_sqr(y0) != rhs { return .None }
+    let y = if fe_bit0(y0) == odd { y0 } else { fe_sub(fe_zero(), y0) }
+    .Some(ECPoint { x: x, y: y, infinity: false })
+}
+
+fn parse_public_point(pk: PublicKey) -> Option<ECPoint> {
+    let b = pk.bytes
+    if b[0] == 0x02u8 || b[0] == 0x03u8 {
+        let xb: [u8; 32] = [0; 32]
+        for i in 0..32u64 { xb[i] = b[i + 1] }
+        return decompress_x(fe_from_bytes(xb), b[0] == 0x03u8)
+    }
+    .None
+}
+
+
+pub fn secp256k1_public_key_uncompressed(pk: PublicKey) -> Option<[u8; 65]> {
+    let pt = match parse_public_point(pk) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if pt.infinity { return .None }
+    let out: [u8; 65] = [0; 65]
+    out[0] = 0x04u8
+    let xb = fe_to_bytes32(pt.x)
+    let yb = fe_to_bytes32(pt.y)
+    for i in 0..32u64 {
+        out[i + 1] = xb[i]
+        out[i + 33] = yb[i]
+    }
+    .Some(out)
+}
+
+pub fn secp256k1_private_key_valid(priv_bytes: [u8; 32]) -> bool {
+    let d = bi_from_bytes_be(priv_bytes)
+    let n = secp_n()
+    !d.is_zero() && d < n
+}
+
+pub fn secp256k1_public_key(priv_bytes: [u8; 32]) -> Option<PublicKey> {
+    let n = secp_n()
+    let d = bi_from_bytes_be(priv_bytes)
+    if d.is_zero() || d >= n { return .None }
+    let q = ec_scalar_mul_bytes(bi_to_bytes32_be(d), ec_generator())
+    if q.infinity { return .None }
+    .Some(PublicKey { bytes: ec_compress(q) })
+}
+
+pub fn secp256k1_signature_is_canonical(sig: Signature) -> bool {
+    let b = sig.bytes
+    let hdr = b[0].to_u64()
+    if hdr < 31 || hdr > 34 { return false }
+    if (b[1] & 0x80u8) != 0 { return false }
+    if b[1] == 0u8 && (b[2] & 0x80u8) == 0 { return false }
+    if (b[33] & 0x80u8) != 0 { return false }
+    if b[33] == 0u8 && (b[34] & 0x80u8) == 0 { return false }
+    true
+}
+
+pub fn secp_p() -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16) ?? bi_z()
+}
+
+pub fn secp256k1_sign_digest(priv_bytes: [u8; 32], digest: [u8; 32]) -> Option<Signature> {
+    let n = secp_n()
+    let d = bi_from_bytes_be(priv_bytes)
+    if d.is_zero() || d >= n { return .None }
+    let z = bi_norm(bi_from_bytes_be(digest), n)
+    let z_bytes = bi_to_bytes32_be(z)
+    let g = ec_generator()
+    let nhalf = n.shr(1)
+    let mut_k: [u8; 32] = [0u8; 32]
+    let mut_v: [u8; 32] = [1u8; 32]
+    let buf: Vec<u8> = []
+    for b in mut_v { buf.push(b) }
+    buf.push(0u8)
+    for b in priv_bytes { buf.push(b) }
+    for b in z_bytes { buf.push(b) }
+    mut_k = std.crypto.hmac_sha256(mut_k, buf.view_of())
+    mut_v = std.crypto.hmac_sha256(mut_k, mut_v)
+    let buf2: Vec<u8> = []
+    for b in mut_v { buf2.push(b) }
+    buf2.push(1u8)
+    for b in priv_bytes { buf2.push(b) }
+    for b in z_bytes { buf2.push(b) }
+    mut_k = std.crypto.hmac_sha256(mut_k, buf2.view_of())
+    mut_v = std.crypto.hmac_sha256(mut_k, mut_v)
+    let attempt: u64 = 0
+    while attempt < 10000 {
+        mut_v = std.crypto.hmac_sha256(mut_k, mut_v)
+        let k = bi_from_bytes_be(mut_v)
+        if !k.is_zero() && k < n {
+            let kb = bi_to_bytes32_be(k)
+            let rpt = point_to_affine(scalar_mul_j_bytes(kb, g))
+            if !rpt.infinity {
+                let rx = bi_from_bytes_be(fe_to_bytes32(rpt.x))
+                let r = if rx >= n { rx.sub(n) } else { rx.clone() }
+                let recid: u64 = if rx >= n {
+                    (if fe_bit0(rpt.y) { 3 } else { 2 })
+                } else {
+                    (if fe_bit0(rpt.y) { 1 } else { 0 })
+                }
+                if !r.is_zero() {
+                    let rd = sc_mul(r, d, n)
+                    let zr = sc_add(z, rd, n)
+                    let kinv = sc_inv(k, n)
+                    let s0 = sc_mul(kinv, zr, n)
+                    if !s0.is_zero() {
+                        let s = if s0 > nhalf { n.sub(s0) } else { s0.clone() }
+                        let final_recid = if s0 > nhalf { recid ^ 1 } else { recid }
+                        let sig = Signature { bytes: [0u8; 65] }
+                        sig.bytes[0] = (31u64 + final_recid).to_u8()
+                        let rb = bi_to_bytes32_be(r)
+                        let sb = bi_to_bytes32_be(s)
+                        for i in 0..32u64 {
+                            sig.bytes[i + 1] = rb[i]
+                            sig.bytes[i + 33] = sb[i]
+                        }
+                        if secp256k1_signature_is_canonical(sig) { return .Some(sig) }
+                    }
+                }
+            }
+        }
+        let buf3: Vec<u8> = []
+        for b in mut_v { buf3.push(b) }
+        buf3.push(0u8)
+        mut_k = std.crypto.hmac_sha256(mut_k, buf3.view_of())
+        mut_v = std.crypto.hmac_sha256(mut_k, mut_v)
+        attempt += 1
+    }
+    .None
+}
+
+pub fn secp256k1_recover(digest: [u8; 32], sig: Signature) -> Option<PublicKey> {
+    let b = sig.bytes
+    let hdr = b[0].to_u64()
+    let recid: u64 = if hdr >= 31 && hdr <= 34 { hdr - 31 }
+        else if hdr >= 27 && hdr <= 30 { hdr - 27 }
+        else { return .None }
+    let n = secp_n()
+    let modp = secp_p()
+    let rb: [u8; 32] = [0; 32]
+    let sb: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        rb[i] = b[i + 1]
+        sb[i] = b[i + 33]
+    }
+    let r = bi_from_bytes_be(rb)
+    let s = bi_from_bytes_be(sb)
+    if r.is_zero() || r >= n || s.is_zero() || s >= n { return .None }
+    let x = if (recid & 2) != 0 { r.add(n) } else { r.clone() }
+    if x >= modp { return .None }
+    let xb = bi_to_bytes32_be(x)
+    let rpoint = match decompress_x(fe_from_bytes(xb), (recid & 1) == 1) {
+        .Some(pt) => pt,
+        .None => return .None,
+    }
+    let z = bi_norm(bi_from_bytes_be(digest), n)
+    let rinv = sc_inv(r, n)
+    let neg_z_big = sc_sub(bi_z(), z, n)
+    let u1 = sc_mul(neg_z_big, rinv, n)
+    let u2 = sc_mul(s, rinv, n)
+    let p1 = ec_scalar_mul_bytes(bi_to_bytes32_be(u1), ec_generator())
+    let p2 = ec_scalar_mul_bytes(bi_to_bytes32_be(u2), rpoint)
+    let q = ec_add(p1, p2)
+    if q.infinity { return .None }
+    .Some(PublicKey { bytes: ec_compress(q) })
+}
+
+pub fn secp256k1_verify(pubkey: PublicKey, digest: [u8; 32], sig: Signature) -> bool {
+    let b = sig.bytes
+    let hdr = b[0].to_u64()
+    if hdr < 27 || hdr > 34 { return false }
+    let n = secp_n()
+    let rb: [u8; 32] = [0; 32]
+    let sb: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        rb[i] = b[i + 1]
+        sb[i] = b[i + 33]
+    }
+    let r = bi_from_bytes_be(rb)
+    let s = bi_from_bytes_be(sb)
+    if r.is_zero() || r >= n || s.is_zero() || s >= n { return false }
+    let q = match parse_public_point(pubkey) {
+        .Some(pt) => pt,
+        .None => return false,
+    }
+    if q.infinity { return false }
+    let z = bi_norm(bi_from_bytes_be(digest), n)
+    let w = sc_inv(s, n)
+    let u1 = sc_mul(z, w, n)
+    let u2 = sc_mul(r, w, n)
+    let p1 = ec_scalar_mul_bytes(bi_to_bytes32_be(u1), ec_generator())
+    let p2 = ec_scalar_mul_bytes(bi_to_bytes32_be(u2), q)
+    let pt = ec_add(p1, p2)
+    if pt.infinity { return false }
+    let px = bi_from_bytes_be(fe_to_bytes32(pt.x))
+    bi_norm(px, n) == r
+}
+
+test "secp256k1 public key for private key one" {
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 1
+    let pub_opt = secp256k1_public_key(sk)
+    assert pub_opt is .Some(_)
+    let pubkey = match pub_opt { .Some(k) => k, .None => PublicKey {} }
+    let expected: [u8; 33] = [
+        0x02u8, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b,
+        0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17,
+        0x98,
+    ]
+    assert pubkey.bytes == expected
+    assert secp256k1_private_key_valid(sk)
+}
+
+test "secp256k1 deterministic compact signature" {
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 1
+    let digest = std.crypto.sha256(std.bytes.of_str("bitshares blood secp256k1 test").view_of())
+    let sig_opt = secp256k1_sign_digest(sk, digest)
+    assert sig_opt is .Some(_)
+    let sig = match sig_opt { .Some(s) => s, .None => Signature {} }
+    let expected: [u8; 65] = [
+        0x1fu8, 0x12, 0xa5, 0x3f, 0xc0, 0xe2, 0x1b, 0x51, 0x73, 0xec, 0x59, 0x28, 0x83, 0xe6, 0xae, 0x3a,
+        0xbb, 0xfb, 0x67, 0x4d, 0x0f, 0x7f, 0xbc, 0xd8, 0x75, 0x5c, 0x6d, 0xd8, 0x27, 0x3d, 0x77, 0xd2,
+        0xf8, 0x41, 0x07, 0x89, 0x76, 0xf8, 0xd2, 0x7f, 0x53, 0x50, 0xb8, 0x75, 0xb6, 0x5a, 0xce, 0x93,
+        0xc6, 0xa9, 0x66, 0xa8, 0x1b, 0xbb, 0x45, 0xde, 0x44, 0x01, 0xc9, 0xda, 0x8c, 0x1e, 0x52, 0x2d,
+        0xcc,
+    ]
+    assert sig.bytes == expected
+    assert secp256k1_signature_is_canonical(sig)
+}
+
+test "secp256k1 recover deterministic signature" {
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 1
+    let digest = std.crypto.sha256(std.bytes.of_str("bitshares blood secp256k1 test").view_of())
+    let sig_opt = secp256k1_sign_digest(sk, digest)
+    let sig = match sig_opt { .Some(s) => s, .None => Signature {} }
+    let rec = secp256k1_recover(digest, sig)
+    assert rec is .Some(_)
+    let pub_expected = match secp256k1_public_key(sk) { .Some(k) => k, .None => PublicKey {} }
+    match rec { .Some(k) => assert k == pub_expected, .None => assert false }
+}
+
+test "secp256k1 verify deterministic signature" {
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 1
+    let digest = std.crypto.sha256(std.bytes.of_str("bitshares blood secp256k1 test").view_of())
+    let sig_opt = secp256k1_sign_digest(sk, digest)
+    let sig = match sig_opt { .Some(s) => s, .None => Signature {} }
+    let pubkey = match secp256k1_public_key(sk) { .Some(k) => k, .None => PublicKey {} }
+    assert secp256k1_verify(pubkey, digest, sig)
+}
+
+test "secp256k1 RFC6979 known vector verify" {
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 1
+    let pubkey = match secp256k1_public_key(sk) { .Some(k) => k, .None => PublicKey {} }
+    let sat = std.crypto.sha256(std.bytes.of_str("Satoshi Nakamoto").view_of())
+    let known = Signature { bytes: [0; 65] }
+    known.bytes[0] = 32
+    let kr: [u8; 32] = [
+        0x93u8, 0x4b, 0x1e, 0xa1, 0x0a, 0x4b, 0x3c, 0x17, 0x57, 0xe2, 0xb0, 0xc0, 0x17, 0xd0, 0xb6, 0x14,
+        0x3c, 0xe3, 0xc9, 0xa7, 0xe6, 0xa4, 0xa4, 0x98, 0x60, 0xd7, 0xa6, 0xab, 0x21, 0x0e, 0xe3, 0xd8,
+    ]
+    let ks: [u8; 32] = [
+        0x24u8, 0x42, 0xce, 0x9d, 0x2b, 0x91, 0x60, 0x64, 0x10, 0x80, 0x14, 0x78, 0x3e, 0x92, 0x3e, 0xc3,
+        0x6b, 0x49, 0x74, 0x3e, 0x2f, 0xfa, 0x1c, 0x44, 0x96, 0xf0, 0x1a, 0x51, 0x2a, 0xaf, 0xd9, 0xe5,
+    ]
+    for i in 0..32u64 { known.bytes[i + 1] = kr[i]; known.bytes[i + 33] = ks[i] }
+    assert secp256k1_verify(pubkey, sat, known)
+    let rec = secp256k1_recover(sat, known)
+    assert rec is .Some(_)
+    match rec { .Some(k) => assert k == pubkey, .None => assert false }
+}

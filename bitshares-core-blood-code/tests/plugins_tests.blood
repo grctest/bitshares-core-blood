@@ -70,3 +70,204 @@ test "es snapshot witness market history plugins" {
     tp.plugin_initialize(Map.new())
     assert tp.initialized
 }
+
+test "account history plugin option parsing and limits" {
+    let opts: Map<str, str> = Map.new()
+    opts.insert("track-account", "1.2.1,1.2.2")
+    opts.insert("partial-operations", "true")
+    opts.insert("max-ops-per-account", "5")
+    let p = bitshares.account_history.AccountHistoryPlugin.new()
+    p.plugin_initialize(opts)
+    assert p.partial_operations
+    assert p.max_ops_per_account == 5
+    assert p.tracked_accounts().len() == 2
+    assert p.is_tracked(bitshares.protocol.account_id(1))
+    assert !p.is_tracked(bitshares.protocol.account_id(3))
+    assert p.should_keep(bitshares.protocol.account_id(1), 5)
+    assert !p.should_keep(bitshares.protocol.account_id(1), 6)
+    p.track_account(bitshares.protocol.account_id(3))
+    assert p.is_tracked(bitshares.protocol.account_id(3))
+    p.untrack_account(bitshares.protocol.account_id(1))
+    assert !p.is_tracked(bitshares.protocol.account_id(1))
+}
+
+test "market history buckets ticker and order history" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let seller0 = bitshares.protocol.account_id(0)
+    let seller1 = bitshares.protocol.account_id(1)
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let create = bitshares.protocol.AssetCreateOperation {}
+    create.issuer = seller0
+    create.symbol = "USD".clone()
+    create.precision = 5
+    create.common_options = common
+    let cres = db.apply_operation(.AssetCreate(create))?
+    let usd = match cres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    db.adjust_balance(seller0, bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = seller0
+    issue.asset_to_issue = bitshares.protocol.Asset.new(200_000, usd)
+    issue.issue_to_account = seller1
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    let ask = bitshares.protocol.LimitOrderCreateOperation {}
+    ask.seller = seller0
+    ask.amount_to_sell = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    ask.min_to_receive = bitshares.protocol.Asset.new(200_000, usd)
+    let _ = db.apply_operation(.LimitOrderCreate(ask))?
+    let bid = bitshares.protocol.LimitOrderCreateOperation {}
+    bid.seller = seller1
+    bid.amount_to_sell = bitshares.protocol.Asset.new(200_000, usd)
+    bid.min_to_receive = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderCreate(bid))?
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    plugin.plugin_initialize(Map.new())
+    let buckets = bitshares.market_history.MarketHistoryPlugin.get_market_history(db, plugin, bitshares.protocol.asset_id(0), usd, 15, bitshares.protocol.TimePointSec { sec_since_epoch: 0 }, bitshares.protocol.TimePointSec { sec_since_epoch: 2000 })
+    assert buckets.len() == 1
+    assert buckets[0].seconds == 15
+    assert buckets[0].key.sec_since_epoch == 990
+    assert buckets[0].base_volume == 100_000
+    assert buckets[0].quote_volume == 200_000
+    assert buckets[0].open.base.amount > 0
+    let ticker = bitshares.market_history.MarketHistoryPlugin.get_ticker(db, plugin, bitshares.protocol.asset_id(0), usd)
+    assert ticker.latest.base.amount > 0
+    assert ticker.base_volume == 100_000
+    assert ticker.quote_volume == 200_000
+    let hist = bitshares.market_history.MarketHistoryPlugin.get_order_history(db, plugin, bitshares.protocol.asset_id(0), usd, 10)
+    assert hist.len() == 2
+    let dapi = bitshares.app.DatabaseApi.new(db.clone())
+    let trades = dapi.get_trade_history("BTS", "USD", bitshares.protocol.TimePointSec {}, bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }, 10)
+    assert trades.len() == 2
+    let t = dapi.get_ticker("BTS", "USD")
+    assert t.latest.len() > 0
+    assert t.base_volume.len() > 0
+}
+
+test "grouped orders plugin groups nearby prices" {
+    let db = bitshares.chain.Database.new()
+    let market = bitshares.chain.LimitOrderObject {}
+    market.id = bitshares.protocol.ObjectId { number: 1 }
+    market.seller = bitshares.protocol.account_id(0)
+    market.for_sale = 100
+    market.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(1)),
+    }
+    let market2 = bitshares.chain.LimitOrderObject {}
+    market2.id = bitshares.protocol.ObjectId { number: 2 }
+    market2.seller = bitshares.protocol.account_id(0)
+    market2.for_sale = 200
+    market2.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1005, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(1)),
+    }
+    let market3 = bitshares.chain.LimitOrderObject {}
+    market3.id = bitshares.protocol.ObjectId { number: 3 }
+    market3.seller = bitshares.protocol.account_id(0)
+    market3.for_sale = 300
+    market3.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1200, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(1)),
+    }
+    db.limit_orders.insert(market.id, market)
+    db.limit_orders.insert(market2.id, market2)
+    db.limit_orders.insert(market3.id, market3)
+    let groups = bitshares.grouped_orders.compute_limit_order_groups(db, bitshares.protocol.asset_id(0), bitshares.protocol.asset_id(1), 100, .None, 10)
+    assert groups.len() == 2
+    let gp = bitshares.grouped_orders.GroupedOrdersPlugin {}
+    gp.plugin_initialize(Map.new())
+    let grouped = gp.get_grouped_orders(db, bitshares.protocol.asset_id(0), bitshares.protocol.asset_id(1))
+    assert grouped.asks.len() >= 2
+}
+
+test "snapshot plugin captures database objects" {
+    let db = bitshares.chain.Database.new()
+    let p = bitshares.snapshot.SnapshotPlugin {}
+    p.plugin_initialize(Map.new())
+    let text = p.capture_snapshot(db)
+    assert text.len() > 0
+    assert text.contains("committee-account")
+    assert text.contains("BTS")
+    let dest = p.take_snapshot(db)
+    assert dest.len() > 0
+}
+
+test "witness plugin produces signed blocks and delayed node applies queue" {
+    let db = bitshares.chain.Database.new()
+    let wp = bitshares.witness.WitnessPlugin {}
+    wp.plugin_initialize(Map.new())
+    wp.plugin_startup()
+    wp.enable_production()
+    wp.witness_id = bitshares.protocol.ObjectId { number: 10 }
+    let block_opt = wp.maybe_produce_block(mut db)
+    assert block_opt is .Some(_)
+    assert wp.blocks_produced == 1
+    assert db.head_block_num() == 1
+    let dp = bitshares.delayed_node.DelayedNodePlugin {}
+    dp.plugin_initialize(Map.new())
+    let b2 = bitshares.protocol.SignedBlock {}
+    b2.header.header.previous = db.dynamic_global_property.head_block_id
+    dp.delay_block(b2)
+    assert dp.pending_count() == 1
+    let applied = dp.apply_delayed_blocks(mut db)?
+    assert applied == 1
+    assert dp.pending_count() == 0
+}
+
+test "api helper indexes refresh from database state" {
+    let db = bitshares.chain.Database.new()
+    let call = bitshares.chain.CallOrderObject {}
+    call.id = bitshares.protocol.ObjectId { number: 1 }
+    call.borrower = bitshares.protocol.account_id(1)
+    call.collateral = 500
+    call.debt = 100
+    call.call_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    db.call_orders.insert(call.id, call)
+    let pool = bitshares.chain.LiquidityPoolObject {}
+    pool.id = bitshares.protocol.ObjectId { number: 2 }
+    pool.asset_a = bitshares.protocol.asset_id(0)
+    pool.asset_b = bitshares.protocol.asset_id(1)
+    db.liquidity_pools.insert(pool.id, pool)
+    let idx = bitshares.api_helper_indexes.ApiHelperIndexesPlugin {}
+    idx.plugin_initialize(Map.new())
+    idx.refresh_from_db(db)
+    assert idx.amount_in_collateral.get_amount_in_collateral(bitshares.protocol.asset_id(0)) == 500
+    assert idx.amount_in_collateral.get_backing_collateral(bitshares.protocol.asset_id(1)) == 500
+    assert idx.asset_in_liquidity_pools.get_liquidity_pools_by_asset(bitshares.protocol.asset_id(0)).len() == 1
+    assert !idx.next_object_ids.get_next_id(1, bitshares.protocol.ACCOUNT_OBJECT_TYPE).is_null()
+}
+
+test "elasticsearch and es objects plugins process operations" {
+    let db = bitshares.chain.Database.new()
+    db.current_block_num = 1
+    let es = bitshares.elasticsearch.ElasticsearchPlugin {}
+    es.plugin_initialize(Map.new())
+    es.plugin_startup()
+    assert es.is_running()
+    let op = bitshares.protocol.TransferOperation {}
+    op.from = bitshares.protocol.account_id(0)
+    op.to = bitshares.protocol.account_id(1)
+    op.amount = bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0))
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0)))?
+    let _ = db.apply_operation(.Transfer(op))?
+    let ohs = db.operation_history.keys()
+    let first = ohs[0]
+    let oh = db.operation_history.lookup(first) ?? bitshares.chain.OperationHistoryObject {}
+    es.enqueue_operation(db, oh)
+    assert es.indexed_count() >= 1
+    let eop = bitshares.es_objects.EsObjectsPlugin {}
+    eop.plugin_initialize(Map.new())
+    eop.plugin_startup()
+    assert eop.is_running()
+    assert eop.should_index_object(bitshares.protocol.account_id(1))
+    eop.enqueue_object(bitshares.protocol.account_id(1))
+    assert eop.indexed_objects.len() == 1
+}

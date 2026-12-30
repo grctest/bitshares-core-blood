@@ -1,0 +1,2570 @@
+// Generated fc binary codec for all 78 protocol operations.
+namespace bitshares.protocol
+
+pub fn Writer.write_transfer_operation(mut w: Writer, o: TransferOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.from)
+    w.write_typed_id(o.to)
+    w.write_asset(o.amount)
+    match o.memo {
+        .Some(v) => { w.write_bool(true);
+            w.write_memo_data(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_transfer_operation(mut r: Reader) -> TransferOperation fails { std.Malformed } {
+    let o = TransferOperation {}
+    o.fee = r.read_asset()?
+    o.from = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.from = o.from
+    o.to = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.to = o.to
+    o.amount = r.read_asset()?
+    o.memo = match r.read_bool()? {
+        true => {
+            let tmp: MemoData = MemoData {}
+            tmp = r.read_memo_data()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_limit_order_create_operation(mut w: Writer, o: LimitOrderCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.seller)
+    w.write_asset(o.amount_to_sell)
+    w.write_asset(o.min_to_receive)
+    w.write_time_point_sec(o.expiration)
+    w.write_bool(o.fill_or_kill)
+    let count: u64 = 0
+    match o.on_fill { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.on_fill {
+        .Some(v) => {
+            w.write_varint(0)
+            w.write_varint(v.len())
+            for item in v { w.write_limit_order_action(item) }
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_limit_order_create_operation(mut r: Reader) -> LimitOrderCreateOperation fails { std.Malformed } {
+    let o = LimitOrderCreateOperation {}
+    o.fee = r.read_asset()?
+    o.seller = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.seller = o.seller
+    o.amount_to_sell = r.read_asset()?
+    o.min_to_receive = r.read_asset()?
+    o.expiration = r.read_time_point_sec()?
+    o.fill_or_kill = r.read_bool()?
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 0 {
+            let v: Vec<LimitOrderAutoAction> = []
+            let cnt = r.read_varint()?
+            let j: u64 = 0
+            while j < cnt { v.push(r.read_limit_order_action()?); j += 1 }
+            o.on_fill = .Some(v)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_limit_order_cancel_operation(mut w: Writer, o: LimitOrderCancelOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.fee_paying_account)
+    w.write_typed_id(o.order)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_limit_order_cancel_operation(mut r: Reader) -> LimitOrderCancelOperation fails { std.Malformed } {
+    let o = LimitOrderCancelOperation {}
+    o.fee = r.read_asset()?
+    o.fee_paying_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.fee_paying_account = o.fee_paying_account
+    o.order = r.read_typed_id(1, LIMIT_ORDER_OBJECT_TYPE)?
+    o.order = o.order
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_call_order_update_operation(mut w: Writer, o: CallOrderUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.funding_account)
+    w.write_asset(o.delta_collateral)
+    w.write_asset(o.delta_debt)
+    let count: u64 = 0
+    match o.target_collateral_ratio { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.target_collateral_ratio {
+        .Some(v) => {
+            w.write_varint(0)
+            w.write_u16(v)
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_call_order_update_operation(mut r: Reader) -> CallOrderUpdateOperation fails { std.Malformed } {
+    let o = CallOrderUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.funding_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.funding_account = o.funding_account
+    o.delta_collateral = r.read_asset()?
+    o.delta_debt = r.read_asset()?
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 0 {
+            o.target_collateral_ratio = .Some(r.read_u16()?)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_fill_order_operation(mut w: Writer, o: FillOrderOperation) {
+    w.write_asset(o.fee)
+    w.write_full_id(o.order_id)
+    w.write_typed_id(o.account_id)
+    w.write_asset(o.pays)
+    w.write_asset(o.receives)
+    w.write_price(o.fill_price)
+    w.write_bool(o.is_maker)
+}
+
+pub fn Reader.read_fill_order_operation(mut r: Reader) -> FillOrderOperation fails { std.Malformed } {
+    let o = FillOrderOperation {}
+    o.fee = r.read_asset()?
+    o.order_id = r.read_full_id()?
+    o.order_id = o.order_id
+    o.account_id = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account_id = o.account_id
+    o.pays = r.read_asset()?
+    o.receives = r.read_asset()?
+    o.fill_price = r.read_price()?
+    o.is_maker = r.read_bool()?
+    o
+}
+
+pub fn Writer.write_account_create_operation(mut w: Writer, o: AccountCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.registrar)
+    w.write_typed_id(o.referrer)
+    w.write_u16(o.referrer_percent)
+    w.write_str(o.name)
+    w.write_authority(o.owner)
+    w.write_authority(o.active)
+    w.write_account_options(o.options)
+    let count: u64 = 0
+    match o.owner_special_authority { .Some(_) => count += 1, .None => () }
+    match o.active_special_authority { .Some(_) => count += 1, .None => () }
+    match o.buyback_options { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.owner_special_authority {
+        .Some(v) => {
+            w.write_varint(1)
+            w.write_special_authority(v)
+        },
+        .None => (),
+    }
+    match o.active_special_authority {
+        .Some(v) => {
+            w.write_varint(2)
+            w.write_special_authority(v)
+        },
+        .None => (),
+    }
+    match o.buyback_options {
+        .Some(v) => {
+            w.write_varint(3)
+            w.write_buyback_options(v)
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_account_create_operation(mut r: Reader) -> AccountCreateOperation fails { std.Malformed } {
+    let o = AccountCreateOperation {}
+    o.fee = r.read_asset()?
+    o.registrar = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.registrar = o.registrar
+    o.referrer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.referrer = o.referrer
+    o.referrer_percent = r.read_u16()?
+    o.name = r.read_str()?
+    o.owner = r.read_authority()?
+    o.active = r.read_authority()?
+    o.options = r.read_account_options()?
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 1 {
+            o.owner_special_authority = .Some(r.read_special_authority()?)
+        }
+        else if idx == 2 {
+            o.active_special_authority = .Some(r.read_special_authority()?)
+        }
+        else if idx == 3 {
+            o.buyback_options = .Some(r.read_buyback_options()?)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_account_update_operation(mut w: Writer, o: AccountUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    match o.owner {
+        .Some(v) => { w.write_bool(true);
+            w.write_authority(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.active {
+        .Some(v) => { w.write_bool(true);
+            w.write_authority(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.new_options {
+        .Some(v) => { w.write_bool(true);
+            w.write_account_options(v)
+        },
+        .None => w.write_bool(false),
+    }
+    let count: u64 = 0
+    match o.owner_special_authority { .Some(_) => count += 1, .None => () }
+    match o.active_special_authority { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.owner_special_authority {
+        .Some(v) => {
+            w.write_varint(1)
+            w.write_special_authority(v)
+        },
+        .None => (),
+    }
+    match o.active_special_authority {
+        .Some(v) => {
+            w.write_varint(2)
+            w.write_special_authority(v)
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_account_update_operation(mut r: Reader) -> AccountUpdateOperation fails { std.Malformed } {
+    let o = AccountUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.owner = match r.read_bool()? {
+        true => {
+            let tmp: Authority = Authority {}
+            tmp = r.read_authority()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.active = match r.read_bool()? {
+        true => {
+            let tmp: Authority = Authority {}
+            tmp = r.read_authority()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.new_options = match r.read_bool()? {
+        true => {
+            let tmp: AccountOptions = AccountOptions {}
+            tmp = r.read_account_options()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 1 {
+            o.owner_special_authority = .Some(r.read_special_authority()?)
+        }
+        else if idx == 2 {
+            o.active_special_authority = .Some(r.read_special_authority()?)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_account_whitelist_operation(mut w: Writer, o: AccountWhitelistOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.authorizing_account)
+    w.write_typed_id(o.account_to_list)
+    w.write_u8(o.new_listing)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_account_whitelist_operation(mut r: Reader) -> AccountWhitelistOperation fails { std.Malformed } {
+    let o = AccountWhitelistOperation {}
+    o.fee = r.read_asset()?
+    o.authorizing_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.authorizing_account = o.authorizing_account
+    o.account_to_list = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account_to_list = o.account_to_list
+    o.new_listing = r.read_u8()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_account_upgrade_operation(mut w: Writer, o: AccountUpgradeOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account_to_upgrade)
+    w.write_bool(o.upgrade_to_lifetime_member)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_account_upgrade_operation(mut r: Reader) -> AccountUpgradeOperation fails { std.Malformed } {
+    let o = AccountUpgradeOperation {}
+    o.fee = r.read_asset()?
+    o.account_to_upgrade = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account_to_upgrade = o.account_to_upgrade
+    o.upgrade_to_lifetime_member = r.read_bool()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_account_transfer_operation(mut w: Writer, o: AccountTransferOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account_id)
+    w.write_typed_id(o.new_owner)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_account_transfer_operation(mut r: Reader) -> AccountTransferOperation fails { std.Malformed } {
+    let o = AccountTransferOperation {}
+    o.fee = r.read_asset()?
+    o.account_id = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account_id = o.account_id
+    o.new_owner = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.new_owner = o.new_owner
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_create_operation(mut w: Writer, o: AssetCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_str(o.symbol)
+    w.write_u8(o.precision)
+    w.write_asset_options(o.common_options)
+    match o.bitasset_opts {
+        .Some(v) => { w.write_bool(true);
+            w.write_bitasset_options(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_bool(o.is_prediction_market)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_create_operation(mut r: Reader) -> AssetCreateOperation fails { std.Malformed } {
+    let o = AssetCreateOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.symbol = r.read_str()?
+    o.precision = r.read_u8()?
+    o.common_options = r.read_asset_options()?
+    o.bitasset_opts = match r.read_bool()? {
+        true => {
+            let tmp: BitassetOptions = BitassetOptions {}
+            tmp = r.read_bitasset_options()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.is_prediction_market = r.read_bool()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_update_operation(mut w: Writer, o: AssetUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_typed_id(o.asset_to_update)
+    match o.new_issuer {
+        .Some(v) => { w.write_bool(true);
+            w.write_typed_id(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_asset_options(o.new_options)
+    let count: u64 = 0
+    match o.new_precision { .Some(_) => count += 1, .None => () }
+    match o.skip_core_exchange_rate { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.new_precision {
+        .Some(v) => {
+            w.write_varint(0)
+            w.write_u8(v)
+        },
+        .None => (),
+    }
+    match o.skip_core_exchange_rate {
+        .Some(v) => {
+            w.write_varint(1)
+            w.write_bool(v)
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_asset_update_operation(mut r: Reader) -> AssetUpdateOperation fails { std.Malformed } {
+    let o = AssetUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.asset_to_update = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_to_update = o.asset_to_update
+    o.new_issuer = match r.read_bool()? {
+        true => {
+            let tmp: ObjectId = ObjectId { number: 0 }
+            tmp = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+            tmp = tmp
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.new_options = r.read_asset_options()?
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 0 {
+            o.new_precision = .Some(r.read_u8()?)
+        }
+        else if idx == 1 {
+            o.skip_core_exchange_rate = .Some(r.read_bool()?)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_asset_update_bitasset_operation(mut w: Writer, o: AssetUpdateBitassetOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_typed_id(o.asset_to_update)
+    w.write_bitasset_options(o.new_options)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_update_bitasset_operation(mut r: Reader) -> AssetUpdateBitassetOperation fails { std.Malformed } {
+    let o = AssetUpdateBitassetOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.asset_to_update = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_to_update = o.asset_to_update
+    o.new_options = r.read_bitasset_options()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_update_feed_producers_operation(mut w: Writer, o: AssetUpdateFeedProducersOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_typed_id(o.asset_to_update)
+    let sorted = sorted_ids(o.new_feed_producers)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item) }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_update_feed_producers_operation(mut r: Reader) -> AssetUpdateFeedProducersOperation fails { std.Malformed } {
+    let o = AssetUpdateFeedProducersOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.asset_to_update = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_to_update = o.asset_to_update
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.new_feed_producers.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); i += 1 }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_issue_operation(mut w: Writer, o: AssetIssueOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_asset(o.asset_to_issue)
+    w.write_typed_id(o.issue_to_account)
+    match o.memo {
+        .Some(v) => { w.write_bool(true);
+            w.write_memo_data(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_issue_operation(mut r: Reader) -> AssetIssueOperation fails { std.Malformed } {
+    let o = AssetIssueOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.asset_to_issue = r.read_asset()?
+    o.issue_to_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issue_to_account = o.issue_to_account
+    o.memo = match r.read_bool()? {
+        true => {
+            let tmp: MemoData = MemoData {}
+            tmp = r.read_memo_data()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_reserve_operation(mut w: Writer, o: AssetReserveOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.payer)
+    w.write_asset(o.amount_to_reserve)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_reserve_operation(mut r: Reader) -> AssetReserveOperation fails { std.Malformed } {
+    let o = AssetReserveOperation {}
+    o.fee = r.read_asset()?
+    o.payer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.payer = o.payer
+    o.amount_to_reserve = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_fund_fee_pool_operation(mut w: Writer, o: AssetFundFeePoolOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.from_account)
+    w.write_typed_id(o.asset_id)
+    w.write_i64(o.amount)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_fund_fee_pool_operation(mut r: Reader) -> AssetFundFeePoolOperation fails { std.Malformed } {
+    let o = AssetFundFeePoolOperation {}
+    o.fee = r.read_asset()?
+    o.from_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.from_account = o.from_account
+    o.asset_id = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_id = o.asset_id
+    o.amount = r.read_i64()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_settle_operation(mut w: Writer, o: AssetSettleOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_asset(o.amount)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_settle_operation(mut r: Reader) -> AssetSettleOperation fails { std.Malformed } {
+    let o = AssetSettleOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.amount = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_global_settle_operation(mut w: Writer, o: AssetGlobalSettleOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_typed_id(o.asset_to_settle)
+    w.write_price(o.settle_price)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_global_settle_operation(mut r: Reader) -> AssetGlobalSettleOperation fails { std.Malformed } {
+    let o = AssetGlobalSettleOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.asset_to_settle = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_to_settle = o.asset_to_settle
+    o.settle_price = r.read_price()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_publish_feed_operation(mut w: Writer, o: AssetPublishFeedOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.publisher)
+    w.write_typed_id(o.asset_id)
+    w.write_price_feed(o.feed)
+    let count: u64 = 0
+    match o.initial_collateral_ratio { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.initial_collateral_ratio {
+        .Some(v) => {
+            w.write_varint(0)
+            w.write_u16(v)
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_asset_publish_feed_operation(mut r: Reader) -> AssetPublishFeedOperation fails { std.Malformed } {
+    let o = AssetPublishFeedOperation {}
+    o.fee = r.read_asset()?
+    o.publisher = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.publisher = o.publisher
+    o.asset_id = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_id = o.asset_id
+    o.feed = r.read_price_feed()?
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 0 {
+            o.initial_collateral_ratio = .Some(r.read_u16()?)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_witness_create_operation(mut w: Writer, o: WitnessCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.witness_account)
+    w.write_str(o.url)
+    w.write_public_key(o.block_signing_key)
+}
+
+pub fn Reader.read_witness_create_operation(mut r: Reader) -> WitnessCreateOperation fails { std.Malformed } {
+    let o = WitnessCreateOperation {}
+    o.fee = r.read_asset()?
+    o.witness_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.witness_account = o.witness_account
+    o.url = r.read_str()?
+    o.block_signing_key = r.read_public_key()?
+    o
+}
+
+pub fn Writer.write_witness_update_operation(mut w: Writer, o: WitnessUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.witness)
+    w.write_typed_id(o.witness_account)
+    match o.new_url {
+        .Some(v) => { w.write_bool(true);
+            w.write_str(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.new_signing_key {
+        .Some(v) => { w.write_bool(true);
+            w.write_public_key(v)
+        },
+        .None => w.write_bool(false),
+    }
+}
+
+pub fn Reader.read_witness_update_operation(mut r: Reader) -> WitnessUpdateOperation fails { std.Malformed } {
+    let o = WitnessUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.witness = r.read_typed_id(1, WITNESS_OBJECT_TYPE)?
+    o.witness = o.witness
+    o.witness_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.witness_account = o.witness_account
+    o.new_url = match r.read_bool()? {
+        true => {
+            let tmp: str = ""
+            tmp = r.read_str()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.new_signing_key = match r.read_bool()? {
+        true => {
+            let tmp: PublicKey = PublicKey {}
+            tmp = r.read_public_key()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o
+}
+
+pub fn Writer.write_proposal_create_operation(mut w: Writer, o: ProposalCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.fee_paying_account)
+    w.write_time_point_sec(o.expiration_time)
+    w.write_varint(o.proposed_ops.len())
+    for item in o.proposed_ops { w.write_operation(item) }
+    match o.review_period_seconds {
+        .Some(v) => { w.write_bool(true);
+            w.write_u32(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_proposal_create_operation(mut r: Reader) -> ProposalCreateOperation fails { std.Malformed } {
+    let o = ProposalCreateOperation {}
+    o.fee = r.read_asset()?
+    o.fee_paying_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.fee_paying_account = o.fee_paying_account
+    o.expiration_time = r.read_time_point_sec()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.proposed_ops.push(r.read_operation()?); i += 1 }
+    o.review_period_seconds = match r.read_bool()? {
+        true => {
+            let tmp: u32 = 0
+            tmp = r.read_u32()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_proposal_update_operation(mut w: Writer, o: ProposalUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.fee_paying_account)
+    w.write_typed_id(o.proposal)
+    let sorted = sorted_ids(o.active_approvals_to_add)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item) }
+    let sorted = sorted_ids(o.active_approvals_to_remove)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item) }
+    let sorted = sorted_ids(o.owner_approvals_to_add)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item) }
+    let sorted = sorted_ids(o.owner_approvals_to_remove)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item) }
+    let sorted = sorted_public_keys(o.key_approvals_to_add)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_public_key(item) }
+    let sorted = sorted_public_keys(o.key_approvals_to_remove)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_public_key(item) }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_proposal_update_operation(mut r: Reader) -> ProposalUpdateOperation fails { std.Malformed } {
+    let o = ProposalUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.fee_paying_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.fee_paying_account = o.fee_paying_account
+    o.proposal = r.read_typed_id(1, PROPOSAL_OBJECT_TYPE)?
+    o.proposal = o.proposal
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.active_approvals_to_add.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); i += 1 }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.active_approvals_to_remove.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); i += 1 }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.owner_approvals_to_add.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); i += 1 }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.owner_approvals_to_remove.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); i += 1 }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.key_approvals_to_add.push(r.read_public_key()?); i += 1 }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.key_approvals_to_remove.push(r.read_public_key()?); i += 1 }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_proposal_delete_operation(mut w: Writer, o: ProposalDeleteOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.fee_paying_account)
+    w.write_bool(o.using_owner_authority)
+    w.write_typed_id(o.proposal)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_proposal_delete_operation(mut r: Reader) -> ProposalDeleteOperation fails { std.Malformed } {
+    let o = ProposalDeleteOperation {}
+    o.fee = r.read_asset()?
+    o.fee_paying_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.fee_paying_account = o.fee_paying_account
+    o.using_owner_authority = r.read_bool()?
+    o.proposal = r.read_typed_id(1, PROPOSAL_OBJECT_TYPE)?
+    o.proposal = o.proposal
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_withdraw_permission_create_operation(mut w: Writer, o: WithdrawPermissionCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.withdraw_from_account)
+    w.write_typed_id(o.authorized_account)
+    w.write_asset(o.withdrawal_limit)
+    w.write_u32(o.withdrawal_period_sec)
+    w.write_u32(o.periods_until_expiration)
+    w.write_time_point_sec(o.period_start_time)
+}
+
+pub fn Reader.read_withdraw_permission_create_operation(mut r: Reader) -> WithdrawPermissionCreateOperation fails { std.Malformed } {
+    let o = WithdrawPermissionCreateOperation {}
+    o.fee = r.read_asset()?
+    o.withdraw_from_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.withdraw_from_account = o.withdraw_from_account
+    o.authorized_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.authorized_account = o.authorized_account
+    o.withdrawal_limit = r.read_asset()?
+    o.withdrawal_period_sec = r.read_u32()?
+    o.periods_until_expiration = r.read_u32()?
+    o.period_start_time = r.read_time_point_sec()?
+    o
+}
+
+pub fn Writer.write_withdraw_permission_update_operation(mut w: Writer, o: WithdrawPermissionUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.withdraw_from_account)
+    w.write_typed_id(o.authorized_account)
+    w.write_typed_id(o.permission_to_update)
+    w.write_asset(o.withdrawal_limit)
+    w.write_u32(o.withdrawal_period_sec)
+    w.write_time_point_sec(o.period_start_time)
+    w.write_u32(o.periods_until_expiration)
+}
+
+pub fn Reader.read_withdraw_permission_update_operation(mut r: Reader) -> WithdrawPermissionUpdateOperation fails { std.Malformed } {
+    let o = WithdrawPermissionUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.withdraw_from_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.withdraw_from_account = o.withdraw_from_account
+    o.authorized_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.authorized_account = o.authorized_account
+    o.permission_to_update = r.read_typed_id(1, WITHDRAW_PERMISSION_OBJECT_TYPE)?
+    o.permission_to_update = o.permission_to_update
+    o.withdrawal_limit = r.read_asset()?
+    o.withdrawal_period_sec = r.read_u32()?
+    o.period_start_time = r.read_time_point_sec()?
+    o.periods_until_expiration = r.read_u32()?
+    o
+}
+
+pub fn Writer.write_withdraw_permission_claim_operation(mut w: Writer, o: WithdrawPermissionClaimOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.withdraw_permission)
+    w.write_typed_id(o.withdraw_from_account)
+    w.write_typed_id(o.withdraw_to_account)
+    w.write_asset(o.amount_to_withdraw)
+    match o.memo {
+        .Some(v) => { w.write_bool(true);
+            w.write_memo_data(v)
+        },
+        .None => w.write_bool(false),
+    }
+}
+
+pub fn Reader.read_withdraw_permission_claim_operation(mut r: Reader) -> WithdrawPermissionClaimOperation fails { std.Malformed } {
+    let o = WithdrawPermissionClaimOperation {}
+    o.fee = r.read_asset()?
+    o.withdraw_permission = r.read_typed_id(1, WITHDRAW_PERMISSION_OBJECT_TYPE)?
+    o.withdraw_permission = o.withdraw_permission
+    o.withdraw_from_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.withdraw_from_account = o.withdraw_from_account
+    o.withdraw_to_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.withdraw_to_account = o.withdraw_to_account
+    o.amount_to_withdraw = r.read_asset()?
+    o.memo = match r.read_bool()? {
+        true => {
+            let tmp: MemoData = MemoData {}
+            tmp = r.read_memo_data()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o
+}
+
+pub fn Writer.write_withdraw_permission_delete_operation(mut w: Writer, o: WithdrawPermissionDeleteOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.withdraw_from_account)
+    w.write_typed_id(o.authorized_account)
+    w.write_typed_id(o.withdrawal_permission)
+}
+
+pub fn Reader.read_withdraw_permission_delete_operation(mut r: Reader) -> WithdrawPermissionDeleteOperation fails { std.Malformed } {
+    let o = WithdrawPermissionDeleteOperation {}
+    o.fee = r.read_asset()?
+    o.withdraw_from_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.withdraw_from_account = o.withdraw_from_account
+    o.authorized_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.authorized_account = o.authorized_account
+    o.withdrawal_permission = r.read_typed_id(1, WITHDRAW_PERMISSION_OBJECT_TYPE)?
+    o.withdrawal_permission = o.withdrawal_permission
+    o
+}
+
+pub fn Writer.write_committee_member_create_operation(mut w: Writer, o: CommitteeMemberCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.committee_member_account)
+    w.write_str(o.url)
+}
+
+pub fn Reader.read_committee_member_create_operation(mut r: Reader) -> CommitteeMemberCreateOperation fails { std.Malformed } {
+    let o = CommitteeMemberCreateOperation {}
+    o.fee = r.read_asset()?
+    o.committee_member_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.committee_member_account = o.committee_member_account
+    o.url = r.read_str()?
+    o
+}
+
+pub fn Writer.write_committee_member_update_operation(mut w: Writer, o: CommitteeMemberUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.committee_member)
+    w.write_typed_id(o.committee_member_account)
+    match o.new_url {
+        .Some(v) => { w.write_bool(true);
+            w.write_str(v)
+        },
+        .None => w.write_bool(false),
+    }
+}
+
+pub fn Reader.read_committee_member_update_operation(mut r: Reader) -> CommitteeMemberUpdateOperation fails { std.Malformed } {
+    let o = CommitteeMemberUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.committee_member = r.read_typed_id(1, COMMITTEE_MEMBER_OBJECT_TYPE)?
+    o.committee_member = o.committee_member
+    o.committee_member_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.committee_member_account = o.committee_member_account
+    o.new_url = match r.read_bool()? {
+        true => {
+            let tmp: str = ""
+            tmp = r.read_str()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o
+}
+
+pub fn Writer.write_committee_member_update_global_parameters_operation(mut w: Writer, o: CommitteeMemberUpdateGlobalParametersOperation) {
+    w.write_asset(o.fee)
+    w.write_chain_parameters(o.new_parameters)
+}
+
+pub fn Reader.read_committee_member_update_global_parameters_operation(mut r: Reader) -> CommitteeMemberUpdateGlobalParametersOperation fails { std.Malformed } {
+    let o = CommitteeMemberUpdateGlobalParametersOperation {}
+    o.fee = r.read_asset()?
+    o.new_parameters = r.read_chain_parameters()?
+    o
+}
+
+pub fn Writer.write_vesting_balance_create_operation(mut w: Writer, o: VestingBalanceCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.creator)
+    w.write_typed_id(o.owner)
+    w.write_asset(o.amount)
+    w.write_vesting_policy(o.policy)
+}
+
+pub fn Reader.read_vesting_balance_create_operation(mut r: Reader) -> VestingBalanceCreateOperation fails { std.Malformed } {
+    let o = VestingBalanceCreateOperation {}
+    o.fee = r.read_asset()?
+    o.creator = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.creator = o.creator
+    o.owner = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner = o.owner
+    o.amount = r.read_asset()?
+    o.policy = r.read_vesting_policy()?
+    o
+}
+
+pub fn Writer.write_vesting_balance_withdraw_operation(mut w: Writer, o: VestingBalanceWithdrawOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.vesting_balance)
+    w.write_typed_id(o.owner)
+    w.write_asset(o.amount)
+}
+
+pub fn Reader.read_vesting_balance_withdraw_operation(mut r: Reader) -> VestingBalanceWithdrawOperation fails { std.Malformed } {
+    let o = VestingBalanceWithdrawOperation {}
+    o.fee = r.read_asset()?
+    o.vesting_balance = r.read_typed_id(1, VESTING_BALANCE_OBJECT_TYPE)?
+    o.vesting_balance = o.vesting_balance
+    o.owner = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner = o.owner
+    o.amount = r.read_asset()?
+    o
+}
+
+pub fn Writer.write_worker_create_operation(mut w: Writer, o: WorkerCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.owner)
+    w.write_time_point_sec(o.work_begin_date)
+    w.write_time_point_sec(o.work_end_date)
+    w.write_i64(o.daily_pay)
+    w.write_str(o.name)
+    w.write_str(o.url)
+    w.write_worker_initializer(o.initializer)
+}
+
+pub fn Reader.read_worker_create_operation(mut r: Reader) -> WorkerCreateOperation fails { std.Malformed } {
+    let o = WorkerCreateOperation {}
+    o.fee = r.read_asset()?
+    o.owner = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner = o.owner
+    o.work_begin_date = r.read_time_point_sec()?
+    o.work_end_date = r.read_time_point_sec()?
+    o.daily_pay = r.read_i64()?
+    o.name = r.read_str()?
+    o.url = r.read_str()?
+    o.initializer = r.read_worker_initializer()?
+    o
+}
+
+pub fn Writer.write_custom_operation(mut w: Writer, o: CustomOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.payer)
+    let sorted = sorted_ids(o.required_auths)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item) }
+    w.write_u16(o.id)
+    w.write_bytes(o.data.view_of())
+}
+
+pub fn Reader.read_custom_operation(mut r: Reader) -> CustomOperation fails { std.Malformed } {
+    let o = CustomOperation {}
+    o.fee = r.read_asset()?
+    o.payer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.payer = o.payer
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.required_auths.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); i += 1 }
+    o.id = r.read_u16()?
+    o.data = r.read_bytes()?
+    o
+}
+
+pub fn Writer.write_assert_operation(mut w: Writer, o: AssertOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.fee_paying_account)
+    w.write_varint(o.predicates.len())
+    for item in o.predicates { w.write_predicate(item) }
+    let sorted = sorted_ids(o.required_auths)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item) }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_assert_operation(mut r: Reader) -> AssertOperation fails { std.Malformed } {
+    let o = AssertOperation {}
+    o.fee = r.read_asset()?
+    o.fee_paying_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.fee_paying_account = o.fee_paying_account
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.predicates.push(r.read_predicate()?); i += 1 }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.required_auths.push(r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?); i += 1 }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_balance_claim_operation(mut w: Writer, o: BalanceClaimOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.deposit_to_account)
+    w.write_typed_id(o.balance_to_claim)
+    w.write_public_key(o.balance_owner_key)
+    w.write_asset(o.total_claimed)
+}
+
+pub fn Reader.read_balance_claim_operation(mut r: Reader) -> BalanceClaimOperation fails { std.Malformed } {
+    let o = BalanceClaimOperation {}
+    o.fee = r.read_asset()?
+    o.deposit_to_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.deposit_to_account = o.deposit_to_account
+    o.balance_to_claim = r.read_typed_id(1, BALANCE_OBJECT_TYPE)?
+    o.balance_to_claim = o.balance_to_claim
+    o.balance_owner_key = r.read_public_key()?
+    o.total_claimed = r.read_asset()?
+    o
+}
+
+pub fn Writer.write_override_transfer_operation(mut w: Writer, o: OverrideTransferOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_typed_id(o.from)
+    w.write_typed_id(o.to)
+    w.write_asset(o.amount)
+    match o.memo {
+        .Some(v) => { w.write_bool(true);
+            w.write_memo_data(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_override_transfer_operation(mut r: Reader) -> OverrideTransferOperation fails { std.Malformed } {
+    let o = OverrideTransferOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.from = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.from = o.from
+    o.to = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.to = o.to
+    o.amount = r.read_asset()?
+    o.memo = match r.read_bool()? {
+        true => {
+            let tmp: MemoData = MemoData {}
+            tmp = r.read_memo_data()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_transfer_to_blind_operation(mut w: Writer, o: TransferToBlindOperation) {
+    w.write_asset(o.fee)
+    w.write_asset(o.amount)
+    w.write_typed_id(o.from)
+    w.write_blind_factor(o.blinding_factor)
+    w.write_varint(o.outputs.len())
+    for item in o.outputs { w.write_blind_output(item) }
+}
+
+pub fn Reader.read_transfer_to_blind_operation(mut r: Reader) -> TransferToBlindOperation fails { std.Malformed } {
+    let o = TransferToBlindOperation {}
+    o.fee = r.read_asset()?
+    o.amount = r.read_asset()?
+    o.from = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.from = o.from
+    o.blinding_factor = r.read_blind_factor()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.outputs.push(r.read_blind_output()?); i += 1 }
+    o
+}
+
+pub fn Writer.write_blind_transfer_operation(mut w: Writer, o: BlindTransferOperation) {
+    w.write_asset(o.fee)
+    w.write_varint(o.inputs.len())
+    for item in o.inputs { w.write_blind_input(item) }
+    w.write_varint(o.outputs.len())
+    for item in o.outputs { w.write_blind_output(item) }
+}
+
+pub fn Reader.read_blind_transfer_operation(mut r: Reader) -> BlindTransferOperation fails { std.Malformed } {
+    let o = BlindTransferOperation {}
+    o.fee = r.read_asset()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.inputs.push(r.read_blind_input()?); i += 1 }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.outputs.push(r.read_blind_output()?); i += 1 }
+    o
+}
+
+pub fn Writer.write_transfer_from_blind_operation(mut w: Writer, o: TransferFromBlindOperation) {
+    w.write_asset(o.fee)
+    w.write_asset(o.amount)
+    w.write_typed_id(o.to)
+    w.write_blind_factor(o.blinding_factor)
+    w.write_varint(o.inputs.len())
+    for item in o.inputs { w.write_blind_input(item) }
+}
+
+pub fn Reader.read_transfer_from_blind_operation(mut r: Reader) -> TransferFromBlindOperation fails { std.Malformed } {
+    let o = TransferFromBlindOperation {}
+    o.fee = r.read_asset()?
+    o.amount = r.read_asset()?
+    o.to = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.to = o.to
+    o.blinding_factor = r.read_blind_factor()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.inputs.push(r.read_blind_input()?); i += 1 }
+    o
+}
+
+pub fn Writer.write_asset_settle_cancel_operation(mut w: Writer, o: AssetSettleCancelOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.settlement)
+    w.write_typed_id(o.account)
+    w.write_asset(o.amount)
+}
+
+pub fn Reader.read_asset_settle_cancel_operation(mut r: Reader) -> AssetSettleCancelOperation fails { std.Malformed } {
+    let o = AssetSettleCancelOperation {}
+    o.fee = r.read_asset()?
+    o.settlement = r.read_typed_id(1, FORCE_SETTLEMENT_OBJECT_TYPE)?
+    o.settlement = o.settlement
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.amount = r.read_asset()?
+    o
+}
+
+pub fn Writer.write_asset_claim_fees_operation(mut w: Writer, o: AssetClaimFeesOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_asset(o.amount_to_claim)
+    let count: u64 = 0
+    match o.claim_from_asset_id { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.claim_from_asset_id {
+        .Some(v) => {
+            w.write_varint(0)
+            w.write_typed_id(v)
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_asset_claim_fees_operation(mut r: Reader) -> AssetClaimFeesOperation fails { std.Malformed } {
+    let o = AssetClaimFeesOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.amount_to_claim = r.read_asset()?
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 0 {
+            o.claim_from_asset_id = .Some(r.read_typed_id(1, ASSET_OBJECT_TYPE)?)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_fba_distribute_operation(mut w: Writer, o: FbaDistributeOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account_id)
+    w.write_full_id(o.fba_id)
+    w.write_i64(o.amount)
+}
+
+pub fn Reader.read_fba_distribute_operation(mut r: Reader) -> FbaDistributeOperation fails { std.Malformed } {
+    let o = FbaDistributeOperation {}
+    o.fee = r.read_asset()?
+    o.account_id = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account_id = o.account_id
+    o.fba_id = r.read_full_id()?
+    o.fba_id = o.fba_id
+    o.amount = r.read_i64()?
+    o
+}
+
+pub fn Writer.write_bid_collateral_operation(mut w: Writer, o: BidCollateralOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.bidder)
+    w.write_asset(o.additional_collateral)
+    w.write_asset(o.debt_covered)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_bid_collateral_operation(mut r: Reader) -> BidCollateralOperation fails { std.Malformed } {
+    let o = BidCollateralOperation {}
+    o.fee = r.read_asset()?
+    o.bidder = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.bidder = o.bidder
+    o.additional_collateral = r.read_asset()?
+    o.debt_covered = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_execute_bid_operation(mut w: Writer, o: ExecuteBidOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.bidder)
+    w.write_asset(o.debt)
+    w.write_asset(o.collateral)
+}
+
+pub fn Reader.read_execute_bid_operation(mut r: Reader) -> ExecuteBidOperation fails { std.Malformed } {
+    let o = ExecuteBidOperation {}
+    o.fee = r.read_asset()?
+    o.bidder = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.bidder = o.bidder
+    o.debt = r.read_asset()?
+    o.collateral = r.read_asset()?
+    o
+}
+
+pub fn Writer.write_asset_claim_pool_operation(mut w: Writer, o: AssetClaimPoolOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_typed_id(o.asset_id)
+    w.write_asset(o.amount_to_claim)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_claim_pool_operation(mut r: Reader) -> AssetClaimPoolOperation fails { std.Malformed } {
+    let o = AssetClaimPoolOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.asset_id = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_id = o.asset_id
+    o.amount_to_claim = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_asset_update_issuer_operation(mut w: Writer, o: AssetUpdateIssuerOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.issuer)
+    w.write_typed_id(o.asset_to_update)
+    w.write_typed_id(o.new_issuer)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_asset_update_issuer_operation(mut r: Reader) -> AssetUpdateIssuerOperation fails { std.Malformed } {
+    let o = AssetUpdateIssuerOperation {}
+    o.fee = r.read_asset()?
+    o.issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.issuer = o.issuer
+    o.asset_to_update = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_to_update = o.asset_to_update
+    o.new_issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.new_issuer = o.new_issuer
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_htlc_create_operation(mut w: Writer, o: HtlcCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.from)
+    w.write_typed_id(o.to)
+    w.write_asset(o.amount)
+    w.write_htlc_hash(o.preimage_hash)
+    w.write_u16(o.preimage_size)
+    w.write_u32(o.claim_period_seconds)
+    let count: u64 = 0
+    match o.memo { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.memo {
+        .Some(v) => {
+            w.write_varint(0)
+            w.write_memo_data(v)
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_htlc_create_operation(mut r: Reader) -> HtlcCreateOperation fails { std.Malformed } {
+    let o = HtlcCreateOperation {}
+    o.fee = r.read_asset()?
+    o.from = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.from = o.from
+    o.to = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.to = o.to
+    o.amount = r.read_asset()?
+    o.preimage_hash = r.read_htlc_hash()?
+    o.preimage_size = r.read_u16()?
+    o.claim_period_seconds = r.read_u32()?
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 0 {
+            o.memo = .Some(r.read_memo_data()?)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_htlc_redeem_operation(mut w: Writer, o: HtlcRedeemOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.htlc_id)
+    w.write_typed_id(o.redeemer)
+    w.write_bytes(o.preimage.view_of())
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_htlc_redeem_operation(mut r: Reader) -> HtlcRedeemOperation fails { std.Malformed } {
+    let o = HtlcRedeemOperation {}
+    o.fee = r.read_asset()?
+    o.htlc_id = r.read_typed_id(1, HTLC_OBJECT_TYPE)?
+    o.htlc_id = o.htlc_id
+    o.redeemer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.redeemer = o.redeemer
+    o.preimage = r.read_bytes()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_htlc_redeemed_operation(mut w: Writer, o: HtlcRedeemedOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.htlc_id)
+    w.write_typed_id(o.from)
+    w.write_typed_id(o.to)
+    w.write_typed_id(o.redeemer)
+    w.write_asset(o.amount)
+    w.write_htlc_hash(o.htlc_preimage_hash)
+    w.write_u16(o.htlc_preimage_size)
+    w.write_bytes(o.preimage.view_of())
+}
+
+pub fn Reader.read_htlc_redeemed_operation(mut r: Reader) -> HtlcRedeemedOperation fails { std.Malformed } {
+    let o = HtlcRedeemedOperation {}
+    o.fee = r.read_asset()?
+    o.htlc_id = r.read_typed_id(1, HTLC_OBJECT_TYPE)?
+    o.htlc_id = o.htlc_id
+    o.from = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.from = o.from
+    o.to = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.to = o.to
+    o.redeemer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.redeemer = o.redeemer
+    o.amount = r.read_asset()?
+    o.htlc_preimage_hash = r.read_htlc_hash()?
+    o.htlc_preimage_size = r.read_u16()?
+    o.preimage = r.read_bytes()?
+    o
+}
+
+pub fn Writer.write_htlc_extend_operation(mut w: Writer, o: HtlcExtendOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.htlc_id)
+    w.write_typed_id(o.update_issuer)
+    w.write_u32(o.seconds_to_add)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_htlc_extend_operation(mut r: Reader) -> HtlcExtendOperation fails { std.Malformed } {
+    let o = HtlcExtendOperation {}
+    o.fee = r.read_asset()?
+    o.htlc_id = r.read_typed_id(1, HTLC_OBJECT_TYPE)?
+    o.htlc_id = o.htlc_id
+    o.update_issuer = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.update_issuer = o.update_issuer
+    o.seconds_to_add = r.read_u32()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_htlc_refund_operation(mut w: Writer, o: HtlcRefundOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.htlc_id)
+    w.write_typed_id(o.to)
+    w.write_typed_id(o.original_htlc_recipient)
+    w.write_asset(o.htlc_amount)
+    w.write_htlc_hash(o.htlc_preimage_hash)
+    w.write_u16(o.htlc_preimage_size)
+}
+
+pub fn Reader.read_htlc_refund_operation(mut r: Reader) -> HtlcRefundOperation fails { std.Malformed } {
+    let o = HtlcRefundOperation {}
+    o.fee = r.read_asset()?
+    o.htlc_id = r.read_typed_id(1, HTLC_OBJECT_TYPE)?
+    o.htlc_id = o.htlc_id
+    o.to = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.to = o.to
+    o.original_htlc_recipient = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.original_htlc_recipient = o.original_htlc_recipient
+    o.htlc_amount = r.read_asset()?
+    o.htlc_preimage_hash = r.read_htlc_hash()?
+    o.htlc_preimage_size = r.read_u16()?
+    o
+}
+
+pub fn Writer.write_custom_authority_create_operation(mut w: Writer, o: CustomAuthorityCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_bool(o.enabled)
+    w.write_time_point_sec(o.valid_from)
+    w.write_time_point_sec(o.valid_to)
+    w.write_u32(o.operation_type)
+    w.write_authority(o.auth)
+    w.write_varint(o.restrictions.len())
+    for item in o.restrictions { w.write_restriction(item) }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_custom_authority_create_operation(mut r: Reader) -> CustomAuthorityCreateOperation fails { std.Malformed } {
+    let o = CustomAuthorityCreateOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.enabled = r.read_bool()?
+    o.valid_from = r.read_time_point_sec()?
+    o.valid_to = r.read_time_point_sec()?
+    o.operation_type = r.read_u32()?
+    o.auth = r.read_authority()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.restrictions.push(r.read_restriction()?); i += 1 }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_custom_authority_update_operation(mut w: Writer, o: CustomAuthorityUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.authority_to_update)
+    match o.new_enabled {
+        .Some(v) => { w.write_bool(true);
+            w.write_bool(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.new_valid_from {
+        .Some(v) => { w.write_bool(true);
+            w.write_time_point_sec(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.new_valid_to {
+        .Some(v) => { w.write_bool(true);
+            w.write_time_point_sec(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.new_auth {
+        .Some(v) => { w.write_bool(true);
+            w.write_authority(v)
+        },
+        .None => w.write_bool(false),
+    }
+    let sorted = sorted_u16(o.restrictions_to_remove)
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_u16(item) }
+    w.write_varint(o.restrictions_to_add.len())
+    for item in o.restrictions_to_add { w.write_restriction(item) }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_custom_authority_update_operation(mut r: Reader) -> CustomAuthorityUpdateOperation fails { std.Malformed } {
+    let o = CustomAuthorityUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.authority_to_update = r.read_typed_id(1, CUSTOM_AUTHORITY_OBJECT_TYPE)?
+    o.authority_to_update = o.authority_to_update
+    o.new_enabled = match r.read_bool()? {
+        true => {
+            let tmp: bool = false
+            tmp = r.read_bool()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.new_valid_from = match r.read_bool()? {
+        true => {
+            let tmp: TimePointSec = TimePointSec {}
+            tmp = r.read_time_point_sec()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.new_valid_to = match r.read_bool()? {
+        true => {
+            let tmp: TimePointSec = TimePointSec {}
+            tmp = r.read_time_point_sec()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.new_auth = match r.read_bool()? {
+        true => {
+            let tmp: Authority = Authority {}
+            tmp = r.read_authority()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.restrictions_to_remove.push(r.read_u16()?); i += 1 }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { o.restrictions_to_add.push(r.read_restriction()?); i += 1 }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_custom_authority_delete_operation(mut w: Writer, o: CustomAuthorityDeleteOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.authority_to_delete)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_custom_authority_delete_operation(mut r: Reader) -> CustomAuthorityDeleteOperation fails { std.Malformed } {
+    let o = CustomAuthorityDeleteOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.authority_to_delete = r.read_typed_id(1, CUSTOM_AUTHORITY_OBJECT_TYPE)?
+    o.authority_to_delete = o.authority_to_delete
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_ticket_create_operation(mut w: Writer, o: TicketCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_u32(o.target_type)
+    w.write_asset(o.amount)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_ticket_create_operation(mut r: Reader) -> TicketCreateOperation fails { std.Malformed } {
+    let o = TicketCreateOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.target_type = r.read_u32()?
+    o.amount = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_ticket_update_operation(mut w: Writer, o: TicketUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.ticket)
+    w.write_typed_id(o.account)
+    w.write_u32(o.target_type)
+    match o.amount_for_new_target {
+        .Some(v) => { w.write_bool(true);
+            w.write_asset(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_ticket_update_operation(mut r: Reader) -> TicketUpdateOperation fails { std.Malformed } {
+    let o = TicketUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.ticket = r.read_typed_id(1, TICKET_OBJECT_TYPE)?
+    o.ticket = o.ticket
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.target_type = r.read_u32()?
+    o.amount_for_new_target = match r.read_bool()? {
+        true => {
+            let tmp: Asset = Asset {}
+            tmp = r.read_asset()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_liquidity_pool_create_operation(mut w: Writer, o: LiquidityPoolCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.asset_a)
+    w.write_typed_id(o.asset_b)
+    w.write_typed_id(o.share_asset)
+    w.write_u16(o.taker_fee_percent)
+    w.write_u16(o.withdrawal_fee_percent)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_liquidity_pool_create_operation(mut r: Reader) -> LiquidityPoolCreateOperation fails { std.Malformed } {
+    let o = LiquidityPoolCreateOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.asset_a = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_a = o.asset_a
+    o.asset_b = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_b = o.asset_b
+    o.share_asset = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.share_asset = o.share_asset
+    o.taker_fee_percent = r.read_u16()?
+    o.withdrawal_fee_percent = r.read_u16()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_liquidity_pool_delete_operation(mut w: Writer, o: LiquidityPoolDeleteOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.pool)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_liquidity_pool_delete_operation(mut r: Reader) -> LiquidityPoolDeleteOperation fails { std.Malformed } {
+    let o = LiquidityPoolDeleteOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.pool = r.read_typed_id(1, LIQUIDITY_POOL_OBJECT_TYPE)?
+    o.pool = o.pool
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_liquidity_pool_deposit_operation(mut w: Writer, o: LiquidityPoolDepositOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.pool)
+    w.write_asset(o.amount_a)
+    w.write_asset(o.amount_b)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_liquidity_pool_deposit_operation(mut r: Reader) -> LiquidityPoolDepositOperation fails { std.Malformed } {
+    let o = LiquidityPoolDepositOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.pool = r.read_typed_id(1, LIQUIDITY_POOL_OBJECT_TYPE)?
+    o.pool = o.pool
+    o.amount_a = r.read_asset()?
+    o.amount_b = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_liquidity_pool_withdraw_operation(mut w: Writer, o: LiquidityPoolWithdrawOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.pool)
+    w.write_asset(o.share_amount)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_liquidity_pool_withdraw_operation(mut r: Reader) -> LiquidityPoolWithdrawOperation fails { std.Malformed } {
+    let o = LiquidityPoolWithdrawOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.pool = r.read_typed_id(1, LIQUIDITY_POOL_OBJECT_TYPE)?
+    o.pool = o.pool
+    o.share_amount = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_liquidity_pool_exchange_operation(mut w: Writer, o: LiquidityPoolExchangeOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.pool)
+    w.write_asset(o.amount_to_sell)
+    w.write_asset(o.min_to_receive)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_liquidity_pool_exchange_operation(mut r: Reader) -> LiquidityPoolExchangeOperation fails { std.Malformed } {
+    let o = LiquidityPoolExchangeOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.pool = r.read_typed_id(1, LIQUIDITY_POOL_OBJECT_TYPE)?
+    o.pool = o.pool
+    o.amount_to_sell = r.read_asset()?
+    o.min_to_receive = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_samet_fund_create_operation(mut w: Writer, o: SametFundCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.owner_account)
+    w.write_typed_id(o.asset_type)
+    w.write_i64(o.balance)
+    w.write_u32(o.fee_rate)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_samet_fund_create_operation(mut r: Reader) -> SametFundCreateOperation fails { std.Malformed } {
+    let o = SametFundCreateOperation {}
+    o.fee = r.read_asset()?
+    o.owner_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner_account = o.owner_account
+    o.asset_type = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_type = o.asset_type
+    o.balance = r.read_i64()?
+    o.fee_rate = r.read_u32()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_samet_fund_delete_operation(mut w: Writer, o: SametFundDeleteOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.owner_account)
+    w.write_typed_id(o.fund_id)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_samet_fund_delete_operation(mut r: Reader) -> SametFundDeleteOperation fails { std.Malformed } {
+    let o = SametFundDeleteOperation {}
+    o.fee = r.read_asset()?
+    o.owner_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner_account = o.owner_account
+    o.fund_id = r.read_typed_id(1, SAMET_FUND_OBJECT_TYPE)?
+    o.fund_id = o.fund_id
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_samet_fund_update_operation(mut w: Writer, o: SametFundUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.owner_account)
+    w.write_typed_id(o.fund_id)
+    match o.delta_amount {
+        .Some(v) => { w.write_bool(true);
+            w.write_asset(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.new_fee_rate {
+        .Some(v) => { w.write_bool(true);
+            w.write_u32(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_samet_fund_update_operation(mut r: Reader) -> SametFundUpdateOperation fails { std.Malformed } {
+    let o = SametFundUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.owner_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner_account = o.owner_account
+    o.fund_id = r.read_typed_id(1, SAMET_FUND_OBJECT_TYPE)?
+    o.fund_id = o.fund_id
+    o.delta_amount = match r.read_bool()? {
+        true => {
+            let tmp: Asset = Asset {}
+            tmp = r.read_asset()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.new_fee_rate = match r.read_bool()? {
+        true => {
+            let tmp: u32 = 0
+            tmp = r.read_u32()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_samet_fund_borrow_operation(mut w: Writer, o: SametFundBorrowOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.borrower)
+    w.write_typed_id(o.fund_id)
+    w.write_asset(o.borrow_amount)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_samet_fund_borrow_operation(mut r: Reader) -> SametFundBorrowOperation fails { std.Malformed } {
+    let o = SametFundBorrowOperation {}
+    o.fee = r.read_asset()?
+    o.borrower = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.borrower = o.borrower
+    o.fund_id = r.read_typed_id(1, SAMET_FUND_OBJECT_TYPE)?
+    o.fund_id = o.fund_id
+    o.borrow_amount = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_samet_fund_repay_operation(mut w: Writer, o: SametFundRepayOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.fund_id)
+    w.write_asset(o.repay_amount)
+    w.write_asset(o.fund_fee)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_samet_fund_repay_operation(mut r: Reader) -> SametFundRepayOperation fails { std.Malformed } {
+    let o = SametFundRepayOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.fund_id = r.read_typed_id(1, SAMET_FUND_OBJECT_TYPE)?
+    o.fund_id = o.fund_id
+    o.repay_amount = r.read_asset()?
+    o.fund_fee = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_credit_offer_create_operation(mut w: Writer, o: CreditOfferCreateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.owner_account)
+    w.write_typed_id(o.asset_type)
+    w.write_i64(o.balance)
+    w.write_u32(o.fee_rate)
+    w.write_u32(o.max_duration_seconds)
+    w.write_i64(o.min_deal_amount)
+    w.write_bool(o.enabled)
+    w.write_time_point_sec(o.auto_disable_time)
+    let sorted: Vec<(ObjectId, Price)> = []
+    for item in o.acceptable_collateral { sorted.push(item) }
+    sorted.sort_by { a, b => a.0.number.cmp(b.0.number) }
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item.0); w.write_price(item.1) }
+    let sorted: Vec<(ObjectId, i64)> = []
+    for item in o.acceptable_borrowers { sorted.push(item) }
+    sorted.sort_by { a, b => a.0.number.cmp(b.0.number) }
+    w.write_varint(sorted.len())
+    for item in sorted { w.write_typed_id(item.0); w.write_i64(item.1) }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_credit_offer_create_operation(mut r: Reader) -> CreditOfferCreateOperation fails { std.Malformed } {
+    let o = CreditOfferCreateOperation {}
+    o.fee = r.read_asset()?
+    o.owner_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner_account = o.owner_account
+    o.asset_type = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+    o.asset_type = o.asset_type
+    o.balance = r.read_i64()?
+    o.fee_rate = r.read_u32()?
+    o.max_duration_seconds = r.read_u32()?
+    o.min_deal_amount = r.read_i64()?
+    o.enabled = r.read_bool()?
+    o.auto_disable_time = r.read_time_point_sec()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count {
+        let k = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+        let v = r.read_price()?
+        o.acceptable_collateral.push((k, v))
+        i += 1
+    }
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count {
+        let k = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+        let v = r.read_i64()?
+        o.acceptable_borrowers.push((k, v))
+        i += 1
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_credit_offer_delete_operation(mut w: Writer, o: CreditOfferDeleteOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.owner_account)
+    w.write_typed_id(o.offer_id)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_credit_offer_delete_operation(mut r: Reader) -> CreditOfferDeleteOperation fails { std.Malformed } {
+    let o = CreditOfferDeleteOperation {}
+    o.fee = r.read_asset()?
+    o.owner_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner_account = o.owner_account
+    o.offer_id = r.read_typed_id(1, CREDIT_OFFER_OBJECT_TYPE)?
+    o.offer_id = o.offer_id
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_credit_offer_update_operation(mut w: Writer, o: CreditOfferUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.owner_account)
+    w.write_typed_id(o.offer_id)
+    match o.delta_amount {
+        .Some(v) => { w.write_bool(true);
+            w.write_asset(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.fee_rate {
+        .Some(v) => { w.write_bool(true);
+            w.write_u32(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.max_duration_seconds {
+        .Some(v) => { w.write_bool(true);
+            w.write_u32(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.min_deal_amount {
+        .Some(v) => { w.write_bool(true);
+            w.write_i64(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.enabled {
+        .Some(v) => { w.write_bool(true);
+            w.write_bool(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.auto_disable_time {
+        .Some(v) => { w.write_bool(true);
+            w.write_time_point_sec(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.acceptable_collateral {
+        .Some(v) => { w.write_bool(true);
+            let sorted: Vec<(ObjectId, Price)> = []
+            for item in v { sorted.push(item) }
+            sorted.sort_by { a, b => a.0.number.cmp(b.0.number) }
+            w.write_varint(sorted.len())
+            for item in sorted { w.write_typed_id(item.0); w.write_price(item.1) }
+        },
+        .None => w.write_bool(false),
+    }
+    match o.acceptable_borrowers {
+        .Some(v) => { w.write_bool(true);
+            let sorted: Vec<(ObjectId, i64)> = []
+            for item in v { sorted.push(item) }
+            sorted.sort_by { a, b => a.0.number.cmp(b.0.number) }
+            w.write_varint(sorted.len())
+            for item in sorted { w.write_typed_id(item.0); w.write_i64(item.1) }
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_credit_offer_update_operation(mut r: Reader) -> CreditOfferUpdateOperation fails { std.Malformed } {
+    let o = CreditOfferUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.owner_account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.owner_account = o.owner_account
+    o.offer_id = r.read_typed_id(1, CREDIT_OFFER_OBJECT_TYPE)?
+    o.offer_id = o.offer_id
+    o.delta_amount = match r.read_bool()? {
+        true => {
+            let tmp: Asset = Asset {}
+            tmp = r.read_asset()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.fee_rate = match r.read_bool()? {
+        true => {
+            let tmp: u32 = 0
+            tmp = r.read_u32()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.max_duration_seconds = match r.read_bool()? {
+        true => {
+            let tmp: u32 = 0
+            tmp = r.read_u32()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.min_deal_amount = match r.read_bool()? {
+        true => {
+            let tmp: i64 = 0
+            tmp = r.read_i64()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.enabled = match r.read_bool()? {
+        true => {
+            let tmp: bool = false
+            tmp = r.read_bool()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.auto_disable_time = match r.read_bool()? {
+        true => {
+            let tmp: TimePointSec = TimePointSec {}
+            tmp = r.read_time_point_sec()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.acceptable_collateral = match r.read_bool()? {
+        true => {
+            let tmp: Vec<(ObjectId, Price)> = []
+            let count = r.read_varint()?
+            let i: u64 = 0
+            while i < count {
+                let k = r.read_typed_id(1, ASSET_OBJECT_TYPE)?
+                let v = r.read_price()?
+                tmp.push((k, v))
+                i += 1
+            }
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.acceptable_borrowers = match r.read_bool()? {
+        true => {
+            let tmp: Vec<(ObjectId, i64)> = []
+            let count = r.read_varint()?
+            let i: u64 = 0
+            while i < count {
+                let k = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+                let v = r.read_i64()?
+                tmp.push((k, v))
+                i += 1
+            }
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_credit_offer_accept_operation(mut w: Writer, o: CreditOfferAcceptOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.borrower)
+    w.write_typed_id(o.offer_id)
+    w.write_asset(o.borrow_amount)
+    w.write_asset(o.collateral)
+    w.write_u32(o.max_fee_rate)
+    w.write_u32(o.min_duration_seconds)
+    let count: u64 = 0
+    match o.auto_repay { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match o.auto_repay {
+        .Some(v) => {
+            w.write_varint(0)
+            w.write_u8(v)
+        },
+        .None => (),
+    }
+}
+
+pub fn Reader.read_credit_offer_accept_operation(mut r: Reader) -> CreditOfferAcceptOperation fails { std.Malformed } {
+    let o = CreditOfferAcceptOperation {}
+    o.fee = r.read_asset()?
+    o.borrower = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.borrower = o.borrower
+    o.offer_id = r.read_typed_id(1, CREDIT_OFFER_OBJECT_TYPE)?
+    o.offer_id = o.offer_id
+    o.borrow_amount = r.read_asset()?
+    o.collateral = r.read_asset()?
+    o.max_fee_rate = r.read_u32()?
+    o.min_duration_seconds = r.read_u32()?
+    let ext_count = r.read_varint()?
+    let i: u64 = 0
+    while i < ext_count {
+        let idx = r.read_varint()?
+        if idx == 0 {
+            o.auto_repay = .Some(r.read_u8()?)
+        }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    o
+}
+
+pub fn Writer.write_credit_deal_repay_operation(mut w: Writer, o: CreditDealRepayOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.deal_id)
+    w.write_asset(o.repay_amount)
+    w.write_asset(o.credit_fee)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_credit_deal_repay_operation(mut r: Reader) -> CreditDealRepayOperation fails { std.Malformed } {
+    let o = CreditDealRepayOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.deal_id = r.read_typed_id(1, CREDIT_DEAL_OBJECT_TYPE)?
+    o.deal_id = o.deal_id
+    o.repay_amount = r.read_asset()?
+    o.credit_fee = r.read_asset()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_credit_deal_expired_operation(mut w: Writer, o: CreditDealExpiredOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.deal_id)
+    w.write_typed_id(o.offer_id)
+    w.write_typed_id(o.offer_owner)
+    w.write_typed_id(o.borrower)
+    w.write_asset(o.unpaid_amount)
+    w.write_asset(o.collateral)
+    w.write_u32(o.fee_rate)
+}
+
+pub fn Reader.read_credit_deal_expired_operation(mut r: Reader) -> CreditDealExpiredOperation fails { std.Malformed } {
+    let o = CreditDealExpiredOperation {}
+    o.fee = r.read_asset()?
+    o.deal_id = r.read_typed_id(1, CREDIT_DEAL_OBJECT_TYPE)?
+    o.deal_id = o.deal_id
+    o.offer_id = r.read_typed_id(1, CREDIT_OFFER_OBJECT_TYPE)?
+    o.offer_id = o.offer_id
+    o.offer_owner = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.offer_owner = o.offer_owner
+    o.borrower = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.borrower = o.borrower
+    o.unpaid_amount = r.read_asset()?
+    o.collateral = r.read_asset()?
+    o.fee_rate = r.read_u32()?
+    o
+}
+
+pub fn Writer.write_liquidity_pool_update_operation(mut w: Writer, o: LiquidityPoolUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.pool)
+    match o.taker_fee_percent {
+        .Some(v) => { w.write_bool(true);
+            w.write_u16(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.withdrawal_fee_percent {
+        .Some(v) => { w.write_bool(true);
+            w.write_u16(v)
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_liquidity_pool_update_operation(mut r: Reader) -> LiquidityPoolUpdateOperation fails { std.Malformed } {
+    let o = LiquidityPoolUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.pool = r.read_typed_id(1, LIQUIDITY_POOL_OBJECT_TYPE)?
+    o.pool = o.pool
+    o.taker_fee_percent = match r.read_bool()? {
+        true => {
+            let tmp: u16 = 0
+            tmp = r.read_u16()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.withdrawal_fee_percent = match r.read_bool()? {
+        true => {
+            let tmp: u16 = 0
+            tmp = r.read_u16()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_credit_deal_update_operation(mut w: Writer, o: CreditDealUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.account)
+    w.write_typed_id(o.deal_id)
+    w.write_u8(o.auto_repay)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_credit_deal_update_operation(mut r: Reader) -> CreditDealUpdateOperation fails { std.Malformed } {
+    let o = CreditDealUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.account = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.account = o.account
+    o.deal_id = r.read_typed_id(1, CREDIT_DEAL_OBJECT_TYPE)?
+    o.deal_id = o.deal_id
+    o.auto_repay = r.read_u8()?
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_limit_order_update_operation(mut w: Writer, o: LimitOrderUpdateOperation) {
+    w.write_asset(o.fee)
+    w.write_typed_id(o.seller)
+    w.write_typed_id(o.order)
+    match o.new_price {
+        .Some(v) => { w.write_bool(true);
+            w.write_price(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.delta_amount_to_sell {
+        .Some(v) => { w.write_bool(true);
+            w.write_asset(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.new_expiration {
+        .Some(v) => { w.write_bool(true);
+            w.write_time_point_sec(v)
+        },
+        .None => w.write_bool(false),
+    }
+    match o.on_fill {
+        .Some(v) => { w.write_bool(true);
+            w.write_varint(v.len())
+            for item in v { w.write_limit_order_action(item) }
+        },
+        .None => w.write_bool(false),
+    }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_limit_order_update_operation(mut r: Reader) -> LimitOrderUpdateOperation fails { std.Malformed } {
+    let o = LimitOrderUpdateOperation {}
+    o.fee = r.read_asset()?
+    o.seller = r.read_typed_id(1, ACCOUNT_OBJECT_TYPE)?
+    o.seller = o.seller
+    o.order = r.read_typed_id(1, LIMIT_ORDER_OBJECT_TYPE)?
+    o.order = o.order
+    o.new_price = match r.read_bool()? {
+        true => {
+            let tmp: Price = Price { base: Asset {}, quote: Asset {} }
+            tmp = r.read_price()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.delta_amount_to_sell = match r.read_bool()? {
+        true => {
+            let tmp: Asset = Asset {}
+            tmp = r.read_asset()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.new_expiration = match r.read_bool()? {
+        true => {
+            let tmp: TimePointSec = TimePointSec {}
+            tmp = r.read_time_point_sec()?
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    o.on_fill = match r.read_bool()? {
+        true => {
+            let tmp: Vec<LimitOrderAutoAction> = []
+            let count = r.read_varint()?
+            let i: u64 = 0
+            while i < count { tmp.push(r.read_limit_order_action()?); i += 1 }
+            .Some(tmp)
+        },
+        false => .None,
+    }
+    r.read_extensions_type()?
+    o
+}
+
+pub fn Writer.write_operation(mut w: Writer, op: Operation) {
+    w.write_varint(op.tag().to_u64())
+    match op {
+        .Transfer(o) => w.write_transfer_operation(o),
+        .LimitOrderCreate(o) => w.write_limit_order_create_operation(o),
+        .LimitOrderCancel(o) => w.write_limit_order_cancel_operation(o),
+        .CallOrderUpdate(o) => w.write_call_order_update_operation(o),
+        .FillOrder(o) => w.write_fill_order_operation(o),
+        .AccountCreate(o) => w.write_account_create_operation(o),
+        .AccountUpdate(o) => w.write_account_update_operation(o),
+        .AccountWhitelist(o) => w.write_account_whitelist_operation(o),
+        .AccountUpgrade(o) => w.write_account_upgrade_operation(o),
+        .AccountTransfer(o) => w.write_account_transfer_operation(o),
+        .AssetCreate(o) => w.write_asset_create_operation(o),
+        .AssetUpdate(o) => w.write_asset_update_operation(o),
+        .AssetUpdateBitasset(o) => w.write_asset_update_bitasset_operation(o),
+        .AssetUpdateFeedProducers(o) => w.write_asset_update_feed_producers_operation(o),
+        .AssetIssue(o) => w.write_asset_issue_operation(o),
+        .AssetReserve(o) => w.write_asset_reserve_operation(o),
+        .AssetFundFeePool(o) => w.write_asset_fund_fee_pool_operation(o),
+        .AssetSettle(o) => w.write_asset_settle_operation(o),
+        .AssetGlobalSettle(o) => w.write_asset_global_settle_operation(o),
+        .AssetPublishFeed(o) => w.write_asset_publish_feed_operation(o),
+        .WitnessCreate(o) => w.write_witness_create_operation(o),
+        .WitnessUpdate(o) => w.write_witness_update_operation(o),
+        .ProposalCreate(o) => w.write_proposal_create_operation(o),
+        .ProposalUpdate(o) => w.write_proposal_update_operation(o),
+        .ProposalDelete(o) => w.write_proposal_delete_operation(o),
+        .WithdrawPermissionCreate(o) => w.write_withdraw_permission_create_operation(o),
+        .WithdrawPermissionUpdate(o) => w.write_withdraw_permission_update_operation(o),
+        .WithdrawPermissionClaim(o) => w.write_withdraw_permission_claim_operation(o),
+        .WithdrawPermissionDelete(o) => w.write_withdraw_permission_delete_operation(o),
+        .CommitteeMemberCreate(o) => w.write_committee_member_create_operation(o),
+        .CommitteeMemberUpdate(o) => w.write_committee_member_update_operation(o),
+        .CommitteeMemberUpdateGlobalParameters(o) => w.write_committee_member_update_global_parameters_operation(o),
+        .VestingBalanceCreate(o) => w.write_vesting_balance_create_operation(o),
+        .VestingBalanceWithdraw(o) => w.write_vesting_balance_withdraw_operation(o),
+        .WorkerCreate(o) => w.write_worker_create_operation(o),
+        .Custom(o) => w.write_custom_operation(o),
+        .Assert(o) => w.write_assert_operation(o),
+        .BalanceClaim(o) => w.write_balance_claim_operation(o),
+        .OverrideTransfer(o) => w.write_override_transfer_operation(o),
+        .TransferToBlind(o) => w.write_transfer_to_blind_operation(o),
+        .BlindTransfer(o) => w.write_blind_transfer_operation(o),
+        .TransferFromBlind(o) => w.write_transfer_from_blind_operation(o),
+        .AssetSettleCancel(o) => w.write_asset_settle_cancel_operation(o),
+        .AssetClaimFees(o) => w.write_asset_claim_fees_operation(o),
+        .FbaDistribute(o) => w.write_fba_distribute_operation(o),
+        .BidCollateral(o) => w.write_bid_collateral_operation(o),
+        .ExecuteBid(o) => w.write_execute_bid_operation(o),
+        .AssetClaimPool(o) => w.write_asset_claim_pool_operation(o),
+        .AssetUpdateIssuer(o) => w.write_asset_update_issuer_operation(o),
+        .HtlcCreate(o) => w.write_htlc_create_operation(o),
+        .HtlcRedeem(o) => w.write_htlc_redeem_operation(o),
+        .HtlcRedeemed(o) => w.write_htlc_redeemed_operation(o),
+        .HtlcExtend(o) => w.write_htlc_extend_operation(o),
+        .HtlcRefund(o) => w.write_htlc_refund_operation(o),
+        .CustomAuthorityCreate(o) => w.write_custom_authority_create_operation(o),
+        .CustomAuthorityUpdate(o) => w.write_custom_authority_update_operation(o),
+        .CustomAuthorityDelete(o) => w.write_custom_authority_delete_operation(o),
+        .TicketCreate(o) => w.write_ticket_create_operation(o),
+        .TicketUpdate(o) => w.write_ticket_update_operation(o),
+        .LiquidityPoolCreate(o) => w.write_liquidity_pool_create_operation(o),
+        .LiquidityPoolDelete(o) => w.write_liquidity_pool_delete_operation(o),
+        .LiquidityPoolDeposit(o) => w.write_liquidity_pool_deposit_operation(o),
+        .LiquidityPoolWithdraw(o) => w.write_liquidity_pool_withdraw_operation(o),
+        .LiquidityPoolExchange(o) => w.write_liquidity_pool_exchange_operation(o),
+        .SametFundCreate(o) => w.write_samet_fund_create_operation(o),
+        .SametFundDelete(o) => w.write_samet_fund_delete_operation(o),
+        .SametFundUpdate(o) => w.write_samet_fund_update_operation(o),
+        .SametFundBorrow(o) => w.write_samet_fund_borrow_operation(o),
+        .SametFundRepay(o) => w.write_samet_fund_repay_operation(o),
+        .CreditOfferCreate(o) => w.write_credit_offer_create_operation(o),
+        .CreditOfferDelete(o) => w.write_credit_offer_delete_operation(o),
+        .CreditOfferUpdate(o) => w.write_credit_offer_update_operation(o),
+        .CreditOfferAccept(o) => w.write_credit_offer_accept_operation(o),
+        .CreditDealRepay(o) => w.write_credit_deal_repay_operation(o),
+        .CreditDealExpired(o) => w.write_credit_deal_expired_operation(o),
+        .LiquidityPoolUpdate(o) => w.write_liquidity_pool_update_operation(o),
+        .CreditDealUpdate(o) => w.write_credit_deal_update_operation(o),
+        .LimitOrderUpdate(o) => w.write_limit_order_update_operation(o),
+    }
+}
+
+pub fn Reader.read_operation(mut r: Reader) -> Operation fails { std.Malformed } {
+    let tag = r.read_varint()?
+    match tag {
+        0 => .Transfer(r.read_transfer_operation()?),
+        1 => .LimitOrderCreate(r.read_limit_order_create_operation()?),
+        2 => .LimitOrderCancel(r.read_limit_order_cancel_operation()?),
+        3 => .CallOrderUpdate(r.read_call_order_update_operation()?),
+        4 => .FillOrder(r.read_fill_order_operation()?),
+        5 => .AccountCreate(r.read_account_create_operation()?),
+        6 => .AccountUpdate(r.read_account_update_operation()?),
+        7 => .AccountWhitelist(r.read_account_whitelist_operation()?),
+        8 => .AccountUpgrade(r.read_account_upgrade_operation()?),
+        9 => .AccountTransfer(r.read_account_transfer_operation()?),
+        10 => .AssetCreate(r.read_asset_create_operation()?),
+        11 => .AssetUpdate(r.read_asset_update_operation()?),
+        12 => .AssetUpdateBitasset(r.read_asset_update_bitasset_operation()?),
+        13 => .AssetUpdateFeedProducers(r.read_asset_update_feed_producers_operation()?),
+        14 => .AssetIssue(r.read_asset_issue_operation()?),
+        15 => .AssetReserve(r.read_asset_reserve_operation()?),
+        16 => .AssetFundFeePool(r.read_asset_fund_fee_pool_operation()?),
+        17 => .AssetSettle(r.read_asset_settle_operation()?),
+        18 => .AssetGlobalSettle(r.read_asset_global_settle_operation()?),
+        19 => .AssetPublishFeed(r.read_asset_publish_feed_operation()?),
+        20 => .WitnessCreate(r.read_witness_create_operation()?),
+        21 => .WitnessUpdate(r.read_witness_update_operation()?),
+        22 => .ProposalCreate(r.read_proposal_create_operation()?),
+        23 => .ProposalUpdate(r.read_proposal_update_operation()?),
+        24 => .ProposalDelete(r.read_proposal_delete_operation()?),
+        25 => .WithdrawPermissionCreate(r.read_withdraw_permission_create_operation()?),
+        26 => .WithdrawPermissionUpdate(r.read_withdraw_permission_update_operation()?),
+        27 => .WithdrawPermissionClaim(r.read_withdraw_permission_claim_operation()?),
+        28 => .WithdrawPermissionDelete(r.read_withdraw_permission_delete_operation()?),
+        29 => .CommitteeMemberCreate(r.read_committee_member_create_operation()?),
+        30 => .CommitteeMemberUpdate(r.read_committee_member_update_operation()?),
+        31 => .CommitteeMemberUpdateGlobalParameters(r.read_committee_member_update_global_parameters_operation()?),
+        32 => .VestingBalanceCreate(r.read_vesting_balance_create_operation()?),
+        33 => .VestingBalanceWithdraw(r.read_vesting_balance_withdraw_operation()?),
+        34 => .WorkerCreate(r.read_worker_create_operation()?),
+        35 => .Custom(r.read_custom_operation()?),
+        36 => .Assert(r.read_assert_operation()?),
+        37 => .BalanceClaim(r.read_balance_claim_operation()?),
+        38 => .OverrideTransfer(r.read_override_transfer_operation()?),
+        39 => .TransferToBlind(r.read_transfer_to_blind_operation()?),
+        40 => .BlindTransfer(r.read_blind_transfer_operation()?),
+        41 => .TransferFromBlind(r.read_transfer_from_blind_operation()?),
+        42 => .AssetSettleCancel(r.read_asset_settle_cancel_operation()?),
+        43 => .AssetClaimFees(r.read_asset_claim_fees_operation()?),
+        44 => .FbaDistribute(r.read_fba_distribute_operation()?),
+        45 => .BidCollateral(r.read_bid_collateral_operation()?),
+        46 => .ExecuteBid(r.read_execute_bid_operation()?),
+        47 => .AssetClaimPool(r.read_asset_claim_pool_operation()?),
+        48 => .AssetUpdateIssuer(r.read_asset_update_issuer_operation()?),
+        49 => .HtlcCreate(r.read_htlc_create_operation()?),
+        50 => .HtlcRedeem(r.read_htlc_redeem_operation()?),
+        51 => .HtlcRedeemed(r.read_htlc_redeemed_operation()?),
+        52 => .HtlcExtend(r.read_htlc_extend_operation()?),
+        53 => .HtlcRefund(r.read_htlc_refund_operation()?),
+        54 => .CustomAuthorityCreate(r.read_custom_authority_create_operation()?),
+        55 => .CustomAuthorityUpdate(r.read_custom_authority_update_operation()?),
+        56 => .CustomAuthorityDelete(r.read_custom_authority_delete_operation()?),
+        57 => .TicketCreate(r.read_ticket_create_operation()?),
+        58 => .TicketUpdate(r.read_ticket_update_operation()?),
+        59 => .LiquidityPoolCreate(r.read_liquidity_pool_create_operation()?),
+        60 => .LiquidityPoolDelete(r.read_liquidity_pool_delete_operation()?),
+        61 => .LiquidityPoolDeposit(r.read_liquidity_pool_deposit_operation()?),
+        62 => .LiquidityPoolWithdraw(r.read_liquidity_pool_withdraw_operation()?),
+        63 => .LiquidityPoolExchange(r.read_liquidity_pool_exchange_operation()?),
+        64 => .SametFundCreate(r.read_samet_fund_create_operation()?),
+        65 => .SametFundDelete(r.read_samet_fund_delete_operation()?),
+        66 => .SametFundUpdate(r.read_samet_fund_update_operation()?),
+        67 => .SametFundBorrow(r.read_samet_fund_borrow_operation()?),
+        68 => .SametFundRepay(r.read_samet_fund_repay_operation()?),
+        69 => .CreditOfferCreate(r.read_credit_offer_create_operation()?),
+        70 => .CreditOfferDelete(r.read_credit_offer_delete_operation()?),
+        71 => .CreditOfferUpdate(r.read_credit_offer_update_operation()?),
+        72 => .CreditOfferAccept(r.read_credit_offer_accept_operation()?),
+        73 => .CreditDealRepay(r.read_credit_deal_repay_operation()?),
+        74 => .CreditDealExpired(r.read_credit_deal_expired_operation()?),
+        75 => .LiquidityPoolUpdate(r.read_liquidity_pool_update_operation()?),
+        76 => .CreditDealUpdate(r.read_credit_deal_update_operation()?),
+        77 => .LimitOrderUpdate(r.read_limit_order_update_operation()?),
+        _ => fail std.Malformed { at: r.pos },
+    }
+}

@@ -3,10 +3,15 @@ namespace bitshares.wallet
 
 pub fn WalletApi.sign_transaction(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let signed = tx.clone()
-    let pubkeys = api.impl.keys.keys()
-    for pk in pubkeys {
-        let privkey = api.impl.keys.lookup(pk) ?? bitshares.protocol.PrivateKey {}
-        let _sig = signed.sign(privkey, api.impl.chain_id)
+    let available = api.impl.keys.keys()
+    let required = bitshares.app.required_transaction_signatures(api.impl.db, signed.clone(), available)
+    for pk in required {
+        match api.impl.keys.lookup(pk) {
+            .Some(privkey) => {
+                let _sig = signed.sign(privkey, api.impl.chain_id)
+            },
+            .None => (),
+        }
     }
     if broadcast {
         let _ = api.impl.db.apply_transaction(signed.transaction, true)?

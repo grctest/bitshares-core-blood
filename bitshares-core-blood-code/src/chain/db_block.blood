@@ -31,7 +31,7 @@ pub fn Database.generate_block(
     for ptx in block.transactions {
         let _ = db.apply_transaction(ptx.transaction, true)?
     }
-    if db.maintenance_due() { db.process_maintenance() }
+    if db.maintenance_due() { db.process_maintenance()? }
     block
 }
 

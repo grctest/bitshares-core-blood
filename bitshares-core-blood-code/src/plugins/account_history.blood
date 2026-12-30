@@ -15,20 +15,85 @@ pub struct AccountHistoryPlugin {
     pub tracked_accounts: Vec<bitshares.protocol.ObjectId> = []
     pub max_ops_per_account: u64 = 0
     pub partial_operations: bool = false
+    pub extended_max_ops_per_account: u64 = 0
+    pub extended_history_accounts: Vec<bitshares.protocol.ObjectId> = []
+    pub extended_history_registrars: Vec<bitshares.protocol.ObjectId> = []
+    pub min_blocks_to_keep: u32 = 30000
+    pub max_ops_per_acc_by_min_blocks: u64 = 1000
 }
 
 pub fn AccountHistoryPlugin.new() -> AccountHistoryPlugin { AccountHistoryPlugin {} }
 pub fn AccountHistoryPlugin.plugin_name(_p: AccountHistoryPlugin) -> str { "account_history" }
 pub fn AccountHistoryPlugin.plugin_description(_p: AccountHistoryPlugin) -> str { "Account history plugin" }
+
+fn parse_id_list(s: str) -> Vec<bitshares.protocol.ObjectId> {
+    let out: Vec<bitshares.protocol.ObjectId> = []
+    for raw in s.split(",") {
+        for piece in raw.split(" ") {
+            let t = piece.trim()
+            if t.len() == 0 { continue }
+            let parsed = try { bitshares.protocol.ObjectId.parse(t)? } catch { _ => bitshares.protocol.ObjectId { number: 0 } }
+            if !parsed.is_null() { out.push(parsed) }
+        }
+    }
+    out
+}
+
 pub fn AccountHistoryPlugin.plugin_initialize(mut p: AccountHistoryPlugin, options: Map<str, str>) {
-    let _ = options
+    if options.lookup_str("track-account") is .Some(v) { p.tracked_accounts = parse_id_list(v) }
+    if options.lookup_str("tracked-accounts") is .Some(v) { p.tracked_accounts = parse_id_list(v) }
+    if options.lookup_str("partial-operations") is .Some(v) { p.partial_operations = v == "true" }
+    if options.lookup_str("max-ops-per-account") is .Some(v) {
+        p.max_ops_per_account = std.num.parse_u64(v) ?? 0
+        if p.extended_max_ops_per_account < p.max_ops_per_account {
+            p.extended_max_ops_per_account = p.max_ops_per_account
+        }
+        if p.max_ops_per_acc_by_min_blocks < p.max_ops_per_account {
+            p.max_ops_per_acc_by_min_blocks = p.max_ops_per_account
+        }
+    }
+    if options.lookup_str("extended-max-ops-per-account") is .Some(v) {
+        p.extended_max_ops_per_account = std.num.parse_u64(v) ?? 0
+        if p.extended_max_ops_per_account < p.max_ops_per_account {
+            p.extended_max_ops_per_account = p.max_ops_per_account
+        }
+    }
+    if options.lookup_str("extended-history-by-account") is .Some(v) { p.extended_history_accounts = parse_id_list(v) }
+    if options.lookup_str("extended-history-by-registrar") is .Some(v) { p.extended_history_registrars = parse_id_list(v) }
+    if options.lookup_str("min-blocks-to-keep") is .Some(v) { p.min_blocks_to_keep = (std.num.parse_u64(v) ?? 30000).to_u32() }
+    if options.lookup_str("max-ops-per-acc-by-min-blocks") is .Some(v) {
+        p.max_ops_per_acc_by_min_blocks = std.num.parse_u64(v) ?? 1000
+        if p.max_ops_per_acc_by_min_blocks < p.max_ops_per_account {
+            p.max_ops_per_acc_by_min_blocks = p.max_ops_per_account
+        }
+    }
     p.initialized = true
 }
 pub fn AccountHistoryPlugin.plugin_startup(_p: AccountHistoryPlugin) -> () {}
 pub fn AccountHistoryPlugin.plugin_shutdown(_p: AccountHistoryPlugin) -> () {}
 pub fn AccountHistoryPlugin.tracked_accounts(p: AccountHistoryPlugin) -> Vec<bitshares.protocol.ObjectId> { p.tracked_accounts.clone() }
+pub fn AccountHistoryPlugin.track_account(mut p: AccountHistoryPlugin, id: bitshares.protocol.ObjectId) {
+    let found = false
+    for a in p.tracked_accounts { if a == id { found = true } }
+    if !found { p.tracked_accounts.push(id) }
+}
+pub fn AccountHistoryPlugin.untrack_account(mut p: AccountHistoryPlugin, id: bitshares.protocol.ObjectId) {
+    let kept: Vec<bitshares.protocol.ObjectId> = []
+    for a in p.tracked_accounts { if a != id { kept.push(a) } }
+    p.tracked_accounts = kept
+}
 pub fn AccountHistoryPlugin.is_tracked(p: AccountHistoryPlugin, id: bitshares.protocol.ObjectId) -> bool {
     if p.tracked_accounts.len() == 0 { return true }
     for a in p.tracked_accounts { if a == id { return true } }
     false
+}
+pub fn AccountHistoryPlugin.is_extended(p: AccountHistoryPlugin, id: bitshares.protocol.ObjectId) -> bool {
+    for a in p.extended_history_accounts { if a == id { return true } }
+    for a in p.extended_history_registrars { if a == id { return true } }
+    false
+}
+pub fn AccountHistoryPlugin.should_keep(p: AccountHistoryPlugin, id: bitshares.protocol.ObjectId, current_count: u64) -> bool {
+    if !p.is_tracked(id) { return false }
+    let limit = if p.is_extended(id) { p.extended_max_ops_per_account } else { p.max_ops_per_account }
+    limit == 0 || current_count <= limit
 }

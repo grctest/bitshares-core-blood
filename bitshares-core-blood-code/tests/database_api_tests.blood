@@ -1,0 +1,158 @@
+namespace tests.database_api
+
+test "database api account asset and lookup queries" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    let api = bitshares.app.DatabaseApi.new(db)
+    let balances = api.get_account_balances("committee-account", [bitshares.protocol.asset_id(0)])
+    assert balances.len() == 1
+    assert balances[0].amount == 1_000_000
+    assert api.get_named_account_balances("committee-account", [bitshares.protocol.asset_id(0)]).len() == 1
+    assert api.get_account_by_name("committee-account") is .Some(_)
+    let names = api.lookup_account_names(["committee-account".clone(), "missing".clone()])
+    assert names.len() == 2
+    assert names[0] is .Some(_)
+    assert names[1] is .None
+    assert api.get_asset_id_from_string("BTS") == bitshares.protocol.asset_id(0)
+    let by_issuer = api.get_assets_by_issuer("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10)
+    assert by_issuer.len() == 1
+    assert api.get_witness_count() == 0
+    assert api.get_committee_count() == 0
+    assert api.get_worker_count() == 0
+    assert api.get_all_workers(.None).len() == 0
+    let vol = api.get_24_volume("BTS", "USD")
+    assert vol.base == "BTS" && vol.quote == "USD"
+    assert api.get_balance_objects([]).len() == 0
+    assert api.get_blinded_balances([]).len() == 0
+    assert api.get_potential_signatures(bitshares.protocol.SignedTransaction {}).len() == 0
+    assert api.get_potential_address_signatures(bitshares.protocol.SignedTransaction {}).len() == 0
+}
+
+test "database api list and filter queries" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db)
+    assert api.list_credit_deals(.None, .None).len() == 0
+    assert api.list_credit_offers(.None, .None).len() == 0
+    assert api.list_liquidity_pools(.None, .None, .None).len() == 0
+    assert api.list_samet_funds(.None, .None, .None).len() == 0
+    assert api.list_tickets(.None, .None).len() == 0
+    assert api.get_credit_deals_by_borrower("committee-account", .None, .None).len() == 0
+    assert api.get_credit_offers_by_owner("committee-account", .None, .None).len() == 0
+    assert api.get_samet_funds_by_asset("BTS", .None, .None).len() == 0
+    assert api.get_liquidity_pools_by_one_asset("BTS", .None, .None).len() == 0
+    assert api.get_liquidity_pools_by_share_asset([]).len() == 0
+    assert api.get_account_references("committee-account").len() == 0
+    assert api.get_proposed_transactions("committee-account").len() == 0
+    assert api.get_account_limit_orders("committee-account", "BTS", "USD", 10, .None, .None).len() == 0
+    assert api.get_limit_orders_by_account("committee-account", .None, .None).len() == 0
+    assert api.get_call_orders_by_account("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10).len() == 0
+    assert api.get_margin_positions("committee-account").len() == 0
+    assert api.get_settle_orders_by_account("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10).len() == 0
+    assert api.get_tickets_by_account("committee-account", .None, .None).len() == 0
+    assert api.get_htlc_by_from("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10).len() == 0
+    assert api.get_htlc_by_to("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10).len() == 0
+    assert api.get_workers_by_account("committee-account").len() == 0
+    assert api.get_collateral_bids("BTS", 10, 0).len() == 0
+    assert api.get_top_markets(10).len() == 0
+    assert api.get_trade_history_by_sequence("BTS", "USD", 0, bitshares.protocol.TimePointSec {}, 10).len() == 0
+    let book = api.get_order_book("BTS", "USD", 10)
+    assert book.bids.len() == 0 && book.asks.len() == 0
+    assert api.get_vested_balances([]).len() == 0
+    assert api.get_committee_member_by_account("committee-account") is .None
+    assert api.get_witness_by_account("committee-account") is .None
+    assert api.get_committee_members([]).len() == 0
+    assert api.get_witnesses([]).len() == 0
+    assert api.lookup_committee_member_accounts("", 10).len() == 0
+    assert api.lookup_witness_accounts("", 10).len() == 0
+    assert api.lookup_vote_ids([]).len() == 0
+}
+
+test "database api subscriptions callbacks and validation" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db)
+    api.set_subscribe_callback(1, true)
+    assert api.subscribed_events
+    api.set_block_applied_callback(2)
+    assert api.block_applied_events
+    api.set_pending_transaction_callback(3)
+    assert api.pending_transaction_events
+    api.subscribe_to_market(4, "BTS", "USD")
+    assert api.market_subscriptions.len() == 1
+    api.unsubscribe_from_market("BTS", "USD")
+    assert api.market_subscriptions.len() == 0
+    let trx = bitshares.protocol.SignedTransaction {}
+    let op = bitshares.protocol.CustomOperation {}
+    trx.transaction.operations.push(.Custom(op))
+    let processed = api.validate_transaction(trx)?
+    assert processed.transaction.operations.len() == 1
+    assert !api.verify_authority(trx)
+    let hex = api.get_transaction_hex(trx)
+    assert hex.len() > 0
+    let hex2 = api.get_transaction_hex_without_sig(trx.transaction)
+    assert hex2.len() > 0
+    assert api.get_required_signatures(trx, []).len() == 0
+}
+
+test "database api verify account authority" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db)
+    let key = bitshares.protocol.PublicKey {}
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(key, 1)
+    let op = bitshares.protocol.AccountCreateOperation {}
+    op.registrar = bitshares.protocol.account_id(0)
+    op.referrer = bitshares.protocol.account_id(0)
+    op.name = "auth.test".clone()
+    op.owner = auth.clone()
+    op.active = auth.clone()
+    let _ = api.db.apply_operation(.AccountCreate(op))?
+    assert api.verify_account_authority("auth.test", [key])
+    assert !api.verify_account_authority("auth.test", [])
+    assert !api.verify_account_authority("missing", [key])
+}
+
+
+test "database api verifies real signed authority" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    let sk = bitshares.protocol.PrivateKey {}
+    sk.bytes[31] = 1
+    let pk = match bitshares.protocol.secp256k1_public_key(sk.bytes) { .Some(k) => k, .None => bitshares.protocol.PublicKey {} }
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(pk, 1)
+    let create = bitshares.protocol.AccountCreateOperation {}
+    create.registrar = bitshares.protocol.account_id(0)
+    create.referrer = bitshares.protocol.account_id(0)
+    create.name = "sender.test".clone()
+    create.owner = auth.clone()
+    create.active = auth.clone()
+    let _ = db.apply_operation(.AccountCreate(create))?
+    let sender = match bitshares.chain.account_by_name(db, "sender.test") { .Some(a) => a.id, .None => bitshares.protocol.account_id(0) }
+    db.adjust_balance(sender, bitshares.protocol.Asset.new(500_000, bitshares.protocol.asset_id(0)))?
+    let transfer = bitshares.protocol.TransferOperation {}
+    transfer.from = sender
+    transfer.to = bitshares.protocol.account_id(1)
+    transfer.amount = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let trx = bitshares.protocol.SignedTransaction {}
+    trx.transaction.operations.push(.Transfer(transfer))
+    let api = bitshares.app.DatabaseApi.new(db)
+    let pot = api.get_potential_signatures(trx)
+    let has_key = false
+    for k in pot { if k == pk { has_key = true } }
+    assert has_key
+    let unsigned = bitshares.protocol.SignedTransaction {}
+    unsigned.transaction = trx.transaction.clone()
+    let req = api.get_required_signatures(unsigned, [pk])
+    assert req.len() == 1 && req[0] == pk
+    trx.sign(sk, api.db.chain_property.chain_id)
+    assert api.verify_authority(trx)
+    trx.transaction.operations[0] = .Transfer(bitshares.protocol.TransferOperation {
+        fee: bitshares.protocol.Asset {},
+        from: sender,
+        to: bitshares.protocol.account_id(1),
+        amount: bitshares.protocol.Asset.new(1001, bitshares.protocol.asset_id(0)),
+    })
+    assert !api.verify_authority(trx)
+}

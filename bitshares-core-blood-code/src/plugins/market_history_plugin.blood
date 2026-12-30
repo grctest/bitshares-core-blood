@@ -1,4 +1,4 @@
-// Ported from plugins/market_history plugin implementation
+// Ported from plugins/market_history plugin implementation and history helpers.
 namespace bitshares.market_history
 
 pub struct MarketHistoryPlugin {
@@ -6,15 +6,363 @@ pub struct MarketHistoryPlugin {
     pub running: bool = false
     pub track_market: bool = false
     pub buckets: Vec<u32> = [15, 60, 300, 3600, 86400]
-    pub max_history: u64 = 0
+    pub max_history: u64 = 1000
+    pub max_order_his_records_per_market: u64 = 1000
+    pub max_order_his_seconds_per_market: u64 = 259200
 }
 
 pub fn MarketHistoryPlugin.plugin_name(_p: MarketHistoryPlugin) -> str { "market_history" }
 pub fn MarketHistoryPlugin.plugin_description(_p: MarketHistoryPlugin) -> str { "Market history plugin" }
 pub fn MarketHistoryPlugin.plugin_initialize(mut p: MarketHistoryPlugin, options: Map<str, str>) {
     if options.lookup_str("track-market") is .Some(_) { p.track_market = true }
+    match options.lookup_str("bucket-size") {
+        .Some(s) => {
+            let parsed: Vec<u32> = []
+            for part in s.split(",") {
+                let trimmed = part.trim()
+                if trimmed.len() > 0 {
+                    let v = std.num.parse_u64(trimmed) ?? 0
+                    if v > 0 { parsed.push(v.to_u32()) }
+                }
+            }
+            if parsed.len() > 0 { p.buckets = parsed }
+        },
+        .None => (),
+    }
+    if options.lookup_str("history-per-size") is .Some(v) { p.max_history = std.num.parse_u64(v) ?? 1000 }
+    if options.lookup_str("max-order-his-records-per-market") is .Some(v) {
+        p.max_order_his_records_per_market = std.num.parse_u64(v) ?? 1000
+    }
+    if options.lookup_str("max-order-his-seconds-per-market") is .Some(v) {
+        p.max_order_his_seconds_per_market = std.num.parse_u64(v) ?? 259200
+    }
     p.initialized = true
 }
 pub fn MarketHistoryPlugin.plugin_startup(mut p: MarketHistoryPlugin) { p.running = true }
 pub fn MarketHistoryPlugin.plugin_shutdown(mut p: MarketHistoryPlugin) { p.running = false }
 pub fn MarketHistoryPlugin.get_market_history_buckets(p: MarketHistoryPlugin) -> Vec<u32> { p.buckets.clone() }
+pub fn MarketHistoryPlugin.max_history(p: MarketHistoryPlugin) -> u64 { p.max_history }
+pub fn MarketHistoryPlugin.tracked_buckets(p: MarketHistoryPlugin) -> Vec<u32> { p.buckets.clone() }
+pub fn MarketHistoryPlugin.max_order_his_records_per_market(p: MarketHistoryPlugin) -> u64 { p.max_order_his_records_per_market }
+pub fn MarketHistoryPlugin.max_order_his_seconds_per_market(p: MarketHistoryPlugin) -> u64 { p.max_order_his_seconds_per_market }
+
+pub struct MarketFill {
+    pub time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub id_number: u64 = 0
+    pub op: bitshares.protocol.FillOrderOperation = bitshares.protocol.FillOrderOperation {}
+}
+
+pub fn collect_market_fills(
+    db: bitshares.chain.Database,
+    base_id: bitshares.protocol.ObjectId,
+    quote_id: bitshares.protocol.ObjectId
+) -> Vec<MarketFill> {
+    let a = if base_id < quote_id { base_id } else { quote_id }
+    let b = if base_id < quote_id { quote_id } else { base_id }
+    let out: Vec<MarketFill> = []
+    let ids = db.operation_history.keys()
+    for id in ids {
+        let oh = db.operation_history.lookup(id) ?? bitshares.chain.OperationHistoryObject {}
+        match oh.op {
+            .FillOrder(o) => {
+                let p1 = if o.pays.asset_id < o.receives.asset_id { o.pays.asset_id } else { o.receives.asset_id }
+                let p2 = if o.pays.asset_id < o.receives.asset_id { o.receives.asset_id } else { o.pays.asset_id }
+                if p1 == a && p2 == b {
+                    let rec = MarketFill {}
+                    rec.time = oh.block_time
+                    rec.id_number = oh.id.number
+                    rec.op = o.clone()
+                    out.push(rec)
+                }
+            },
+            _ => (),
+        }
+    }
+    out.sort_by { x, y => if x.time.sec_since_epoch != y.time.sec_since_epoch { x.time.sec_since_epoch.cmp(y.time.sec_since_epoch) } else { x.id_number.cmp(y.id_number) } }
+    out
+}
+
+pub fn MarketHistoryPlugin.get_order_history(
+    db: bitshares.chain.Database,
+    p: MarketHistoryPlugin,
+    base_id: bitshares.protocol.ObjectId,
+    quote_id: bitshares.protocol.ObjectId,
+    limit: u32
+) -> Vec<OrderHistoryObject> {
+    let a = if base_id < quote_id { base_id } else { quote_id }
+    let b = if base_id < quote_id { quote_id } else { base_id }
+    let fills = collect_market_fills(db, a, b)
+    let total = fills.len()
+    let max_records = if p.max_order_his_records_per_market > 0 { p.max_order_his_records_per_market } else { total }
+    let out: Vec<OrderHistoryObject> = []
+    let i: u64 = 0
+    // newest first; sequence 0, -1, -2... as in C++ key ordering
+    while i < total {
+        if i >= max_records { break }
+        let idx = total - 1 - i
+        let f = fills[idx]
+        let rec = OrderHistoryObject {}
+        rec.id = bitshares.protocol.ObjectId { number: i + 1 }
+        rec.key_base = a
+        rec.key_quote = b
+        rec.order_id = f.op.order_id
+        rec.sequence = 0i64 - i.to_i64()
+        rec.time = f.time
+        rec.op = f.op.clone()
+        out.push(rec)
+        if limit > 0 && out.len() >= limit.to_u64() { break }
+        i += 1
+    }
+    out
+}
+
+fn normalize_trade_price(op: bitshares.protocol.FillOrderOperation, a: bitshares.protocol.ObjectId, b: bitshares.protocol.ObjectId) -> bitshares.protocol.Price {
+    let p = bitshares.protocol.Price { base: op.pays, quote: op.receives }
+    if p.base.asset_id == a && p.quote.asset_id == b { p } else { bitshares.protocol.Price.invert(p) }
+}
+
+fn normalize_fill_price(op: bitshares.protocol.FillOrderOperation, a: bitshares.protocol.ObjectId, b: bitshares.protocol.ObjectId) -> bitshares.protocol.Price {
+    let p = op.fill_price
+    if p.base.asset_id == a && p.quote.asset_id == b { p }
+    else if p.base.asset_id == b && p.quote.asset_id == a { bitshares.protocol.Price.invert(p) }
+    else { p }
+}
+
+pub fn MarketHistoryPlugin.get_market_history(
+    db: bitshares.chain.Database,
+    p: MarketHistoryPlugin,
+    base_id: bitshares.protocol.ObjectId,
+    quote_id: bitshares.protocol.ObjectId,
+    bucket_seconds: u32,
+    start: bitshares.protocol.TimePointSec,
+    end: bitshares.protocol.TimePointSec
+) -> Vec<BucketObject> {
+    if bucket_seconds == 0 { return [] }
+    let a = if base_id < quote_id { base_id } else { quote_id }
+    let b = if base_id < quote_id { quote_id } else { base_id }
+    let fills = collect_market_fills(db, a, b)
+    let out: Vec<BucketObject> = []
+    for f in fills {
+        if !f.op.is_maker { continue }
+        let tsec = f.time.sec_since_epoch
+        let bucket_open_sec = (tsec / bucket_seconds) * bucket_seconds
+        if start.sec_since_epoch != 0 && bucket_open_sec < start.sec_since_epoch { continue }
+        if end.sec_since_epoch != 0 && bucket_open_sec > end.sec_since_epoch { continue }
+        let trade_price = normalize_trade_price(f.op, a, b)
+        let fill_price = normalize_fill_price(f.op, a, b)
+        let base_vol = trade_price.base.amount
+        let quote_vol = trade_price.quote.amount
+        let mut_found = false
+        if out.len() > 0 {
+            let last_idx = out.len() - 1
+            if out[last_idx].key.sec_since_epoch == bucket_open_sec {
+                let bkt = out[last_idx].clone()
+                bkt.base_volume += base_vol
+                bkt.quote_volume += quote_vol
+                bkt.close = fill_price
+                if bitshares.protocol.Price.gt_price(fill_price, bkt.high) { bkt.high = fill_price }
+                if bitshares.protocol.Price.lt_price(fill_price, bkt.low) { bkt.low = fill_price }
+                out[last_idx] = bkt
+                mut_found = true
+            }
+        }
+        if !mut_found {
+            let bkt = BucketObject {}
+            bkt.id = bitshares.protocol.ObjectId { number: bucket_open_sec.to_u64() }
+            bkt.open = fill_price
+            bkt.high = fill_price
+            bkt.low = fill_price
+            bkt.close = fill_price
+            bkt.base_volume = base_vol
+            bkt.quote_volume = quote_vol
+            bkt.seconds = bucket_seconds
+            bkt.key = bitshares.protocol.TimePointSec { sec_since_epoch: bucket_open_sec }
+            out.push(bkt)
+        }
+    }
+    if p.max_history > 0 && out.len() > p.max_history {
+        let trimmed: Vec<BucketObject> = []
+        let start_idx = out.len() - p.max_history
+        let i = start_idx
+        while i < out.len() { trimmed.push(out[i].clone()); i += 1 }
+        return trimmed
+    }
+    out
+}
+
+pub fn MarketHistoryPlugin.get_ticker(
+    db: bitshares.chain.Database,
+    _p: MarketHistoryPlugin,
+    base_id: bitshares.protocol.ObjectId,
+    quote_id: bitshares.protocol.ObjectId
+) -> MarketTickerObject {
+    let a = if base_id < quote_id { base_id } else { quote_id }
+    let b = if base_id < quote_id { quote_id } else { base_id }
+    let ticker = MarketTickerObject {}
+    ticker.id = bitshares.protocol.ObjectId { number: 1 }
+    ticker.base = a
+    ticker.quote = b
+    let now = db.head_block_time().sec_since_epoch
+    let cutoff = if now > 86400 { now - 86400 } else { 0 }
+    let fills = collect_market_fills(db, a, b)
+    let mut_base_vol: i64 = 0
+    let mut_quote_vol: i64 = 0
+    let mut_latest = bitshares.protocol.Price {}
+    let have_latest: bool = false
+    for f in fills {
+        if !f.op.is_maker { continue }
+        if f.time.sec_since_epoch < cutoff { continue }
+        let tp = normalize_trade_price(f.op, a, b)
+        let fp = normalize_fill_price(f.op, a, b)
+        mut_base_vol += tp.base.amount
+        mut_quote_vol += tp.quote.amount
+        mut_latest = fp
+        have_latest = true
+    }
+    ticker.base_volume = mut_base_vol
+    ticker.quote_volume = mut_quote_vol
+    if have_latest { ticker.latest = mut_latest }
+    match bitshares.chain.Database.best_ask(db, a, b) {
+        .Some(ask) => ticker.lowest_ask = ask.sell_price,
+        .None => (),
+    }
+    match bitshares.chain.Database.best_bid(db, a, b) {
+        .Some(bid) => ticker.highest_bid = bitshares.protocol.Price.invert(bid.sell_price),
+        .None => (),
+    }
+    ticker
+}
+
+pub fn collect_market_trades(
+    db: bitshares.chain.Database,
+    base_id: bitshares.protocol.ObjectId,
+    quote_id: bitshares.protocol.ObjectId,
+    start: bitshares.protocol.TimePointSec,
+    stop: bitshares.protocol.TimePointSec,
+    limit: u32
+) -> Vec<OrderHistoryObject> {
+    let a = if base_id < quote_id { base_id } else { quote_id }
+    let b = if base_id < quote_id { quote_id } else { base_id }
+    let fills = collect_market_fills(db, a, b)
+    let history: Vec<OrderHistoryObject> = []
+    let total = fills.len()
+    let i: u64 = 0
+    while i < total {
+        let f = fills[i]
+        let tsec = f.time.sec_since_epoch
+        let start_ok = start.sec_since_epoch == 0 || tsec >= start.sec_since_epoch
+        let stop_ok = stop.sec_since_epoch == 0 || tsec < stop.sec_since_epoch
+        if start_ok && stop_ok {
+            let rec = OrderHistoryObject {}
+            rec.id = bitshares.protocol.ObjectId { number: i + 1 }
+            rec.key_base = a
+            rec.key_quote = b
+            rec.order_id = f.op.order_id
+            rec.sequence = 0i64 - (total - 1 - i).to_i64()
+            rec.time = f.time
+            rec.op = f.op.clone()
+            history.push(rec)
+            if limit > 0 && history.len() >= limit.to_u64() { break }
+        }
+        i += 1
+    }
+    history
+}
+
+pub fn get_liquidity_pool_history_records(
+    db: bitshares.chain.Database,
+    pool_id: bitshares.protocol.ObjectId,
+    start: Option<bitshares.protocol.TimePointSec>,
+    stop: Option<bitshares.protocol.TimePointSec>,
+    limit: u32,
+    operation_type: Option<i64>,
+    by_sequence_start: Option<u64> = .None
+) -> Vec<LiquidityPoolHistoryObject> {
+    let matches: Vec<LiquidityPoolHistoryObject> = []
+    let ids = db.operation_history.keys()
+    let mut_seq: u64 = 1
+    let mut_count: u64 = 0
+    for id in ids {
+        let oh = db.operation_history.lookup(id) ?? bitshares.chain.OperationHistoryObject {}
+        let tag = oh.op.tag().to_i64()
+        let mut_pool = bitshares.protocol.ObjectId { number: 0 }
+        let mut_is_lp = true
+        match oh.op {
+            .LiquidityPoolCreate(o) => mut_pool = id_of_created_pool(db, oh.id, o.account),
+            .LiquidityPoolDelete(o) => mut_pool = o.pool,
+            .LiquidityPoolUpdate(o) => mut_pool = o.pool,
+            .LiquidityPoolDeposit(o) => mut_pool = o.pool,
+            .LiquidityPoolWithdraw(o) => mut_pool = o.pool,
+            .LiquidityPoolExchange(o) => mut_pool = o.pool,
+            _ => mut_is_lp = false,
+        }
+        if !mut_is_lp { continue }
+        if mut_pool != pool_id { continue }
+        if operation_type is .Some(t) && t != tag { continue }
+        let tsec = oh.block_time.sec_since_epoch
+        match start {
+            .Some(st) => { if tsec < st.sec_since_epoch { continue } },
+            .None => (),
+        }
+        match stop {
+            .Some(sp) => { if tsec >= sp.sec_since_epoch { continue } },
+            .None => (),
+        }
+        let rec = LiquidityPoolHistoryObject {}
+        rec.id = id
+        rec.pool = pool_id
+        rec.time = oh.block_time
+        rec.op_type = tag
+        rec.op = oh.clone()
+        match by_sequence_start {
+            .Some(seq) => { rec.sequence = mut_seq; if mut_seq < seq { mut_seq += 1; continue } },
+            .None => rec.sequence = mut_seq,
+        }
+        matches.push(rec)
+        mut_seq += 1
+        mut_count += 1
+        if limit > 0 && mut_count >= limit.to_u64() { break }
+    }
+    matches
+}
+
+fn id_of_created_pool(db: bitshares.chain.Database, op_history_id: bitshares.protocol.ObjectId, _account: bitshares.protocol.ObjectId) -> bitshares.protocol.ObjectId {
+    // Look up the created pool via the operation history result when available.
+    let oh = db.operation_history.lookup(op_history_id) ?? bitshares.chain.OperationHistoryObject {}
+    match oh.result {
+        .ObjectId(id) => id,
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+pub fn compute_liquidity_pool_ticker(
+    db: bitshares.chain.Database,
+    pool_id: bitshares.protocol.ObjectId
+) -> LiquidityPoolTickerObject {
+    let ticker = LiquidityPoolTickerObject {}
+    ticker.id = pool_id
+    ticker.pool = pool_id
+    let pool = match db.liquidity_pools.lookup(pool_id) {
+        .Some(p) => p,
+        .None => return ticker,
+    };
+    if pool.balance_a > 0 && pool.balance_b > 0 {
+        ticker.latest = bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(pool.balance_a, pool.asset_a),
+            quote: bitshares.protocol.Asset.new(pool.balance_b, pool.asset_b),
+        }
+    }
+    let now = db.head_block_time().sec_since_epoch
+    let cutoff = if now > 86400 { now - 86400 } else { 0 }
+    let hist = get_liquidity_pool_history_records(db, pool_id, .Some(bitshares.protocol.TimePointSec { sec_since_epoch: cutoff }), .None, 0, .None)
+    for rec in hist {
+        match rec.op.op {
+            .LiquidityPoolExchange(o) => {
+                ticker.base_volume += o.amount_to_sell.amount
+                ticker.quote_volume += o.min_to_receive.amount
+            },
+            _ => (),
+        }
+    }
+    ticker
+}

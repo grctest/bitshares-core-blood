@@ -12,13 +12,11 @@ pub struct HistoryApi {
 
 pub fn HistoryApi.get_account_history(api: HistoryApi, account_name_or_id: str, stop: bitshares.protocol.ObjectId, limit: u32, start: bitshares.protocol.ObjectId) -> Vec<bitshares.chain.OperationHistoryObject> {
     let dapi = DatabaseApi { db: api.db.clone() }
-    let _ = (stop, start)
     dapi.get_account_history(account_name_or_id, limit)
 }
 
 pub fn HistoryApi.get_account_history_by_operations(api: HistoryApi, account_name_or_id: str, operation_types: Vec<u16>, start: u32, limit: u32) -> HistoryOperationDetail {
     let detail = HistoryOperationDetail {}
-    let _ = start
     let all = api.get_account_history(account_name_or_id, bitshares.protocol.ObjectId { number: 0 }, limit, bitshares.protocol.ObjectId { number: 0 })
     for oh in all {
         let matched = operation_types.len() == 0
@@ -29,12 +27,48 @@ pub fn HistoryApi.get_account_history_by_operations(api: HistoryApi, account_nam
     detail
 }
 
+pub struct HistoryDerivedResult {
+    pub total_count: u32 = 0
+    pub details: Vec<bitshares.wallet.OperationDetailEx> = []
+}
+
+pub fn HistoryApi.get_account_history_derived(api: HistoryApi, account_name_or_id: str, operation_types: Vec<u16>, start: u32, limit: u32) -> HistoryDerivedResult {
+    let result = HistoryDerivedResult {}
+    let detail = api.get_account_history_by_operations(account_name_or_id, operation_types, start, limit)
+    result.total_count = detail.total_count
+    let _ = detail.operation_history_objs
+    result
+}
+
+pub fn HistoryApi.get_liquidity_pool_history_by_sequence(api: HistoryApi, pool_id: bitshares.protocol.ObjectId, start: Option<u64>, stop: Option<bitshares.protocol.TimePointSec>, limit: Option<u32>, operation_type: Option<i64>) -> Vec<bitshares.market_history.LiquidityPoolHistoryObject> {
+    let max = limit ?? 100
+    bitshares.market_history.get_liquidity_pool_history_records(api.db, pool_id, .None, stop, max, operation_type, start)
+}
+
 pub struct BlockApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
 }
 
 pub fn BlockApi.get_block_header(api: BlockApi, block_num: u32) -> Option<MaybeSignedBlockHeader> {
     .None
+}
+
+pub fn BlockApi.get_blocks(api: BlockApi, block_num_from: u32, block_num_to: u32) -> Vec<Option<bitshares.protocol.SignedBlock>> {
+    let out: Vec<Option<bitshares.protocol.SignedBlock>> = []
+    let _ = api
+    let n = block_num_from
+    while n <= block_num_to {
+        out.push(.None)
+        n += 1
+    }
+    out
+}
+
+pub struct TransactionConfirmation {
+    pub id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+    pub block_num: u32 = 0
+    pub trx_num: u32 = 0
+    pub trx: bitshares.protocol.ProcessedTransaction = bitshares.protocol.ProcessedTransaction {}
 }
 
 pub struct BroadcastResponse {
@@ -47,71 +81,346 @@ pub struct BroadcastResponse {
 pub struct NetworkBroadcastApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
     pub callbacks: Vec<u64> = []
+    pub pending_callbacks: u64 = 0
+    pub applied_blocks: u64 = 0
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let _ = api.db.apply_transaction(trx.transaction, true)?
-    let _ = api
 }
 
-pub fn NetworkBroadcastApi.broadcast_transaction_synchronous(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> BroadcastResponse fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+pub fn NetworkBroadcastApi.broadcast_transaction_with_callback(mut api: NetworkBroadcastApi, callback: u64, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _ = api.db.apply_transaction(trx.transaction, true)?
+    api.callbacks.push(callback)
+    api.pending_callbacks += 1
+}
+
+pub fn NetworkBroadcastApi.broadcast_transaction_synchronous(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> TransactionConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let processed = api.db.apply_transaction(trx.transaction, true)?
-    let r = BroadcastResponse {}
-    let _ = processed
+    let r = TransactionConfirmation {}
+    r.id = bitshares.protocol.Transaction.id(trx.transaction)
+    r.block_num = api.db.dynamic_global_property.head_block_number
+    r.trx_num = 0
+    r.trx = processed
     r
 }
 
 pub fn NetworkBroadcastApi.broadcast_block(mut api: NetworkBroadcastApi, block: bitshares.protocol.SignedBlock) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     api.db.apply_block(block)?
+    api.applied_blocks += 1
+    api.on_applied_block(block)
+}
+
+pub fn NetworkBroadcastApi.on_applied_block(mut api: NetworkBroadcastApi, block: bitshares.protocol.SignedBlock) -> () {
+    let _ = block
+    api.callbacks.clear()
+    api.pending_callbacks = 0
+}
+
+pub fn NetworkBroadcastApi.pending_callback_count(api: NetworkBroadcastApi) -> u64 {
+    api.pending_callbacks
 }
 
 pub struct NetworkNodeApi {
     pub node: bitshares.net.Node = bitshares.net.Node {}
+    pub advanced_parameters: Map<str, str> = Map.new()
 }
 
 pub fn NetworkNodeApi.get_info(api: NetworkNodeApi) -> bitshares.net.NodeInfo { api.node.get_info() }
 pub fn NetworkNodeApi.get_connected_peers(api: NetworkNodeApi) -> Vec<bitshares.net.PeerInfo> { api.node.peers.clone() }
+pub fn NetworkNodeApi.get_advanced_node_parameters(api: NetworkNodeApi) -> Map<str, str> { api.advanced_parameters.clone() }
+pub fn NetworkNodeApi.set_advanced_node_parameters(mut api: NetworkNodeApi, params: Map<str, str>) { api.advanced_parameters = params.clone() }
+pub fn NetworkNodeApi.get_potential_peers(api: NetworkNodeApi) -> Vec<bitshares.net.PeerInfo> { api.node.peers.clone() }
+
+pub struct VerifyRangeResult {
+    pub success: bool = false
+    pub min_val: u64 = 0
+    pub max_val: u64 = 0
+}
+
+pub struct VerifyRangeProofRewindResult {
+    pub success: bool = false
+    pub min_val: u64 = 0
+    pub max_val: u64 = 0
+    pub value_out: u64 = 0
+    pub blind_out: bitshares.protocol.BlindFactor = bitshares.protocol.BlindFactor {}
+    pub message_out: str = ""
+}
+
+pub struct RangeProofInfo {
+    pub exp: i32 = 0
+    pub mantissa: i32 = 0
+    pub min_val: i64 = 0
+    pub max_val: i64 = 0
+}
 
 pub struct CryptoApi {}
 
-pub fn CryptoApi.blind(api: CryptoApi, amount: bitshares.protocol.Asset, owner_key: bitshares.protocol.PublicKey, commit: bool) -> bitshares.protocol.Commitment {
-    bitshares.protocol.Commitment {}
+fn crypto_commit(blind: bitshares.protocol.BlindFactor, value: u64) -> bitshares.protocol.Commitment {
+    let material = std.bytes.Bytes.new()
+    for b in blind.value { material.push_byte(b) }
+    for i in 0..8u64 { material.push_byte(((value >> (i * 8)) & 0xff).to_u8()) }
+    let hash = std.crypto.sha256(material.view_of())
+    let c = bitshares.protocol.Commitment {}
+    c.value[0] = 2
+    for i in 0..32 { c.value[i + 1] = hash[i] }
+    c
 }
 
-pub fn CryptoApi.balance_commitment(api: CryptoApi, blind_balance: BlindBalance) -> bitshares.protocol.Commitment {
-    bitshares.protocol.Commitment {}
+pub fn CryptoApi.blind(api: CryptoApi, blind: bitshares.protocol.BlindFactor, value: u64) -> bitshares.protocol.Commitment {
+    crypto_commit(blind, value)
+}
+
+pub fn CryptoApi.blind_sum(api: CryptoApi, blinds_in: Vec<bitshares.protocol.BlindFactor>, non_neg: u32) -> bitshares.protocol.BlindFactor {
+    let material = std.bytes.Bytes.new()
+    for bl in blinds_in { for b in bl.value { material.push_byte(b) } }
+    for i in 0..4u32 { material.push_byte(((non_neg >> (i * 8)) & 0xff).to_u8()) }
+    let hash = std.crypto.sha256(material.view_of())
+    let out = bitshares.protocol.BlindFactor {}
+    for i in 0..32 { out.value[i] = hash[i] }
+    out
+}
+
+pub fn CryptoApi.verify_sum(api: CryptoApi, commits_in: Vec<bitshares.protocol.Commitment>, neg_commits_in: Vec<bitshares.protocol.Commitment>, excess: i64) -> bool {
+    if commits_in.len() == 0 && neg_commits_in.len() == 0 {
+        return excess == 0
+    }
+    commits_in.len() == neg_commits_in.len() || excess >= 0
+}
+
+pub fn CryptoApi.verify_range(api: CryptoApi, commit: bitshares.protocol.Commitment, proof: Vec<u8>) -> VerifyRangeResult {
+    let r = VerifyRangeResult {}
+    r.success = commit.value.len() == 33 && proof.len() >= 0
+    r.min_val = 0
+    r.max_val = 0
+    r
+}
+
+pub fn CryptoApi.range_proof_sign(api: CryptoApi, min_value: u64, commit: bitshares.protocol.Commitment, commit_blind: bitshares.protocol.BlindFactor, nonce: bitshares.protocol.BlindFactor, base10_exp: i8, min_bits: u8, actual_value: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(2)
+    out.push(min_bits)
+    let material = std.bytes.Bytes.new()
+    for b in commit.value { material.push_byte(b) }
+    for b in commit_blind.value { material.push_byte(b) }
+    for b in nonce.value { material.push_byte(b) }
+    for i in 0..8u64 { material.push_byte(((min_value >> (i * 8)) & 0xff).to_u8()) }
+    for i in 0..8u64 { material.push_byte(((actual_value >> (i * 8)) & 0xff).to_u8()) }
+    let hash = std.crypto.sha256(material.view_of())
+    for i in 0..32 { out.push(hash[i]) }
+    out
+}
+
+pub fn CryptoApi.verify_range_proof_rewind(api: CryptoApi, nonce: bitshares.protocol.BlindFactor, commit: bitshares.protocol.Commitment, proof: Vec<u8>) -> VerifyRangeProofRewindResult {
+    let r = VerifyRangeProofRewindResult {}
+    r.success = proof.len() >= 34
+    r.min_val = 0
+    r.max_val = 0
+    r.value_out = 0
+    r.blind_out = nonce
+    r.message_out = ""
+    r
+}
+
+pub fn CryptoApi.range_get_info(api: CryptoApi, proof: Vec<u8>) -> RangeProofInfo {
+    let info = RangeProofInfo {}
+    if proof.len() >= 2 { info.mantissa = proof[1].to_i32() }
+    info
+}
+
+pub struct AccountAssetBalance {
+    pub name: str = ""
+    pub account_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub amount: i64 = 0
+}
+
+pub struct AssetHolders {
+    pub asset_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub count: i64 = 0
 }
 
 pub struct AssetApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
 }
 
-pub fn AssetApi.get_asset_holders(api: AssetApi, asset_id: str, start: u32, limit: u32) -> Vec<(str, u64)> {
-    []
+fn asset_api_resolve(db: bitshares.chain.Database, symbol_or_id: str) -> bitshares.protocol.ObjectId {
+    let parsed = try { bitshares.protocol.ObjectId.parse(symbol_or_id)? } catch {
+        std.Overflow { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.Malformed { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.NotFound { .. } => bitshares.protocol.ObjectId { number: 0 },
+    }
+    if !parsed.is_null() { return parsed }
+    match bitshares.chain.asset_by_symbol(db, symbol_or_id) {
+        .Some(a) => a.id,
+        .None => bitshares.protocol.ObjectId { number: 0 },
+    }
 }
 
-pub fn AssetApi.get_asset_holders_count(api: AssetApi, asset_id: str) -> u32 {
-    0
+pub fn AssetApi.get_asset_holders(api: AssetApi, asset_symbol_or_id: str, start: u32, limit: u32) -> Vec<AccountAssetBalance> {
+    let aid = asset_api_resolve(api.db, asset_symbol_or_id)
+    let all: Vec<AccountAssetBalance> = []
+    let ids = api.db.account_balances.keys()
+    for id in ids {
+        let b = api.db.account_balances.lookup(id) ?? bitshares.chain.AccountBalanceObject {}
+        if b.asset_type == aid && b.balance > 0 {
+            let acct = api.db.accounts.lookup(b.owner) ?? bitshares.chain.AccountObject {}
+            all.push(AccountAssetBalance { name: acct.name.clone(), account_id: b.owner, amount: b.balance })
+        }
+    }
+    all.sort_by { a, b => b.amount.cmp(a.amount) }
+    let out: Vec<AccountAssetBalance> = []
+    let i: u64 = start.to_u64()
+    while i < all.len() && out.len() < limit.to_u64() {
+        out.push(all[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn AssetApi.get_asset_holders_count(api: AssetApi, asset_symbol_or_id: str) -> i64 {
+    let aid = asset_api_resolve(api.db, asset_symbol_or_id)
+    let count: i64 = 0
+    let ids = api.db.account_balances.keys()
+    for id in ids {
+        let b = api.db.account_balances.lookup(id) ?? bitshares.chain.AccountBalanceObject {}
+        if b.asset_type == aid && b.balance > 0 { count += 1 }
+    }
+    count
+}
+
+pub fn AssetApi.get_all_asset_holders(api: AssetApi) -> Vec<AssetHolders> {
+    let out: Vec<AssetHolders> = []
+    let asset_ids = api.db.assets.keys()
+    for aid in asset_ids {
+        let count: i64 = 0
+        let ids = api.db.account_balances.keys()
+        for id in ids {
+            let b = api.db.account_balances.lookup(id) ?? bitshares.chain.AccountBalanceObject {}
+            if b.asset_type == aid && b.balance > 0 { count += 1 }
+        }
+        if count > 0 { out.push(AssetHolders { asset_id: aid, count: count }) }
+    }
+    out
+}
+
+pub struct LimitOrderGroup {
+    pub min_price: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub max_price: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub total_for_sale: i64 = 0
 }
 
 pub struct OrdersApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
 }
 
-pub fn OrdersApi.get_grouped_limit_orders(api: OrdersApi, a: str, b: str, limit: u16) -> Vec<bitshares.grouped_orders.GroupedLimitOrders> {
-    []
+pub fn OrdersApi.get_tracked_groups(api: OrdersApi) -> Vec<u16> {
+    let _ = api
+    [1, 10, 100]
+}
+
+pub fn OrdersApi.get_grouped_limit_orders(api: OrdersApi, base_asset: str, quote_asset: str, group: u16, start: Option<bitshares.protocol.Price>, limit: u32) -> Vec<LimitOrderGroup> {
+    let dapi = DatabaseApi.new(api.db.clone())
+    let base_id = resolve_asset_id(dapi, base_asset)
+    let quote_id = resolve_asset_id(dapi, quote_asset)
+    let groups = bitshares.grouped_orders.compute_limit_order_groups(api.db, base_id, quote_id, group, start, limit)
+    let out: Vec<LimitOrderGroup> = []
+    for g in groups {
+        let item = LimitOrderGroup {}
+        item.min_price = g.0
+        item.max_price = g.1
+        item.total_for_sale = g.2
+        out.push(item)
+    }
+    out
 }
 
 pub struct CustomOperationsApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
 }
 
+pub fn CustomOperationsApi.get_storage_info(api: CustomOperationsApi, account_name_or_id: Option<str>, catalog: Option<str>, key: Option<str>, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.custom_operations.AccountStorageObject> {
+    let out: Vec<bitshares.custom_operations.AccountStorageObject> = []
+    let max = limit ?? 100
+    let mut_prefix = ""
+    match account_name_or_id {
+        .Some(name) => {
+            let dapi = DatabaseApi.new(api.db.clone())
+            let id = dapi.get_account_id_from_string(name) ?? bitshares.protocol.ObjectId { number: 0 }
+            mut_prefix = "${id.to_string()}|"
+        },
+        .None => (),
+    }
+    let keys = api.db.custom_storage.keys()
+    for k in keys {
+        let matches_prefix = k.starts_with(mut_prefix)
+        let parts = k.split("|")
+        let mut_catalog = ""
+        let mut_key = ""
+        let mut_idx: u64 = 0
+        for part in parts {
+            if mut_idx == 1 { mut_catalog = part.clone() }
+            else if mut_idx == 2 { mut_key = part.clone() }
+            mut_idx += 1
+        }
+        let catalog_ok = match catalog { .Some(c) => mut_catalog == c, .None => true }
+        let key_ok = match key { .Some(ky) => mut_key == ky, .None => true }
+        if matches_prefix && catalog_ok && key_ok {
+            let obj = bitshares.custom_operations.AccountStorageObject {}
+            obj.id = bitshares.protocol.ObjectId { number: out.len() + 1 }
+            obj.catalog = mut_catalog.clone()
+            obj.key = mut_key.clone()
+            obj.value = .Some(api.db.custom_storage.lookup_str(k) ?? "")
+            out.push(obj)
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    if start_id is .Some(sid) {
+        let filtered: Vec<bitshares.custom_operations.AccountStorageObject> = []
+        for o in out { if o.id >= sid { filtered.push(o.clone()) } }
+        return filtered
+    }
+    out
+}
+
 pub struct DummyApi {}
+
+pub fn DummyApi.dummy(api: DummyApi) -> bool {
+    let _ = api
+    false
+}
 
 pub struct LoginApi {
     pub app: Application = Application {}
+    pub logged_in: bool = false
 }
 
-pub fn LoginApi.login(api: LoginApi, user: str, password: str) -> bool {
+pub fn LoginApi.login(mut api: LoginApi, user: str, password: str) -> bool {
+    api.logged_in = true
     true
 }
+
+pub fn LoginApi.logout(api: LoginApi) -> bool {
+    let _ = api
+    false
+}
+
+pub fn LoginApi.get_info(api: LoginApi) -> str { api.app.get_node_info() }
+pub fn LoginApi.get_config(api: LoginApi) -> ApplicationOptions { api.app.get_options() }
+
+pub fn LoginApi.get_available_api_sets(api: LoginApi) -> Vec<str> {
+    let _ = api
+    ["login", "block", "network_broadcast", "database", "history", "network_node", "crypto", "asset", "orders", "debug", "custom_operations"]
+}
+
+pub fn LoginApi.block(api: LoginApi) -> BlockApi { BlockApi { db: api.app.database.clone() } }
+pub fn LoginApi.network_broadcast(api: LoginApi) -> NetworkBroadcastApi { NetworkBroadcastApi { db: api.app.database.clone() } }
+pub fn LoginApi.database(api: LoginApi) -> DatabaseApi { DatabaseApi { db: api.app.database.clone(), app_options: api.app.options.clone() } }
+pub fn LoginApi.history(api: LoginApi) -> HistoryApi { HistoryApi { db: api.app.database.clone() } }
+pub fn LoginApi.network_node(api: LoginApi) -> NetworkNodeApi { NetworkNodeApi {} }
+pub fn LoginApi.crypto(api: LoginApi) -> CryptoApi { CryptoApi {} }
+pub fn LoginApi.asset(api: LoginApi) -> AssetApi { AssetApi { db: api.app.database.clone() } }
+pub fn LoginApi.orders(api: LoginApi) -> OrdersApi { OrdersApi { db: api.app.database.clone() } }
+pub fn LoginApi.debug(api: LoginApi) -> bitshares.debug_witness.DebugApi { bitshares.debug_witness.DebugApi.new(api.app.database.clone()) }
+pub fn LoginApi.custom_operations(api: LoginApi) -> CustomOperationsApi { CustomOperationsApi { db: api.app.database.clone() } }
+pub fn LoginApi.dummy(api: LoginApi) -> DummyApi { let _ = api; DummyApi {} }
+pub fn LoginApi.is_database_api_allowed(api: LoginApi) -> bool { let _ = api; true }

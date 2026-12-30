@@ -5,6 +5,10 @@ pub struct DatabaseApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
     pub app_options: ApplicationOptions = ApplicationOptions {}
     pub auto_subscription: bool = true
+    pub subscribed_events: bool = false
+    pub pending_transaction_events: bool = false
+    pub block_applied_events: bool = false
+    pub market_subscriptions: Vec<str> = []
 }
 
 pub fn DatabaseApi.new(db: bitshares.chain.Database) -> DatabaseApi {
@@ -180,7 +184,7 @@ pub fn DatabaseApi.get_objects(api: DatabaseApi, ids: Vec<bitshares.protocol.Obj
     out
 }
 
-fn resolve_asset_id(api: DatabaseApi, s: str) -> bitshares.protocol.ObjectId {
+pub fn resolve_asset_id(api: DatabaseApi, s: str) -> bitshares.protocol.ObjectId {
     let parsed = try { bitshares.protocol.ObjectId.parse(s)? } catch {
         std.Overflow { .. } => bitshares.protocol.ObjectId { number: 0 },
         std.Malformed { .. } => bitshares.protocol.ObjectId { number: 0 },
@@ -241,17 +245,22 @@ pub fn DatabaseApi.get_settle_orders(api: DatabaseApi, asset_symbol_or_id: str, 
 pub fn DatabaseApi.get_account_history(api: DatabaseApi, account_name_or_id: str, limit: u32) -> Vec<bitshares.chain.OperationHistoryObject> {
     let id = try { api.get_account_id_from_string(account_name_or_id)? } catch { bitshares.chain.ChainError { .. } => bitshares.protocol.ObjectId { number: 0 } }
     let out: Vec<bitshares.chain.OperationHistoryObject> = []
-    let ids = api.db.operation_history.keys()
-    for oid in ids {
-        let oh = api.db.operation_history.lookup(oid) ?? bitshares.chain.OperationHistoryObject {}
-        if !id.is_null() && oh.op.fee_payer() == id {
-            out.push(oh)
-        }
+    if id.is_null() { return out }
+    let entries: Vec<bitshares.chain.AccountHistoryObject> = []
+    let ah_ids = api.db.account_history.keys()
+    for ah_id in ah_ids {
+        let ah = api.db.account_history.lookup(ah_id) ?? bitshares.chain.AccountHistoryObject {}
+        if ah.account == id { entries.push(ah) }
     }
-    if out.len() > limit.to_u64() {
-        let trimmed: Vec<bitshares.chain.OperationHistoryObject> = []
-        for i in 0..limit.to_u64() { trimmed.push(out[i].clone()) }
-        return trimmed
+    entries.sort_by { a, b => b.sequence.cmp(a.sequence) }
+    for ah in entries {
+        match api.db.operation_history.lookup(ah.operation_id) {
+            .Some(oh) => {
+                out.push(oh)
+                if out.len() >= limit.to_u64() { break }
+            },
+            .None => (),
+        }
     }
     out
 }

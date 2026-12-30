@@ -15,3 +15,9 @@ pub fn parse_message_header(bytes: [u8]) -> MessageHeader {
     let mt = bytes[4].to_u32() | (bytes[5].to_u32() << 8) | (bytes[6].to_u32() << 16) | (bytes[7].to_u32() << 24)
     MessageHeader { size: size, msg_type: mt }
 }
+
+pub fn encode_message_frame(m: Message) -> Vec<u8> { m.to_bytes() }
+
+pub fn parse_full_message(bytes: [u8]) -> Message fails { std.Malformed } {
+    Message.from_bytes(bytes)?
+}

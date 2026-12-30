@@ -1,0 +1,354 @@
+namespace tests.wire
+
+fn default_ops() -> Vec<bitshares.protocol.Operation> {
+    [
+        .Transfer(bitshares.protocol.TransferOperation {}),
+        .LimitOrderCreate(bitshares.protocol.LimitOrderCreateOperation {}),
+        .LimitOrderCancel(bitshares.protocol.LimitOrderCancelOperation {}),
+        .CallOrderUpdate(bitshares.protocol.CallOrderUpdateOperation {}),
+        .FillOrder(bitshares.protocol.FillOrderOperation {}),
+        .AccountCreate(bitshares.protocol.AccountCreateOperation {}),
+        .AccountUpdate(bitshares.protocol.AccountUpdateOperation {}),
+        .AccountWhitelist(bitshares.protocol.AccountWhitelistOperation {}),
+        .AccountUpgrade(bitshares.protocol.AccountUpgradeOperation {}),
+        .AccountTransfer(bitshares.protocol.AccountTransferOperation {}),
+        .AssetCreate(bitshares.protocol.AssetCreateOperation {}),
+        .AssetUpdate(bitshares.protocol.AssetUpdateOperation {}),
+        .AssetUpdateBitasset(bitshares.protocol.AssetUpdateBitassetOperation {}),
+        .AssetUpdateFeedProducers(bitshares.protocol.AssetUpdateFeedProducersOperation {}),
+        .AssetIssue(bitshares.protocol.AssetIssueOperation {}),
+        .AssetReserve(bitshares.protocol.AssetReserveOperation {}),
+        .AssetFundFeePool(bitshares.protocol.AssetFundFeePoolOperation {}),
+        .AssetSettle(bitshares.protocol.AssetSettleOperation {}),
+        .AssetGlobalSettle(bitshares.protocol.AssetGlobalSettleOperation {}),
+        .AssetPublishFeed(bitshares.protocol.AssetPublishFeedOperation {}),
+        .WitnessCreate(bitshares.protocol.WitnessCreateOperation {}),
+        .WitnessUpdate(bitshares.protocol.WitnessUpdateOperation {}),
+        .ProposalCreate(bitshares.protocol.ProposalCreateOperation {}),
+        .ProposalUpdate(bitshares.protocol.ProposalUpdateOperation {}),
+        .ProposalDelete(bitshares.protocol.ProposalDeleteOperation {}),
+        .WithdrawPermissionCreate(bitshares.protocol.WithdrawPermissionCreateOperation {}),
+        .WithdrawPermissionUpdate(bitshares.protocol.WithdrawPermissionUpdateOperation {}),
+        .WithdrawPermissionClaim(bitshares.protocol.WithdrawPermissionClaimOperation {}),
+        .WithdrawPermissionDelete(bitshares.protocol.WithdrawPermissionDeleteOperation {}),
+        .CommitteeMemberCreate(bitshares.protocol.CommitteeMemberCreateOperation {}),
+        .CommitteeMemberUpdate(bitshares.protocol.CommitteeMemberUpdateOperation {}),
+        .CommitteeMemberUpdateGlobalParameters(bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}),
+        .VestingBalanceCreate(bitshares.protocol.VestingBalanceCreateOperation {}),
+        .VestingBalanceWithdraw(bitshares.protocol.VestingBalanceWithdrawOperation {}),
+        .WorkerCreate(bitshares.protocol.WorkerCreateOperation {}),
+        .Custom(bitshares.protocol.CustomOperation {}),
+        .Assert(bitshares.protocol.AssertOperation {}),
+        .BalanceClaim(bitshares.protocol.BalanceClaimOperation {}),
+        .OverrideTransfer(bitshares.protocol.OverrideTransferOperation {}),
+        .TransferToBlind(bitshares.protocol.TransferToBlindOperation {}),
+        .BlindTransfer(bitshares.protocol.BlindTransferOperation {}),
+        .TransferFromBlind(bitshares.protocol.TransferFromBlindOperation {}),
+        .AssetSettleCancel(bitshares.protocol.AssetSettleCancelOperation {}),
+        .AssetClaimFees(bitshares.protocol.AssetClaimFeesOperation {}),
+        .FbaDistribute(bitshares.protocol.FbaDistributeOperation {}),
+        .BidCollateral(bitshares.protocol.BidCollateralOperation {}),
+        .ExecuteBid(bitshares.protocol.ExecuteBidOperation {}),
+        .AssetClaimPool(bitshares.protocol.AssetClaimPoolOperation {}),
+        .AssetUpdateIssuer(bitshares.protocol.AssetUpdateIssuerOperation {}),
+        .HtlcCreate(bitshares.protocol.HtlcCreateOperation {}),
+        .HtlcRedeem(bitshares.protocol.HtlcRedeemOperation {}),
+        .HtlcRedeemed(bitshares.protocol.HtlcRedeemedOperation {}),
+        .HtlcExtend(bitshares.protocol.HtlcExtendOperation {}),
+        .HtlcRefund(bitshares.protocol.HtlcRefundOperation {}),
+        .CustomAuthorityCreate(bitshares.protocol.CustomAuthorityCreateOperation {}),
+        .CustomAuthorityUpdate(bitshares.protocol.CustomAuthorityUpdateOperation {}),
+        .CustomAuthorityDelete(bitshares.protocol.CustomAuthorityDeleteOperation {}),
+        .TicketCreate(bitshares.protocol.TicketCreateOperation {}),
+        .TicketUpdate(bitshares.protocol.TicketUpdateOperation {}),
+        .LiquidityPoolCreate(bitshares.protocol.LiquidityPoolCreateOperation {}),
+        .LiquidityPoolDelete(bitshares.protocol.LiquidityPoolDeleteOperation {}),
+        .LiquidityPoolDeposit(bitshares.protocol.LiquidityPoolDepositOperation {}),
+        .LiquidityPoolWithdraw(bitshares.protocol.LiquidityPoolWithdrawOperation {}),
+        .LiquidityPoolExchange(bitshares.protocol.LiquidityPoolExchangeOperation {}),
+        .SametFundCreate(bitshares.protocol.SametFundCreateOperation {}),
+        .SametFundDelete(bitshares.protocol.SametFundDeleteOperation {}),
+        .SametFundUpdate(bitshares.protocol.SametFundUpdateOperation {}),
+        .SametFundBorrow(bitshares.protocol.SametFundBorrowOperation {}),
+        .SametFundRepay(bitshares.protocol.SametFundRepayOperation {}),
+        .CreditOfferCreate(bitshares.protocol.CreditOfferCreateOperation {}),
+        .CreditOfferDelete(bitshares.protocol.CreditOfferDeleteOperation {}),
+        .CreditOfferUpdate(bitshares.protocol.CreditOfferUpdateOperation {}),
+        .CreditOfferAccept(bitshares.protocol.CreditOfferAcceptOperation {}),
+        .CreditDealRepay(bitshares.protocol.CreditDealRepayOperation {}),
+        .CreditDealExpired(bitshares.protocol.CreditDealExpiredOperation {}),
+        .LiquidityPoolUpdate(bitshares.protocol.LiquidityPoolUpdateOperation {}),
+        .CreditDealUpdate(bitshares.protocol.CreditDealUpdateOperation {}),
+        .LimitOrderUpdate(bitshares.protocol.LimitOrderUpdateOperation {}),
+    ]
+}
+
+test "wire roundtrip all 78 operations" {
+    let ops = default_ops()
+    assert ops.len() == 78
+    let t: u64 = 0
+    for op in ops {
+        let bytes = bitshares.protocol.pack_operation_bytes(op)
+        let decoded = bitshares.protocol.unpack_operation_bytes(bytes)?
+        assert decoded.tag().to_u64() == t
+        let bytes2 = bitshares.protocol.pack_operation_bytes(decoded)
+        assert bytes2 == bytes
+        t += 1
+    }
+}
+
+test "exact fc bytes for transfer operation" {
+    let op = bitshares.protocol.TransferOperation {}
+    op.fee = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    op.from = bitshares.protocol.account_id(2)
+    op.to = bitshares.protocol.account_id(3)
+    op.amount = bitshares.protocol.Asset.new(500, bitshares.protocol.asset_id(0))
+    let b = bitshares.protocol.pack_operation_bytes(.Transfer(op))
+    assert b.len() == 23
+    assert b[0] == 0
+    assert b[1] == 0xe8 && b[2] == 3
+    for i in 3..9 { assert b[i] == 0 }
+    assert b[9] == 0
+    assert b[10] == 2
+    assert b[11] == 3
+    assert b[12] == 0xf4 && b[13] == 1
+    for i in 14..20 { assert b[i] == 0 }
+    assert b[20] == 0
+    assert b[21] == 0
+    assert b[22] == 0
+    let decoded = bitshares.protocol.unpack_operation_bytes(b)?
+    match decoded {
+        .Transfer(o) => {
+            assert o.from.instance() == 2
+            assert o.to.instance() == 3
+            assert o.amount.amount == 500
+            assert o.fee.amount == 1000
+        },
+        _ => assert false,
+    }
+}
+
+test "special extension fields encode as fc extension indices" {
+    let au = bitshares.protocol.AssetUpdateOperation {}
+    au.new_precision = .Some(4)
+    au.skip_core_exchange_rate = .Some(true)
+    let b = bitshares.protocol.pack_operation_bytes(.AssetUpdate(au))
+    let n = b.len()
+    assert b[n - 5] == 2
+    assert b[n - 4] == 0
+    assert b[n - 3] == 4
+    assert b[n - 2] == 1
+    assert b[n - 1] == 1
+    let acf = bitshares.protocol.AssetClaimFeesOperation {}
+    acf.claim_from_asset_id = .Some(bitshares.protocol.asset_id(7))
+    let b2 = bitshares.protocol.pack_operation_bytes(.AssetClaimFees(acf))
+    let n2 = b2.len()
+    assert b2[n2 - 3] == 1 && b2[n2 - 2] == 0 && b2[n2 - 1] == 7
+    let ac = bitshares.protocol.AccountCreateOperation {}
+    ac.owner_special_authority = .Some(.TopHolders(bitshares.protocol.TopHoldersSpecialAuthority {
+        asset: bitshares.protocol.asset_id(5), num_top_holders: 3,
+    }))
+    let b3 = bitshares.protocol.pack_operation_bytes(.AccountCreate(ac))
+    let n3 = b3.len()
+    assert b3[n3 - 5] == 1 && b3[n3 - 4] == 1 && b3[n3 - 3] == 1 && b3[n3 - 2] == 5 && b3[n3 - 1] == 3
+    let htlc = bitshares.protocol.HtlcCreateOperation {}
+    let memo = bitshares.protocol.MemoData {}
+    memo.from = bitshares.protocol.PublicKey {}
+    memo.to = bitshares.protocol.PublicKey {}
+    memo.nonce = 9
+    let msg: Vec<u8> = [104, 105]
+    memo.message = msg
+    htlc.memo = .Some(memo)
+    let b4 = bitshares.protocol.pack_operation_bytes(.HtlcCreate(htlc))
+    let n4 = b4.len()
+    assert b4[n4 - 11] == 9
+    assert b4[n4 - 3] == 2 && b4[n4 - 2] == 104 && b4[n4 - 1] == 105
+    let decoded = bitshares.protocol.unpack_operation_bytes(b4)?
+    match decoded {
+        .HtlcCreate(o) => match o.memo {
+            .Some(m) => { assert m.nonce == 9; assert m.message.len() == 2; assert m.message[1] == 105 },
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "flat_map ordering and option wire encoding" {
+    let op = bitshares.protocol.CreditOfferCreateOperation {}
+    let coll: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.Price)> = []
+    coll.push((bitshares.protocol.asset_id(5), bitshares.protocol.Price.unit_price(bitshares.protocol.asset_id(0))))
+    coll.push((bitshares.protocol.asset_id(2), bitshares.protocol.Price.unit_price(bitshares.protocol.asset_id(0))))
+    op.acceptable_collateral = coll
+    let bor: Vec<(bitshares.protocol.ObjectId, i64)> = []
+    bor.push((bitshares.protocol.account_id(9), 100))
+    bor.push((bitshares.protocol.account_id(4), 200))
+    op.acceptable_borrowers = bor
+    let bytes = bitshares.protocol.pack_operation_bytes(.CreditOfferCreate(op))
+    let decoded = bitshares.protocol.unpack_operation_bytes(bytes)?
+    match decoded {
+        .CreditOfferCreate(o) => {
+            assert o.acceptable_collateral.len() == 2
+            assert o.acceptable_collateral[0].0.instance() == 2
+            assert o.acceptable_borrowers[0].0.instance() == 4
+            assert o.acceptable_borrowers[0].1 == 200
+        },
+        _ => assert false,
+    }
+    let bytes2 = bitshares.protocol.pack_operation_bytes(decoded)
+    assert bytes2 == bytes
+}
+
+test "currencies, authority and restriction codecs roundtrip" {
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 2
+    auth.account_auths.insert(bitshares.protocol.account_id(3), 1)
+    auth.key_auths.insert(bitshares.protocol.PublicKey { bytes: [2; 33] }, 1)
+    auth.key_auths.insert(bitshares.protocol.PublicKey { bytes: [1; 33] }, 1)
+    let ac = bitshares.protocol.AccountCreateOperation {}
+    ac.owner = auth.clone()
+    ac.active = auth.clone()
+    let b = bitshares.protocol.pack_operation_bytes(.AccountCreate(ac))
+    let d = bitshares.protocol.unpack_operation_bytes(b)?
+    assert bitshares.protocol.pack_operation_bytes(d) == b
+    let restr = bitshares.protocol.Restriction {}
+    restr.member_index = 3
+    restr.restriction_type = bitshares.protocol.FUNC_VARIANT_ASSERT
+    let inner: Vec<bitshares.protocol.Restriction> = []
+    let r2 = bitshares.protocol.Restriction {}
+    r2.member_index = 1
+    r2.restriction_type = bitshares.protocol.FUNC_IN
+    let ids: Vec<bitshares.protocol.ObjectId> = [bitshares.protocol.account_id(4), bitshares.protocol.account_id(2)]
+    r2.argument = .AccountIdSet(ids)
+    inner.push(r2)
+    restr.argument = .VariantAssert { tag: 7, restrictions: inner }
+    let ca = bitshares.protocol.CustomAuthorityCreateOperation {}
+    ca.restrictions = [restr]
+    let cb = bitshares.protocol.pack_operation_bytes(.CustomAuthorityCreate(ca))
+    let cd = bitshares.protocol.unpack_operation_bytes(cb)?
+    assert bitshares.protocol.pack_operation_bytes(cd) == cb
+}
+
+test "fee schedule and chain parameters codec" {
+    let cp = bitshares.protocol.ChainParameters {}
+    cp.current_fees = bitshares.protocol.FeeSchedule.get_default()
+    cp.extensions.market_fee_network_percent = .Some(25)
+    cp.extensions.updatable_htlc_options = .Some(bitshares.protocol.HtlcOptions { max_timeout_secs: 100, max_preimage_size: 200 })
+    let w = bitshares.protocol.Writer.new()
+    w.write_chain_parameters(cp)
+    let bytes = w.finish()
+    let r = bitshares.protocol.Reader.new(bytes)
+    let cp2 = r.read_chain_parameters()?
+    assert cp2.current_fees.parameters.len() == 78
+    assert cp2.extensions.market_fee_network_percent is .Some(25)
+    match cp2.extensions.updatable_htlc_options {
+        .Some(h) => { assert h.max_timeout_secs == 100; assert h.max_preimage_size == 200 },
+        .None => assert false,
+    }
+    let w2 = bitshares.protocol.Writer.new()
+    w2.write_chain_parameters(cp2)
+    assert w2.finish() == bytes
+}
+
+test "transaction signing digest and serialization" {
+    let t = bitshares.protocol.Transaction {}
+    t.ref_block_num = 12
+    t.ref_block_prefix = 0x12345678
+    t.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let op = bitshares.protocol.TransferOperation {}
+    op.fee = bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(0))
+    op.from = bitshares.protocol.account_id(1)
+    op.to = bitshares.protocol.account_id(2)
+    op.amount = bitshares.protocol.Asset.new(20, bitshares.protocol.asset_id(0))
+    t.operations.push(.Transfer(op))
+    let bytes = bitshares.protocol.pack_transaction_bytes(t)
+    let t2 = bitshares.protocol.unpack_transaction_bytes(bytes)?
+    assert bitshares.protocol.pack_transaction_bytes(t2) == bytes
+    assert t.get_packed_size() == bytes.len()
+    let digest = std.crypto.sha256(bytes.view_of())
+    let td = bitshares.protocol.Transaction.digest(t)
+    assert td.bytes == digest
+    let id = bitshares.protocol.Transaction.id(t)
+    for i in 0..20 { assert id.bytes[i] == digest[i] }
+    let chain = bitshares.protocol.Sha256 {}
+    let sigd = bitshares.protocol.Transaction.sig_digest(t, chain)
+    let expected: Vec<u8> = []
+    for b in chain.bytes { expected.push(b) }
+    for b in bytes { expected.push(b) }
+    assert sigd.bytes == std.crypto.sha256(expected.view_of())
+    let st = bitshares.protocol.SignedTransaction {}
+    st.transaction = t
+    let sk = bitshares.protocol.PrivateKey {}
+    sk.bytes[31] = 1
+    let sig = st.sign(sk, chain)
+    assert sig.bytes[0] >= 31 && sig.bytes[0] <= 34
+    let sb = bitshares.protocol.pack_signed_transaction_bytes(st)
+    let st2 = bitshares.protocol.unpack_signed_transaction_bytes(sb)?
+    assert st2.signatures.len() == 1
+    assert bitshares.protocol.pack_signed_transaction_bytes(st2) == sb
+}
+
+test "processed transaction operation results codec" {
+    let p = bitshares.protocol.ProcessedTransaction {}
+    let t = bitshares.protocol.Transaction {}
+    t.operations.push(.Transfer(bitshares.protocol.TransferOperation {}))
+    p.transaction = t
+    p.operation_results.push(.VoidResult)
+    p.operation_results.push(.ObjectId(bitshares.protocol.ObjectId { number: 0x010203 }))
+    p.operation_results.push(.AssetResult(bitshares.protocol.Asset.new(5, bitshares.protocol.asset_id(0))))
+    let g = bitshares.protocol.GenericObjectResult {}
+    g.new_objects.push(bitshares.protocol.ObjectId { number: 9 })
+    p.operation_results.push(.GenericResult(g))
+    let e = bitshares.protocol.GenericExchangeResult {}
+    e.paid.push(bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)))
+    p.operation_results.push(.ExchangeResult(e))
+    let x = bitshares.protocol.ExtendableOperationResult {}
+    let imp: Vec<bitshares.protocol.ObjectId> = [bitshares.protocol.account_id(1)]
+    x.impacted_accounts = .Some(imp)
+    p.operation_results.push(.ExtendableResult(x))
+    let bytes = bitshares.protocol.pack_processed_transaction_bytes(p)
+    let p2 = bitshares.protocol.unpack_processed_transaction_bytes(bytes)?
+    assert p2.operation_results.len() == 6
+    assert bitshares.protocol.pack_processed_transaction_bytes(p2) == bytes
+    let md = bitshares.protocol.ProcessedTransaction.merkle_digest(p)
+    assert md.bytes == std.crypto.sha256(bytes.view_of())
+}
+
+test "block header and signed block roundtrip" {
+    let b = bitshares.protocol.SignedBlock {}
+    let h = b.header.header
+    h.previous = bitshares.protocol.Ripemd160 { bytes: [3; 20] }
+    h.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 42 }
+    h.witness = bitshares.protocol.ObjectId { number: (1u64 << 56) | (bitshares.protocol.WITNESS_OBJECT_TYPE.to_u64() << 48) | 1u64 }
+    h.transaction_merkle_root = bitshares.protocol.Ripemd160 { bytes: [4; 20] }
+    b.header.witness_signature = bitshares.protocol.Signature { bytes: [5; 65] }
+    let p = bitshares.protocol.ProcessedTransaction {}
+    let t = bitshares.protocol.Transaction {}
+    t.operations.push(.Transfer(bitshares.protocol.TransferOperation {}))
+    p.transaction = t
+    p.operation_results.push(.VoidResult)
+    b.transactions.push(p)
+    let bytes = bitshares.protocol.pack_signed_block_bytes(b)
+    let b2 = bitshares.protocol.unpack_signed_block_bytes(bytes)?
+    assert b2.transactions.len() == 1
+    assert bitshares.protocol.pack_signed_block_bytes(b2) == bytes
+    assert bitshares.protocol.BlockHeader.num_from_id(h.previous) == 0x03030303
+    let root = bitshares.protocol.SignedBlock.calculate_merkle_root(b)
+    assert root.bytes.len() == 20
+}
+
+
+test "signed block header sign and validate signee" {
+    let h = bitshares.protocol.SignedBlockHeader {}
+    h.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 12345 }
+    h.header.previous = bitshares.protocol.Ripemd160 { bytes: [1; 20] }
+    let sk = bitshares.protocol.PrivateKey {}
+    sk.bytes[31] = 1
+    let pk = match bitshares.protocol.secp256k1_public_key(sk.bytes) { .Some(k) => k, .None => bitshares.protocol.PublicKey {} }
+    h.sign(sk)
+    assert bitshares.protocol.SignedBlockHeader.validate_signee(h, pk)
+    assert !bitshares.protocol.SignedBlockHeader.validate_signee(h, bitshares.protocol.PublicKey {})
+    let id = bitshares.protocol.SignedBlockHeader.id(h)
+    let block = bitshares.protocol.SignedBlock {}
+    block.header = h.clone()
+    assert bitshares.protocol.BlockHeader.num_from_id(id) == h.header.block_num()
+}

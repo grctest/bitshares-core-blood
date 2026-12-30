@@ -8,4 +8,66 @@ pub fn encode_header(header: MessageHeader) -> Vec<u8> {
     out
 }
 
+pub fn decode_header(bytes: [u8]) -> MessageHeader fails { std.Malformed } {
+    MessageHeader.from_bytes(bytes)?
+}
+
 pub fn validate_message_size(size: u32) -> bool { size <= MAX_MESSAGE_SIZE }
+
+pub struct StcpSocket {
+    pub local_port: u16 = 0
+    pub remote_address: str = ""
+    pub open: bool = false
+    pub bound: bool = false
+    pub inbound: Vec<u8> = []
+    pub outbound: Vec<u8> = []
+    pub bytes_sent: u64 = 0
+    pub bytes_received: u64 = 0
+    pub connect_count: u64 = 0
+}
+
+pub fn StcpSocket.new() -> StcpSocket { StcpSocket {} }
+pub fn StcpSocket.bind(mut s: StcpSocket, port: u16) { s.local_port = port; s.bound = true; s.open = true }
+pub fn StcpSocket.connect_to(mut s: StcpSocket, address: str) {
+    s.remote_address = address.clone()
+    s.open = true
+    s.connect_count += 1
+}
+pub fn StcpSocket.accept(mut s: StcpSocket) { s.open = true }
+pub fn StcpSocket.close(mut s: StcpSocket) { s.open = false }
+pub fn StcpSocket.is_open(s: StcpSocket) -> bool { s.open }
+
+pub fn StcpSocket.send_raw(mut s: StcpSocket, data: [u8]) -> bool {
+    if !s.open { return false }
+    for b in data { s.outbound.push(b) }
+    s.bytes_sent += data.len()
+    true
+}
+
+pub fn StcpSocket.enqueue_incoming(mut s: StcpSocket, data: [u8]) {
+    for b in data { s.inbound.push(b) }
+    s.bytes_received += data.len()
+}
+
+pub fn StcpSocket.read_raw(mut s: StcpSocket, max_bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = if max_bytes < s.inbound.len() { max_bytes } else { s.inbound.len() }
+    let i: u64 = 0
+    while i < n { out.push(s.inbound[i]); i += 1 }
+    let rest: Vec<u8> = []
+    let j: u64 = n
+    while j < s.inbound.len() { rest.push(s.inbound[j]); j += 1 }
+    s.inbound = rest
+    out
+}
+
+pub fn StcpSocket.drain_outbound(mut s: StcpSocket) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in s.outbound { out.push(b) }
+    s.outbound.clear()
+    out
+}
+
+pub fn StcpSocket.send_message(mut s: StcpSocket, m: Message) -> bool {
+    s.send_raw(m.to_bytes().view_of())
+}

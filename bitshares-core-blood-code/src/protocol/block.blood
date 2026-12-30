@@ -9,11 +9,11 @@ pub struct BlockHeader {
 }
 
 pub fn BlockHeader.num_from_id(id: Ripemd160) -> u32 {
-    // First four bytes of the block id are the block number, little-endian in Graphene.
-    id.bytes[0].to_u32()
-        | (id.bytes[1].to_u32() << 8)
-        | (id.bytes[2].to_u32() << 16)
-        | (id.bytes[3].to_u32() << 24)
+    // The first four bytes of a block id store the block number big-endian.
+    (id.bytes[0].to_u32() << 24)
+        | (id.bytes[1].to_u32() << 16)
+        | (id.bytes[2].to_u32() << 8)
+        | id.bytes[3].to_u32()
 }
 
 pub fn BlockHeader.block_num(h: BlockHeader) -> u32 {
@@ -21,18 +21,8 @@ pub fn BlockHeader.block_num(h: BlockHeader) -> u32 {
 }
 
 pub fn BlockHeader.digest(h: BlockHeader) -> Sha256 {
-    // Deterministic digest over the header fields using SHA-256 when available, else BLAKE3.
-    let bytes: Vec<u8> = []
-    for b in h.previous.bytes { bytes.push(b) }
-    let t = h.timestamp.sec_since_epoch
-    bytes.push((t & 0xff).to_u8())
-    bytes.push(((t >> 8) & 0xff).to_u8())
-    bytes.push(((t >> 16) & 0xff).to_u8())
-    bytes.push(((t >> 24) & 0xff).to_u8())
-    let wn = h.witness.number
-    for i in 0..8 { bytes.push(((wn >> (i * 8)) & 0xff).to_u8()) }
-    for b in h.transaction_merkle_root.bytes { bytes.push(b) }
-    Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+    let bytes = pack_block_header_bytes(h)
+    Sha256 { bytes: std.crypto.sha256(bytes.view_of()) }
 }
 
 pub struct SignedBlockHeader {
@@ -41,9 +31,15 @@ pub struct SignedBlockHeader {
 }
 
 pub fn SignedBlockHeader.id(h: SignedBlockHeader) -> Ripemd160 {
-    let d = BlockHeader.digest(h.header)
+    let bytes = pack_signed_block_header_bytes(h)
+    let d = sha224(bytes.view_of())
     let out = Ripemd160 { bytes: [0; 20] }
-    for i in 0..20 { out.bytes[i] = d.bytes[i] }
+    let bn = BlockHeader.block_num(h.header)
+    out.bytes[0] = ((bn >> 24) & 0xff).to_u8()
+    out.bytes[1] = ((bn >> 16) & 0xff).to_u8()
+    out.bytes[2] = ((bn >> 8) & 0xff).to_u8()
+    out.bytes[3] = (bn & 0xff).to_u8()
+    for i in 4..20 { out.bytes[i] = d[i] }
     out
 }
 
@@ -54,14 +50,48 @@ pub struct SignedBlock {
 
 pub fn SignedBlock.calculate_merkle_root(b: SignedBlock) -> Ripemd160 {
     if b.transactions.len() == 0 { return Ripemd160 {} }
-    let root = Ripemd160 {}
-    // Fold transaction ids with BLAKE3 for a deterministic merkle root.
-    let acc: Vec<u8> = []
+    let ids: Vec<[u8; 32]> = []
     for tx in b.transactions {
-        let d = Transaction.digest(tx.transaction)
-        for x in d.bytes { acc.push(x) }
+        let d = ProcessedTransaction.merkle_digest(tx)
+        ids.push(d.bytes)
     }
-    let h = std.hash.blake3(acc.view_of())
-    for i in 0..20 { root.bytes[i] = h[i] }
-    root
+    let current: u64 = ids.len()
+    while current > 1 {
+        let next: Vec<[u8; 32]> = []
+        let i: u64 = 0
+        while i + 1 < current {
+            let pair: Vec<u8> = []
+            for x in ids[i] { pair.push(x) }
+            for x in ids[i + 1] { pair.push(x) }
+            next.push(std.crypto.sha256(pair.view_of()))
+            i += 2
+        }
+        if i < current { next.push(ids[i]) }
+        ids = next
+        current = ids.len()
+    }
+    let d = ids[0]
+    Ripemd160 { bytes: ripemd160(d) }
+}
+
+
+pub fn SignedBlockHeader.sign(mut h: SignedBlockHeader, signer: PrivateKey) {
+    let d = BlockHeader.digest(h.header)
+    match secp256k1_sign_digest(signer.bytes, d.bytes) {
+        .Some(sig) => h.witness_signature = sig,
+        .None => (),
+    }
+}
+
+pub fn SignedBlockHeader.signee(h: SignedBlockHeader) -> Option<PublicKey> {
+    if !secp256k1_signature_is_canonical(h.witness_signature) { return .None }
+    let d = BlockHeader.digest(h.header)
+    secp256k1_recover(d.bytes, h.witness_signature)
+}
+
+pub fn SignedBlockHeader.validate_signee(h: SignedBlockHeader, expected_signee: PublicKey) -> bool {
+    match SignedBlockHeader.signee(h) {
+        .Some(k) => k == expected_signee,
+        .None => false,
+    }
 }

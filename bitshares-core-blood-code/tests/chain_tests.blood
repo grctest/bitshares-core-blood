@@ -291,3 +291,275 @@ test "credit offer accept and repay" {
     assert db.credit_deals.len() == 0
     assert db.get_balance(borrower, collateral).amount == 500_000
 }
+
+test "limit orders match fully at maker price" {
+    let db = bitshares.chain.Database.new()
+    let seller0 = bitshares.protocol.account_id(0)
+    let seller1 = bitshares.protocol.account_id(1)
+    let usd = create_asset(mut db, seller0, "USD", 1_000_000_000)?
+    fund(mut db, seller0, 1_000_000)?
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = seller0
+    issue.asset_to_issue = bitshares.protocol.Asset.new(200_000, usd)
+    issue.issue_to_account = seller1
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    let ask = bitshares.protocol.LimitOrderCreateOperation {}
+    ask.seller = seller0
+    ask.amount_to_sell = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    ask.min_to_receive = bitshares.protocol.Asset.new(200_000, usd)
+    let _ = db.apply_operation(.LimitOrderCreate(ask))?
+    assert db.limit_orders.len() == 1
+    let bid = bitshares.protocol.LimitOrderCreateOperation {}
+    bid.seller = seller1
+    bid.amount_to_sell = bitshares.protocol.Asset.new(200_000, usd)
+    bid.min_to_receive = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderCreate(bid))?
+    assert db.limit_orders.len() == 0
+    assert db.get_balance(seller0, usd).amount == 200_000
+    assert db.get_balance(seller1, bitshares.protocol.asset_id(0)).amount == 100_000
+    let fills = db.operation_history.keys()
+    let fill_count: u64 = 0
+    for id in fills {
+        let oh = db.operation_history.lookup(id) ?? bitshares.chain.OperationHistoryObject {}
+        if oh.is_virtual { fill_count += 1 }
+    }
+    assert fill_count == 2
+}
+
+test "limit order partial fill updates remaining escrow" {
+    let db = bitshares.chain.Database.new()
+    let seller0 = bitshares.protocol.account_id(0)
+    let seller1 = bitshares.protocol.account_id(1)
+    let usd = create_asset(mut db, seller0, "USD", 1_000_000_000)?
+    fund(mut db, seller0, 1_000_000)?
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = seller0
+    issue.asset_to_issue = bitshares.protocol.Asset.new(100_000, usd)
+    issue.issue_to_account = seller1
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    let ask = bitshares.protocol.LimitOrderCreateOperation {}
+    ask.seller = seller0
+    ask.amount_to_sell = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    ask.min_to_receive = bitshares.protocol.Asset.new(200_000, usd)
+    let _ = db.apply_operation(.LimitOrderCreate(ask))?
+    let bid = bitshares.protocol.LimitOrderCreateOperation {}
+    bid.seller = seller1
+    bid.amount_to_sell = bitshares.protocol.Asset.new(100_000, usd)
+    bid.min_to_receive = bitshares.protocol.Asset.new(40_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderCreate(bid))?
+    assert db.limit_orders.len() == 1
+    let remaining_id = db.limit_orders.keys()[0]
+    let remaining = db.limit_orders.lookup(remaining_id) ?? bitshares.chain.LimitOrderObject {}
+    assert remaining.for_sale == 50_000
+    assert db.get_balance(seller0, usd).amount == 100_000
+    assert db.get_balance(seller1, bitshares.protocol.asset_id(0)).amount == 50_000
+}
+
+test "fill or kill limit order rejects unfilled remainder" {
+    let db = bitshares.chain.Database.new()
+    let seller = bitshares.protocol.account_id(0)
+    let usd = create_asset(mut db, seller, "USD", 1_000_000_000)?
+    fund(mut db, seller, 1_000_000)?
+    let ask = bitshares.protocol.LimitOrderCreateOperation {}
+    ask.seller = seller
+    ask.amount_to_sell = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    ask.min_to_receive = bitshares.protocol.Asset.new(200_000, usd)
+    ask.fill_or_kill = true
+    let rejected = try {
+        let _ = db.apply_operation(.LimitOrderCreate(ask))?
+        false
+    } catch {
+        bitshares.chain.ChainError { code: 3050101, .. } => true,
+        _ => false,
+    }
+    assert rejected
+    assert db.limit_orders.len() == 0
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 1_000_000
+}
+
+test "core fee routing distributes via maintenance" {
+    let db = bitshares.chain.Database.new()
+    let sender = bitshares.protocol.account_id(0)
+    fund(mut db, sender, 1_000_000)?
+    let before_fees = db.require_dynamic(bitshares.protocol.asset_id(0))?.accumulated_fees
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = sender
+    tr.to = bitshares.protocol.account_id(1)
+    tr.amount = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    tr.fee = bitshares.protocol.Asset.new(10_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.Transfer(tr))?
+    assert db.get_balance(sender, bitshares.protocol.asset_id(0)).amount == 989_000
+    // Fee waits in account statistics until maintenance processes it.
+    assert db.require_dynamic(bitshares.protocol.asset_id(0))?.accumulated_fees == before_fees
+    let sender_acct = db.accounts.lookup(sender) ?? bitshares.chain.AccountObject {}
+    let stats_id = sender_acct.statistics
+    let stat = db.account_stats.lookup(stats_id) ?? bitshares.chain.AccountStatisticsObject {}
+    assert stat.pending_vested_fees == 10_000
+    db.process_maintenance()?
+    let after_fees = db.require_dynamic(bitshares.protocol.asset_id(0))?.accumulated_fees
+    assert after_fees == before_fees + 2_000
+    let stat2 = db.account_stats.lookup(stats_id) ?? bitshares.chain.AccountStatisticsObject {}
+    assert stat2.pending_vested_fees == 0
+}
+
+test "margin call matches limit order and refunds leftover collateral" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let issuer = bitshares.protocol.account_id(0)
+    let borrower1 = bitshares.protocol.account_id(1)
+    let borrower2 = bitshares.protocol.account_id(2)
+    fund(mut db, borrower1, 1_000_000)?
+    fund(mut db, borrower2, 1_000_000)?
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.issuer_permissions = bitshares.protocol.DEFAULT_UIA_ASSET_ISSUER_PERMISSION
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let bo = bitshares.protocol.BitassetOptions {}
+    bo.short_backing_asset = bitshares.protocol.asset_id(0)
+    bo.maximum_force_settlement_volume = 10000
+    let create = bitshares.protocol.AssetCreateOperation {}
+    create.issuer = issuer
+    create.symbol = "MIA".clone()
+    create.precision = 5
+    create.common_options = common
+    create.bitasset_opts = .Some(bo)
+    let cres = db.apply_operation(.AssetCreate(create))?
+    let mia = match cres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    // Initial feed: 4 MIA = 1 CORE (0.25 CORE per MIA).
+    let feed = bitshares.protocol.AssetPublishFeedOperation {}
+    feed.publisher = issuer
+    feed.asset_id = mia
+    feed.feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(4, mia),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1500,
+    }
+    let _ = db.apply_operation(.AssetPublishFeed(feed))?
+    // Both borrowers short 100 MIA with 100 CORE collateral (CR = 1.0).
+    let co1 = bitshares.protocol.CallOrderUpdateOperation {}
+    co1.funding_account = borrower1
+    co1.delta_collateral = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    co1.delta_debt = bitshares.protocol.Asset.new(100_000, mia)
+    let _ = db.apply_operation(.CallOrderUpdate(co1))?
+    let co2 = bitshares.protocol.CallOrderUpdateOperation {}
+    co2.funding_account = borrower2
+    co2.delta_collateral = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    co2.delta_debt = bitshares.protocol.Asset.new(100_000, mia)
+    let _ = db.apply_operation(.CallOrderUpdate(co2))?
+    assert db.call_orders.len() == 2
+    assert db.require_dynamic(mia)?.current_supply == 200_000
+    // Raise price to 5 MIA = 3 CORE (0.6 CORE per MIA) => required CR 1.05 > 1.0.
+    let feed2 = bitshares.protocol.AssetPublishFeedOperation {}
+    feed2.publisher = issuer
+    feed2.asset_id = mia
+    feed2.feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(5, mia),
+            quote: bitshares.protocol.Asset.new(3, bitshares.protocol.asset_id(0)),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1500,
+    }
+    let _ = db.apply_operation(.AssetPublishFeed(feed2))?
+    // borrower2 places a sell order for its 100 MIA at 0.6 CORE per MIA, triggering the margin call.
+    let lim = bitshares.protocol.LimitOrderCreateOperation {}
+    lim.seller = borrower2
+    lim.amount_to_sell = bitshares.protocol.Asset.new(100_000, mia)
+    lim.min_to_receive = bitshares.protocol.Asset.new(60_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderCreate(lim))?
+    assert db.limit_orders.len() == 0
+    assert db.call_orders.len() == 1
+    // Borrower1's call order was closed; 10 CORE leftover refunded (100-90 paid out).
+    assert db.get_balance(borrower1, bitshares.protocol.asset_id(0)).amount == 910_000
+    // Borrower2 sold 100 MIA and received 60 CORE.
+    assert db.get_balance(borrower2, bitshares.protocol.asset_id(0)).amount == 960_000
+    assert db.require_dynamic(mia)?.current_supply == 100_000
+    assert db.require_dynamic(mia)?.accumulated_collateral_fees > 0
+    let calls = db.call_orders.keys()
+    for cid in calls {
+        let call = db.call_orders.lookup(cid) ?? bitshares.chain.CallOrderObject {}
+        assert call.borrower != borrower1
+    }
+}
+
+test "force settlement exchanges debt for collateral at feed price" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let issuer = bitshares.protocol.account_id(0)
+    let borrower = bitshares.protocol.account_id(1)
+    let settler = bitshares.protocol.account_id(2)
+    fund(mut db, borrower, 1_000_000)?
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.issuer_permissions = bitshares.protocol.DEFAULT_UIA_ASSET_ISSUER_PERMISSION
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let bo = bitshares.protocol.BitassetOptions {}
+    bo.short_backing_asset = bitshares.protocol.asset_id(0)
+    bo.force_settlement_delay_sec = 0
+    bo.maximum_force_settlement_volume = 10000
+    let create = bitshares.protocol.AssetCreateOperation {}
+    create.issuer = issuer
+    create.symbol = "MIA".clone()
+    create.precision = 5
+    create.common_options = common
+    create.bitasset_opts = .Some(bo)
+    let cres = db.apply_operation(.AssetCreate(create))?
+    let mia = match cres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let feed = bitshares.protocol.AssetPublishFeedOperation {}
+    feed.publisher = issuer
+    feed.asset_id = mia
+    feed.feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(4, mia),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1500,
+    }
+    let _ = db.apply_operation(.AssetPublishFeed(feed))?
+    let co = bitshares.protocol.CallOrderUpdateOperation {}
+    co.funding_account = borrower
+    co.delta_collateral = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    co.delta_debt = bitshares.protocol.Asset.new(100_000, mia)
+    let _ = db.apply_operation(.CallOrderUpdate(co))?
+    // Give the settler some MIA by borrowing separately? borrower transfers MIA to settler.
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = borrower
+    tr.to = settler
+    tr.amount = bitshares.protocol.Asset.new(50_000, mia)
+    let _ = db.apply_operation(.Transfer(tr))?
+    let settle = bitshares.protocol.AssetSettleOperation {}
+    settle.account = settler
+    settle.amount = bitshares.protocol.Asset.new(50_000, mia)
+    let _ = db.apply_operation(.AssetSettle(settle))?
+    assert db.force_settlements.len() == 1
+    db.process_maintenance()?
+    assert db.force_settlements.len() == 0
+    let call_id = db.call_orders.keys()[0]
+    let call = db.call_orders.lookup(call_id) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 50_000
+    assert call.collateral == 100_000 - 12_500
+    assert db.get_balance(settler, bitshares.protocol.asset_id(0)).amount == 12_500
+    assert db.require_dynamic(mia)?.current_supply == 50_000
+}

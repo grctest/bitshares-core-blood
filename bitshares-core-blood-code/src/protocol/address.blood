@@ -305,3 +305,17 @@ test "address encoding checksum and validation" {
     assert Address.is_valid_string(bad_prefix, "OTHER")
     assert !Address.is_valid_string(bad_prefix, GRAPHENE_ADDRESS_PREFIX)
 }
+
+/// Returns true when `addr` matches any of the address derivations of `key`
+/// used by legacy Graphene address authorities.
+pub fn public_key_matches_address(key: PublicKey, addr: Address) -> bool {
+    if Address.from_public_key(key) == addr { return true }
+    let c56 = PtsAddress.from_public_key(key, true, 56)
+    if Address.from_pts_address(c56) == addr { return true }
+    let u56 = PtsAddress.from_public_key(key, false, 56)
+    if Address.from_pts_address(u56) == addr { return true }
+    let c0 = PtsAddress.from_public_key(key, true, 0)
+    if Address.from_pts_address(c0) == addr { return true }
+    let u0 = PtsAddress.from_public_key(key, false, 0)
+    Address.from_pts_address(u0) == addr
+}

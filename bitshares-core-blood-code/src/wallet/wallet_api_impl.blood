@@ -32,13 +32,19 @@ pub fn derive_private_key(prefix_string: str, sequence_number: u32) -> bitshares
 }
 
 pub fn private_key_to_public_key(key: bitshares.protocol.PrivateKey) -> bitshares.protocol.PublicKey {
-    let material = std.bytes.of_str("pub:")
-    for b in key.bytes { material.push(b) }
-    let digest = std.hash.blake3(material.view_of())
-    let pubkey = bitshares.protocol.PublicKey {}
-    pubkey.bytes[0] = 2
-    for i in 0..32 { pubkey.bytes[i + 1] = digest[i] }
-    pubkey
+    let real = bitshares.protocol.secp256k1_public_key(key.bytes)
+    match real {
+        .Some(pk) => pk,
+        .None => {
+            let material = std.bytes.of_str("pub:")
+            for b in key.bytes { material.push(b) }
+            let digest = std.hash.blake3(material.view_of())
+            let pubkey = bitshares.protocol.PublicKey {}
+            pubkey.bytes[0] = 2
+            for i in 0..32 { pubkey.bytes[i + 1] = digest[i] }
+            pubkey
+        },
+    }
 }
 
 pub fn suggest_brain_key(counter: u64) -> BrainKeyInfo {
@@ -93,6 +99,7 @@ pub struct WalletApiImpl {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
     pub builder_transactions: Vec<bitshares.protocol.Transaction> = []
     pub prototype_ops: Map<str, u8> = Map.new()
+    pub wallet_filename: str = "wallet.json"
 }
 
 pub fn WalletApiImpl.new(db: bitshares.chain.Database) -> WalletApiImpl {

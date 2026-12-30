@@ -2,7 +2,8 @@
 namespace bitshares.wallet
 
 pub fn WalletApi.get_market_history(api: WalletApi, symbol: str, symbol2: str, bucket: u32, start: bitshares.protocol.TimePointSec, end: bitshares.protocol.TimePointSec) -> Vec<bitshares.market_history.BucketObject> {
-    []
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    dapi.get_market_history(symbol, symbol2, bucket, start, end)
 }
 
 pub fn WalletApi.get_collateral_bids(api: WalletApi, asset_symbol_or_id: str, limit: u32, start: u32) -> Vec<bitshares.chain.CollateralBidObject> {

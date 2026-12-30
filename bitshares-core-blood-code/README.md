@@ -42,3 +42,19 @@ The test suite exercises consensus arithmetic, protocol validation, ledger
 operations (transfers, account/asset creation, orders, HTLC, liquidity pools,
 SameT funds, credit offers, tickets, custom authorities), wallet transaction
 building, application APIs, networking frames and utility helpers.
+
+## Feature parity checklist
+
+| C++ area | Blood implementation | Verification |
+| --- | --- | --- |
+| protocol types, operations, assets, authority, transaction/block wire | `src/protocol/*.blood` (`wire.blood`, `wire_ops.blood`, `wire_fee.blood`, `wire_tx.blood`, `secp256k1.blood`, `hash.blood`) | `tests/wire_tests.blood` |
+| chain object model and evaluators | `src/chain/*.blood` (account, asset, market, governance, modern evaluators, matching, maintenance) | `tests/chain_tests.blood`, `tests/feature_checklist_tests.blood` |
+| database, indexes, undo, fork/block storage | `src/db/object.blood`, `src/chain/database.blood`, `fork_database.blood`, `block_database.blood` | `tests/chain_tests.blood`, `tests/feature_checklist_tests.blood` |
+| application APIs | `src/app/*.blood` (database, history, block, broadcast, node, crypto, asset, orders, custom operations, login) | `tests/app_tests.blood`, `tests/database_api_tests.blood`, `tests/app_api_extra_tests.blood` |
+| wallet APIs | `src/wallet/*.blood` | `tests/wallet_tests.blood`, `tests/wallet_missing_tests.blood` |
+| plugins | `src/plugins/*.blood` (account history, market history, grouped orders, snapshot, witness, delayed node, debug witness, API helper indexes, Elasticsearch, custom operations) | `tests/plugins_tests.blood` |
+| P2P networking | `src/net/*.blood` (message wire framing, core messages, node handshake/inventory/broadcast, peer database, connections) | `tests/net_tests.blood` |
+| utilities | `src/utilities/*.blood` (full 49,744-word list, WIF conversion, string escaping, padding stream, tempdir, Elasticsearch helpers) | `tests/utilities_tests.blood` |
+| programs and egenesis | `src/programs/*.blood`, `src/egenesis/egenesis.blood` | `tests/programs_tests.blood` |
+
+The complete Blood suite runs under the VM engine with `blood test --engine vm .`.

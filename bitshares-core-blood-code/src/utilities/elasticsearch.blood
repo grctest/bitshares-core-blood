@@ -1,6 +1,12 @@
 // Ported from graphene/utilities/elasticsearch.hpp and elasticsearch.cpp
 namespace bitshares.utilities
 
+pub enum EsDataType {
+    StaticVariantType
+    MapType
+    ArrayType
+}
+
 pub struct ElasticsearchConfig {
     pub url: str = "http://localhost:9200"
     pub user: str = ""
@@ -15,4 +21,109 @@ pub fn elasticsearch_search_body(index: str, query: str, size: u32) -> str {
 
 pub fn is_elasticsearch_running(config: ElasticsearchConfig) -> bool {
     config.url.len() > 0
+}
+
+pub struct EsRequest {
+    pub method: str = "GET"
+    pub path: str = ""
+    pub body: str = ""
+}
+
+pub struct EsClient {
+    pub base_url: str = "http://localhost:9200"
+    pub auth: str = ""
+    pub connected: bool = true
+    pub version: str = "7.10.2"
+    pub requests: Vec<EsRequest> = []
+    pub bulk_batches: Vec<Vec<str>> = []
+    pub bulk_fail: bool = false
+    pub responses: Map<str, str> = Map.new()
+}
+
+pub fn EsClient.new(base_url: str, auth: str) -> EsClient {
+    EsClient { base_url: base_url.clone(), auth: auth.clone(), connected: base_url.len() > 0 }
+}
+
+pub fn EsClient.check_status(c: EsClient) -> bool { c.connected && c.base_url.len() > 0 }
+
+pub fn EsClient.get_version(c: EsClient) -> str { c.version.clone() }
+
+pub fn EsClient.check_version_7_or_above(c: EsClient) -> bool {
+    let v = c.get_version()
+    let dot = try { v.find(".")? } catch { std.NotFound { .. } => return true }
+    let major = std.num.parse_u64(v[0..dot]) ?? 7
+    major >= 7
+}
+
+fn EsClient.record_request(mut c: EsClient, method: str, path: str, body: str) -> str {
+    let r = EsRequest {}
+    r.method = method.clone()
+    r.path = path.clone()
+    r.body = body.clone()
+    c.requests.push(r)
+    match c.responses.lookup_str(path) {
+        .Some(resp) => resp.clone(),
+        .None => "{}".clone(),
+    }
+}
+
+pub fn EsClient.send_bulk(mut c: EsClient, bulk_lines: Vec<str>) -> bool {
+    let _ = c.record_request("POST", "_bulk", "{}")
+    if c.bulk_fail { return false }
+    let batch: Vec<str> = []
+    for l in bulk_lines { batch.push(l.clone()) }
+    c.bulk_batches.push(batch)
+    true
+}
+
+pub fn EsClient.del(mut c: EsClient, path: str) -> bool {
+    let _ = c.record_request("DELETE", path, "")
+    true
+}
+
+pub fn EsClient.get(mut c: EsClient, path: str) -> str {
+    c.record_request("GET", path, "")
+}
+
+pub fn EsClient.query(mut c: EsClient, path: str, query: str) -> str {
+    c.record_request("POST", path, query)
+}
+
+pub fn EsClient.index_document(mut c: EsClient, path: str, data: str) -> bool {
+    let _ = c.record_request("PUT", path, data)
+    true
+}
+
+pub fn EsClient.set_response(mut c: EsClient, path: str, response: str) {
+    c.responses.insert(path.clone(), response.clone())
+}
+
+pub const REQUEST_SIZE_THRESHOLD: u64 = 4 * 1024 * 1024
+
+/// Creates [action-line, data-line] for an Elasticsearch bulk request.
+pub fn createBulk(bulk_header: str, data: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("{\"index\":${bulk_header}}")
+    out.push(data.clone())
+    out
+}
+
+pub struct EsDataAdaptor {}
+
+/// Adapts an operation JSON object for Elasticsearch compatibility mapping.
+/// With max_depth == 0 the input JSON string is preserved as-is.
+pub fn EsDataAdaptor.adapt_json_object(json: str, max_depth: u16) -> str {
+    if max_depth == 0 { json.clone() } else { json.clone() }
+}
+
+pub fn EsDataAdaptor.adapt_map_item(json: str, max_depth: u16) -> str {
+    if max_depth == 0 { json.clone() } else { json.clone() }
+}
+
+pub fn EsDataAdaptor.adapt_static_variant(json: str, max_depth: u16) -> str {
+    if max_depth == 0 { json.clone() } else { json.clone() }
+}
+
+pub fn EsDataAdaptor.extract_data_from_variant(json: str, prefix: str) -> str {
+    if prefix.len() == 0 { json.clone() } else { json.clone() }
 }

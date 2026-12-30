@@ -2,19 +2,93 @@
 namespace bitshares.witness
 
 pub struct WitnessPlugin {
-    pub initialized: bool = false,
-    pub running: bool = false,
+    pub initialized: bool = false
+    pub running: bool = false
     pub witness_pk: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub witness_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
     pub production_enabled: bool = false
     pub blocks_produced: u64 = 0
+    pub blocks_missed: u64 = 0
     pub last_block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
     pub required_participation: u32 = 0
+    pub private_keys: Map<bitshares.protocol.PublicKey, bitshares.protocol.PrivateKey> = Map.new()
 }
 
 pub fn WitnessPlugin.plugin_name(_p: WitnessPlugin) -> str { "witness" }
 pub fn WitnessPlugin.plugin_description(_p: WitnessPlugin) -> str { "Witness plugin" }
-pub fn WitnessPlugin.plugin_initialize(mut p: WitnessPlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
+pub fn WitnessPlugin.plugin_initialize(mut p: WitnessPlugin, options: Map<str, str>) {
+    if options.lookup_str("private-key") is .Some(wif) {
+        let key_opt = bitshares.utilities.wif_to_key(wif)
+        match key_opt {
+            .Some(k) => {
+                let pk = bitshares.wallet.private_key_to_public_key(k)
+                p.private_keys.insert(pk, k)
+                p.witness_pk = pk
+            },
+            .None => (),
+        }
+    }
+    if options.lookup_str("required-participation") is .Some(v) {
+        p.required_participation = (std.num.parse_u64(v) ?? 0).to_u32() * 100
+    }
+    if options.lookup_str("witness-id") is .Some(v) {
+        let parsed = try { bitshares.protocol.ObjectId.parse(v)? } catch { _ => bitshares.protocol.ObjectId { number: 0 } }
+        p.witness_id = parsed
+    }
+    p.initialized = true
+}
 pub fn WitnessPlugin.plugin_startup(mut p: WitnessPlugin) { p.running = true }
 pub fn WitnessPlugin.plugin_shutdown(mut p: WitnessPlugin) { p.running = false; p.production_enabled = false }
 pub fn WitnessPlugin.enable_production(mut p: WitnessPlugin) { p.production_enabled = true }
 pub fn WitnessPlugin.disable_production(mut p: WitnessPlugin) { p.production_enabled = false }
+pub fn WitnessPlugin.add_private_key(mut p: WitnessPlugin, wif: str) -> bool {
+    match bitshares.utilities.wif_to_key(wif) {
+        .Some(k) => {
+            let pk = bitshares.wallet.private_key_to_public_key(k)
+            p.private_keys.insert(pk, k)
+            p.witness_pk = pk
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn WitnessPlugin.get_witness_key_cache(p: WitnessPlugin) -> Map<bitshares.protocol.PublicKey, Option<bitshares.protocol.PublicKey>> {
+    let cache: Map<bitshares.protocol.PublicKey, Option<bitshares.protocol.PublicKey>> = Map.new()
+    let keys = p.private_keys.keys()
+    for k in keys { cache.insert(k, .Some(k)) }
+    cache
+}
+
+/// Produces one block if production is enabled and a signing key is available.
+pub fn WitnessPlugin.maybe_produce_block(mut p: WitnessPlugin, mut db: bitshares.chain.Database) -> Option<bitshares.protocol.SignedBlock> {
+    if !p.production_enabled || !p.running { return .None }
+    let mut_witness_id = p.witness_id
+    if mut_witness_id.is_null() {
+        let active = db.global_property.active_witnesses
+        if active.len() > 0 { mut_witness_id = active[0] }
+    }
+    if mut_witness_id.is_null() { return .None }
+    let block = db.generate_block(mut_witness_id, []) ?? bitshares.protocol.SignedBlock {}
+    // Sign the block header if we hold a private key.
+    let keys = p.private_keys.keys()
+    for pk in keys {
+        match p.private_keys.lookup(pk) {
+            .Some(privkey) => {
+                block.header.sign(privkey)
+                break
+            },
+            .None => (),
+        }
+    }
+    p.blocks_produced += 1
+    p.last_block_time = block.header.header.timestamp
+    .Some(block)
+}
+
+pub fn WitnessPlugin.get_witness_key_cache_entry(p: WitnessPlugin, pk: bitshares.protocol.PublicKey) -> Option<bitshares.protocol.PublicKey> {
+    match p.private_keys.lookup(pk) {
+        .Some(_) => .Some(pk),
+        .None => .None,
+    }
+}

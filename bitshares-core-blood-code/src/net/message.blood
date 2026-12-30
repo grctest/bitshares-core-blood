@@ -1,6 +1,7 @@
 // Ported from graphene/net/message.hpp and message.cpp
 namespace bitshares.net
 
+@derive(Copy, Eq)
 pub struct MessageHeader {
     pub size: u32 = 0
     pub msg_type: u32 = 0
@@ -11,11 +12,58 @@ pub struct Message {
     pub data: Vec<u8> = []
 }
 
+pub fn Message.new(msg_type: u32, data: [u8]) -> Message {
+    let m = Message {}
+    m.header.msg_type = msg_type
+    m.header.size = data.len().to_u32()
+    for b in data { m.data.push(b) }
+    m
+}
+
 pub fn Message.id(m: Message) -> ItemHash {
-    let d = std.hash.blake3(m.data.view_of())
-    let h = ItemHash {}
-    for i in 0..20 { h.bytes[i] = d[i] }
-    h
+    let d = bitshares.protocol.ripemd160(m.data.view_of())
+    ItemHash { bytes: d }
 }
 pub fn Message.msg_type(m: Message) -> u32 { m.header.msg_type }
 pub fn Message.size(m: Message) -> u32 { m.header.size }
+
+fn encode_u32_le(v: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u32 { out.push(((v >> (i * 8)) & 0xff).to_u8()) }
+    out
+}
+
+pub fn MessageHeader.to_bytes(h: MessageHeader) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u32 { out.push(((h.size >> (i * 8)) & 0xff).to_u8()) }
+    for i in 0..4u32 { out.push(((h.msg_type >> (i * 8)) & 0xff).to_u8()) }
+    out
+}
+
+pub fn MessageHeader.from_bytes(data: [u8]) -> MessageHeader fails { std.Malformed } {
+    if data.len() < 8 { fail std.Malformed { at: 0 } }
+    let size = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16) | (data[3].to_u32() << 24)
+    let mt = data[4].to_u32() | (data[5].to_u32() << 8) | (data[6].to_u32() << 16) | (data[7].to_u32() << 24)
+    MessageHeader { size: size, msg_type: mt }
+}
+
+pub fn Message.to_bytes(m: Message) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u32 { out.push(((m.header.size >> (i * 8)) & 0xff).to_u8()) }
+    for i in 0..4u32 { out.push(((m.header.msg_type >> (i * 8)) & 0xff).to_u8()) }
+    for b in m.data { out.push(b) }
+    out
+}
+
+pub fn Message.from_bytes(data: [u8]) -> Message fails { std.Malformed } {
+    let h = MessageHeader.from_bytes(data)?
+    if h.size > MAX_MESSAGE_SIZE { fail std.Malformed { at: 0 } }
+    if data.len() < 8 + h.size.to_u64() { fail std.Malformed { at: data.len() } }
+    let payload: Vec<u8> = []
+    let i: u64 = 8
+    while i < 8 + h.size.to_u64() { payload.push(data[i]); i += 1 }
+    Message { header: h, data: payload }
+}
+
+/// Packet frame size for a message (8-byte header + payload).
+pub fn message_wire_size(m: Message) -> u64 { 8 + m.data.len() }

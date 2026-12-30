@@ -1,0 +1,829 @@
+// Remaining database_api methods ported from graphene/app/database_api.cpp
+namespace bitshares.app
+
+fn dapi_asset_id(api: DatabaseApi, s: str) -> bitshares.protocol.ObjectId {
+    let parsed = try { bitshares.protocol.ObjectId.parse(s)? } catch {
+        std.Overflow { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.Malformed { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.NotFound { .. } => bitshares.protocol.ObjectId { number: 0 },
+    }
+    if !parsed.is_null() { return parsed }
+    match bitshares.chain.asset_by_symbol(api.db, s) {
+        .Some(a) => a.id,
+        .None => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+fn dapi_account_id(api: DatabaseApi, s: str) -> bitshares.protocol.ObjectId {
+    let parsed = try { bitshares.protocol.ObjectId.parse(s)? } catch {
+        std.Overflow { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.Malformed { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.NotFound { .. } => bitshares.protocol.ObjectId { number: 0 },
+    }
+    if !parsed.is_null() { return parsed }
+    match bitshares.chain.account_by_name(api.db, s) {
+        .Some(a) => a.id,
+        .None => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+fn dapi_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let alpha: [u8; 16] = b"0123456789abcdef"
+    for b in data {
+        out.push_byte(alpha[(b >> 4).to_u64()])
+        out.push_byte(alpha[(b & 0xf).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn DatabaseApi.get_24_volume(api: DatabaseApi, base: str, quote: str) -> MarketVolume {
+    let t = api.get_ticker(base, quote)
+    let v = MarketVolume {}
+    v.time = t.time
+    if t.base.len() > 0 { v.base = t.base.clone() } else { v.base = base.clone() }
+    if t.quote.len() > 0 { v.quote = t.quote.clone() } else { v.quote = quote.clone() }
+    v.base_volume = t.base_volume.clone()
+    v.quote_volume = t.quote_volume.clone()
+    v
+}
+
+pub fn DatabaseApi.get_account_balances(api: DatabaseApi, account_name_or_id: str, assets: Vec<bitshares.protocol.ObjectId>) -> Vec<bitshares.protocol.Asset> {
+    let out: Vec<bitshares.protocol.Asset> = []
+    let acct = dapi_account_id(api, account_name_or_id)
+    if acct.is_null() { return out }
+    if assets.len() == 0 {
+        let ids = api.db.assets.keys()
+        for aid in ids {
+            let bal = api.db.get_balance(acct, aid)
+            if bal.amount != 0 { out.push(bal) }
+        }
+    } else {
+        for aid in assets { out.push(api.db.get_balance(acct, aid)) }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_account_by_name(api: DatabaseApi, name: str) -> Option<bitshares.chain.AccountObject> {
+    bitshares.chain.account_by_name(api.db, name)
+}
+
+pub fn DatabaseApi.get_account_limit_orders(api: DatabaseApi, account_name_or_id: str, base: str, quote: str, limit: u32, ostart_id: Option<bitshares.protocol.ObjectId>, ostart_price: Option<bitshares.protocol.Price>) -> Vec<bitshares.chain.LimitOrderObject> {
+    let _ = ostart_price
+    let acct = dapi_account_id(api, account_name_or_id)
+    let base_id = dapi_asset_id(api, base)
+    let quote_id = dapi_asset_id(api, quote)
+    let out: Vec<bitshares.chain.LimitOrderObject> = []
+    let ids = api.db.limit_orders.keys()
+    for id in ids {
+        let o = api.db.limit_orders.lookup(id) ?? bitshares.chain.LimitOrderObject {}
+        let side_ok = (o.sell_price.base.asset_id == base_id && o.sell_price.quote.asset_id == quote_id)
+            || (o.sell_price.base.asset_id == quote_id && o.sell_price.quote.asset_id == base_id)
+        if o.seller == acct && side_ok {
+            let start_ok = match ostart_id { .Some(sid) => id <= sid, .None => true }
+            if start_ok {
+                out.push(o)
+                if out.len() >= limit.to_u64() { break }
+            }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_account_references(api: DatabaseApi, account_name_or_id: str) -> Vec<bitshares.protocol.ObjectId> {
+    let target = dapi_account_id(api, account_name_or_id)
+    let out: Vec<bitshares.protocol.ObjectId> = []
+    let ids = api.db.accounts.keys()
+    for id in ids {
+        let a = api.db.accounts.lookup(id) ?? bitshares.chain.AccountObject {}
+        let mut_found = false
+        for k in a.owner.account_auths.keys() { if k == target { mut_found = true } }
+        for k in a.active.account_auths.keys() { if k == target { mut_found = true } }
+        if mut_found { out.push(a.id) }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_all_workers(api: DatabaseApi, is_expired: Option<bool>) -> Vec<bitshares.chain.WorkerObject> {
+    let out: Vec<bitshares.chain.WorkerObject> = []
+    let now = api.db.head_block_time()
+    let ids = api.db.workers.keys()
+    for id in ids {
+        let w = api.db.workers.lookup(id) ?? bitshares.chain.WorkerObject {}
+        match is_expired {
+            .Some(true) => { if now.sec_since_epoch > w.work_end_date.sec_since_epoch { out.push(w) } },
+            .Some(false) => { if now.sec_since_epoch <= w.work_end_date.sec_since_epoch { out.push(w) } },
+            .None => out.push(w),
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_asset_id_from_string(api: DatabaseApi, symbol_or_id: str) -> bitshares.protocol.ObjectId {
+    dapi_asset_id(api, symbol_or_id)
+}
+
+pub fn DatabaseApi.get_assets_by_issuer(api: DatabaseApi, issuer_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<ExtendedAssetObject> {
+    let issuer = dapi_account_id(api, issuer_name_or_id)
+    let out: Vec<ExtendedAssetObject> = []
+    let ids = api.db.assets.keys()
+    for id in ids {
+        let a = api.db.assets.lookup(id) ?? bitshares.chain.AssetObject {}
+        if a.issuer == issuer && id >= start {
+            out.push(ExtendedAssetObject { asset: a })
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_balance_objects(api: DatabaseApi, addrs: Vec<bitshares.protocol.Address>) -> Vec<bitshares.chain.BalanceObject> {
+    let out: Vec<bitshares.chain.BalanceObject> = []
+    let ids = api.db.balance_objects.keys()
+    for id in ids {
+        let b = api.db.balance_objects.lookup(id) ?? bitshares.chain.BalanceObject {}
+        for a in addrs { if a == b.owner { out.push(b.clone()); break } }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_blinded_balances(api: DatabaseApi, commitments: Vec<bitshares.protocol.Commitment>) -> Vec<bitshares.chain.BlindedBalanceObject> {
+    let out: Vec<bitshares.chain.BlindedBalanceObject> = []
+    let ids = api.db.blinded_balances.keys()
+    for id in ids {
+        let b = api.db.blinded_balances.lookup(id) ?? bitshares.chain.BlindedBalanceObject {}
+        for c in commitments { if c == b.commitment { out.push(b.clone()); break } }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_call_orders_by_account(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.CallOrderObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let out: Vec<bitshares.chain.CallOrderObject> = []
+    let ids = api.db.call_orders.keys()
+    for id in ids {
+        let c = api.db.call_orders.lookup(id) ?? bitshares.chain.CallOrderObject {}
+        if c.borrower == acct && id >= start {
+            out.push(c)
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_collateral_bids(api: DatabaseApi, a: str, limit: u32, start: u32) -> Vec<bitshares.chain.CollateralBidObject> {
+    let _ = start
+    let aid = dapi_asset_id(api, a)
+    let out: Vec<bitshares.chain.CollateralBidObject> = []
+    let ids = api.db.collateral_bids.keys()
+    for id in ids {
+        let bid = api.db.collateral_bids.lookup(id) ?? bitshares.chain.CollateralBidObject {}
+        if bid.inv_swan_price.quote.asset_id == aid {
+            out.push(bid)
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_committee_count(api: DatabaseApi) -> u64 { api.db.committee_members.len() }
+
+pub fn DatabaseApi.get_committee_member_by_account(api: DatabaseApi, account_name_or_id: str) -> Option<bitshares.chain.CommitteeMemberObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let ids = api.db.committee_members.keys()
+    for id in ids {
+        let c = api.db.committee_members.lookup(id) ?? bitshares.chain.CommitteeMemberObject {}
+        if c.committee_member_account == acct { return .Some(c) }
+    }
+    .None
+}
+
+pub fn DatabaseApi.get_committee_members(api: DatabaseApi, committee_member_ids: Vec<bitshares.protocol.ObjectId>) -> Vec<Option<bitshares.chain.CommitteeMemberObject>> {
+    let out: Vec<Option<bitshares.chain.CommitteeMemberObject>> = []
+    for id in committee_member_ids { out.push(api.db.committee_members.lookup(id)) }
+    out
+}
+
+fn filter_credit_deals(api: DatabaseApi, field: str, value_num: u64, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditDealObject> {
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.CreditDealObject> = []
+    let ids = api.db.credit_deals.keys()
+    for id in ids {
+        let d = api.db.credit_deals.lookup(id) ?? bitshares.chain.CreditDealObject {}
+        if id >= start {
+            let match_field = if field == "borrower" { d.borrower.number == value_num }
+                else if field == "collateral" { d.collateral_asset.number == value_num }
+                else if field == "debt" { d.debt_asset.number == value_num }
+                else if field == "offer_owner" { d.offer_owner.number == value_num }
+                else { d.offer_id.number == value_num }
+            if match_field {
+                out.push(d)
+                if out.len() >= max.to_u64() { break }
+            }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_credit_deals_by_borrower(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditDealObject> {
+    filter_credit_deals(api, "borrower", dapi_account_id(api, account_name_or_id).number, limit, start_id)
+}
+pub fn DatabaseApi.get_credit_deals_by_collateral_asset(api: DatabaseApi, asset_symbol_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditDealObject> {
+    filter_credit_deals(api, "collateral", dapi_asset_id(api, asset_symbol_or_id).number, limit, start_id)
+}
+pub fn DatabaseApi.get_credit_deals_by_debt_asset(api: DatabaseApi, asset_symbol_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditDealObject> {
+    filter_credit_deals(api, "debt", dapi_asset_id(api, asset_symbol_or_id).number, limit, start_id)
+}
+pub fn DatabaseApi.get_credit_deals_by_offer_id(api: DatabaseApi, offer_id: bitshares.protocol.ObjectId, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditDealObject> {
+    filter_credit_deals(api, "offer_id", offer_id.number, limit, start_id)
+}
+pub fn DatabaseApi.get_credit_deals_by_offer_owner(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditDealObject> {
+    filter_credit_deals(api, "offer_owner", dapi_account_id(api, account_name_or_id).number, limit, start_id)
+}
+
+pub fn DatabaseApi.get_credit_offers_by_asset(api: DatabaseApi, asset_symbol_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditOfferObject> {
+    let aid = dapi_asset_id(api, asset_symbol_or_id)
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.CreditOfferObject> = []
+    let ids = api.db.credit_offers.keys()
+    for id in ids {
+        let o = api.db.credit_offers.lookup(id) ?? bitshares.chain.CreditOfferObject {}
+        if o.asset_type == aid && id >= start {
+            out.push(o)
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_credit_offers_by_owner(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditOfferObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.CreditOfferObject> = []
+    let ids = api.db.credit_offers.keys()
+    for id in ids {
+        let o = api.db.credit_offers.lookup(id) ?? bitshares.chain.CreditOfferObject {}
+        if o.owner_account == acct && id >= start {
+            out.push(o)
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_htlc_by_from(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.HtlcObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let out: Vec<bitshares.chain.HtlcObject> = []
+    let ids = api.db.htlc_objects.keys()
+    for id in ids {
+        let h = api.db.htlc_objects.lookup(id) ?? bitshares.chain.HtlcObject {}
+        if h.transfer.from == acct && id >= start {
+            out.push(h)
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_htlc_by_to(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.HtlcObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let out: Vec<bitshares.chain.HtlcObject> = []
+    let ids = api.db.htlc_objects.keys()
+    for id in ids {
+        let h = api.db.htlc_objects.lookup(id) ?? bitshares.chain.HtlcObject {}
+        if h.transfer.to == acct && id >= start {
+            out.push(h)
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_limit_orders_by_account(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.LimitOrderObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.LimitOrderObject> = []
+    let ids = api.db.limit_orders.keys()
+    for id in ids {
+        let o = api.db.limit_orders.lookup(id) ?? bitshares.chain.LimitOrderObject {}
+        if o.seller == acct && id >= start {
+            out.push(o)
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+fn pool_matches_a(api: DatabaseApi, a: str, b: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>, mode: str) -> Vec<ExtendedLiquidityPoolObject> {
+    let aid = dapi_asset_id(api, a)
+    let bid = dapi_asset_id(api, b)
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<ExtendedLiquidityPoolObject> = []
+    let ids = api.db.liquidity_pools.keys()
+    for id in ids {
+        let p = api.db.liquidity_pools.lookup(id) ?? bitshares.chain.LiquidityPoolObject {}
+        let m = if mode == "a" { p.asset_a == aid }
+            else if mode == "b" { p.asset_b == aid }
+            else if mode == "one" { p.asset_a == aid || p.asset_b == aid }
+            else { (p.asset_a == aid && p.asset_b == bid) || (p.asset_a == bid && p.asset_b == aid) }
+        if m && id >= start {
+            out.push(ExtendedLiquidityPoolObject { pool: p })
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_liquidity_pools_by_asset_a(api: DatabaseApi, asset_symbol_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<ExtendedLiquidityPoolObject> {
+    pool_matches_a(api, asset_symbol_or_id, "", limit, start_id, "a")
+}
+pub fn DatabaseApi.get_liquidity_pools_by_asset_b(api: DatabaseApi, asset_symbol_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<ExtendedLiquidityPoolObject> {
+    pool_matches_a(api, asset_symbol_or_id, "", limit, start_id, "b")
+}
+pub fn DatabaseApi.get_liquidity_pools_by_both_assets(api: DatabaseApi, a: str, b: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<ExtendedLiquidityPoolObject> {
+    pool_matches_a(api, a, b, limit, start_id, "both")
+}
+pub fn DatabaseApi.get_liquidity_pools_by_one_asset(api: DatabaseApi, asset_symbol_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<ExtendedLiquidityPoolObject> {
+    pool_matches_a(api, asset_symbol_or_id, "", limit, start_id, "one")
+}
+pub fn DatabaseApi.get_liquidity_pools_by_owner(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<ExtendedLiquidityPoolObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<ExtendedLiquidityPoolObject> = []
+    let ids = api.db.liquidity_pools.keys()
+    for id in ids {
+        let p = api.db.liquidity_pools.lookup(id) ?? bitshares.chain.LiquidityPoolObject {}
+        let share = api.db.assets.lookup(p.share_asset) ?? bitshares.chain.AssetObject {}
+        if share.issuer == acct && id >= start {
+            out.push(ExtendedLiquidityPoolObject { pool: p })
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+pub fn DatabaseApi.get_liquidity_pools_by_share_asset(api: DatabaseApi, asset_symbols_or_ids: Vec<str>) -> Vec<Option<ExtendedLiquidityPoolObject>> {
+    let out: Vec<Option<ExtendedLiquidityPoolObject>> = []
+    for s in asset_symbols_or_ids {
+        let aid = dapi_asset_id(api, s)
+        let mut_found: Option<ExtendedLiquidityPoolObject> = .None
+        let ids = api.db.liquidity_pools.keys()
+        for id in ids {
+            let p = api.db.liquidity_pools.lookup(id) ?? bitshares.chain.LiquidityPoolObject {}
+            if p.share_asset == aid { mut_found = .Some(ExtendedLiquidityPoolObject { pool: p }) }
+        }
+        out.push(mut_found)
+    }
+    out
+}
+
+pub fn DatabaseApi.get_margin_positions(api: DatabaseApi, account_name_or_id: str) -> Vec<bitshares.chain.CallOrderObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let out: Vec<bitshares.chain.CallOrderObject> = []
+    let ids = api.db.call_orders.keys()
+    for id in ids {
+        let c = api.db.call_orders.lookup(id) ?? bitshares.chain.CallOrderObject {}
+        if c.borrower == acct { out.push(c) }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_named_account_balances(api: DatabaseApi, name: str, assets: Vec<bitshares.protocol.ObjectId>) -> Vec<bitshares.protocol.Asset> {
+    api.get_account_balances(name, assets)
+}
+
+pub fn DatabaseApi.get_order_book(api: DatabaseApi, base: str, quote: str, limit: u32) -> OrderBook {
+    let book = OrderBook { base: base.clone(), quote: quote.clone() }
+    let orders = api.get_limit_orders(base, quote, limit * 2)
+    let base_id = dapi_asset_id(api, base)
+    let quote_id = dapi_asset_id(api, quote)
+    for o in orders {
+        let e = Order {}
+        e.price = bitshares.app.price_to_string(o.sell_price, 5, 5)
+        e.id = o.id
+        e.owner_id = o.seller
+        e.expiration = o.expiration
+        if o.sell_price.base.asset_id == base_id && o.sell_price.quote.asset_id == quote_id {
+            e.base = base.clone()
+            e.quote = quote.clone()
+            book.asks.push(e)
+            if book.asks.len() >= limit.to_u64() { break }
+        } else if o.sell_price.base.asset_id == quote_id && o.sell_price.quote.asset_id == base_id {
+            e.base = quote.clone()
+            e.quote = base.clone()
+            book.bids.push(e)
+            if book.bids.len() >= limit.to_u64() { break }
+        }
+    }
+    book
+}
+
+pub fn DatabaseApi.get_potential_address_signatures(api: DatabaseApi, trx: bitshares.protocol.SignedTransaction) -> Vec<bitshares.protocol.Address> {
+    bitshares.app.potential_address_signatures(api.db, trx)
+}
+
+pub fn DatabaseApi.get_potential_signatures(api: DatabaseApi, trx: bitshares.protocol.SignedTransaction) -> Vec<bitshares.protocol.PublicKey> {
+    bitshares.app.potential_signature_keys(api.db, trx)
+}
+
+pub fn DatabaseApi.get_proposed_transactions(api: DatabaseApi, account_name_or_id: str) -> Vec<bitshares.chain.ProposalObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let out: Vec<bitshares.chain.ProposalObject> = []
+    let ids = api.db.proposals.keys()
+    for id in ids {
+        let p = api.db.proposals.lookup(id) ?? bitshares.chain.ProposalObject {}
+        let mut_match = p.proposer == acct
+        for a in p.required_active_approvals { if a == acct { mut_match = true } }
+        for a in p.required_owner_approvals { if a == acct { mut_match = true } }
+        if mut_match { out.push(p) }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_required_signatures(api: DatabaseApi, trx: bitshares.protocol.SignedTransaction, available_keys: Vec<bitshares.protocol.PublicKey>) -> Vec<bitshares.protocol.PublicKey> {
+    bitshares.app.required_transaction_signatures(api.db, trx, available_keys)
+}
+
+fn samet_by_asset(api: DatabaseApi, asset_symbol_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.SametFundObject> {
+    let aid = dapi_asset_id(api, asset_symbol_or_id)
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.SametFundObject> = []
+    let ids = api.db.samet_funds.keys()
+    for id in ids {
+        let f = api.db.samet_funds.lookup(id) ?? bitshares.chain.SametFundObject {}
+        if f.asset_type == aid && id >= start {
+            out.push(f)
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_samet_funds_by_asset(api: DatabaseApi, asset_symbol_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.SametFundObject> {
+    samet_by_asset(api, asset_symbol_or_id, limit, start_id)
+}
+
+pub fn DatabaseApi.get_samet_funds_by_owner(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.SametFundObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.SametFundObject> = []
+    let ids = api.db.samet_funds.keys()
+    for id in ids {
+        let f = api.db.samet_funds.lookup(id) ?? bitshares.chain.SametFundObject {}
+        if f.owner_account == acct && id >= start {
+            out.push(f)
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_settle_orders_by_account(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.ForceSettlementObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let out: Vec<bitshares.chain.ForceSettlementObject> = []
+    let ids = api.db.force_settlements.keys()
+    for id in ids {
+        let f = api.db.force_settlements.lookup(id) ?? bitshares.chain.ForceSettlementObject {}
+        if f.owner == acct && id >= start {
+            out.push(f)
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_tickets_by_account(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.TicketObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.TicketObject> = []
+    let ids = api.db.tickets.keys()
+    for id in ids {
+        let t = api.db.tickets.lookup(id) ?? bitshares.chain.TicketObject {}
+        if t.account == acct && id >= start {
+            out.push(t)
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_top_markets(api: DatabaseApi, limit: u32) -> Vec<MarketTicker> {
+    let pairs: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.ObjectId)> = []
+    let ids = api.db.operation_history.keys()
+    for id in ids {
+        let oh = api.db.operation_history.lookup(id) ?? bitshares.chain.OperationHistoryObject {}
+        match oh.op {
+            .FillOrder(o) => {
+                let a = if o.pays.asset_id < o.receives.asset_id { o.pays.asset_id } else { o.receives.asset_id }
+                let b = if o.pays.asset_id < o.receives.asset_id { o.receives.asset_id } else { o.pays.asset_id }
+                let found = false
+                for p in pairs { if p.0 == a && p.1 == b { found = true } }
+                if !found { pairs.push((a, b)) }
+            },
+            _ => (),
+        }
+    }
+    let out: Vec<MarketTicker> = []
+    for p in pairs {
+        let a_asset = api.db.assets.lookup(p.0) ?? bitshares.chain.AssetObject {}
+        let b_asset = api.db.assets.lookup(p.1) ?? bitshares.chain.AssetObject {}
+        out.push(api.get_ticker(a_asset.symbol.clone(), b_asset.symbol.clone()))
+        if out.len() >= limit.to_u64() { break }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_trade_history_by_sequence(api: DatabaseApi, base: str, quote: str, start: i64, stop: bitshares.protocol.TimePointSec, limit: u32) -> Vec<MarketTrade> {
+    let aid = resolve_asset_id(api, base)
+    let bid = resolve_asset_id(api, quote)
+    let base_asset = api.db.assets.lookup(aid) ?? bitshares.chain.AssetObject {}
+    let quote_asset = api.db.assets.lookup(bid) ?? bitshares.chain.AssetObject {}
+    let records = bitshares.market_history.collect_market_trades(api.db, aid, bid, bitshares.protocol.TimePointSec {}, stop, 0)
+    let out: Vec<MarketTrade> = []
+    for rec in records {
+        let tr = MarketTrade {}
+        tr.sequence = -rec.sequence
+        if start > 0 && tr.sequence > start { continue }
+        tr.date = rec.time
+        tr.price = bitshares.app.price_to_string_assets(rec.op.fill_price, base_asset, quote_asset)
+        if base_asset.id == rec.op.receives.asset_id {
+            tr.amount = quote_asset.amount_to_string(rec.op.pays.amount)
+            tr.value = base_asset.amount_to_string(rec.op.receives.amount)
+        } else {
+            tr.amount = quote_asset.amount_to_string(rec.op.receives.amount)
+            tr.value = base_asset.amount_to_string(rec.op.pays.amount)
+        }
+        if rec.op.is_maker {
+            tr.side1_account_id = rec.op.account_id
+            if rec.op.receives.asset_id == base_asset.id { tr.trade_type = "sell" } else { tr.trade_type = "buy" }
+        } else {
+            tr.side2_account_id = rec.op.account_id
+        }
+        out.push(tr)
+        if out.len() >= limit.to_u64() { break }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_transaction_hex(api: DatabaseApi, trx: bitshares.protocol.SignedTransaction) -> str {
+    let _ = api
+    let bytes = bitshares.protocol.pack_signed_transaction_bytes(trx)
+    dapi_hex(bytes.view_of())
+}
+
+pub fn DatabaseApi.get_transaction_hex_without_sig(api: DatabaseApi, trx: bitshares.protocol.Transaction) -> str {
+    let _ = api
+    let bytes = bitshares.protocol.pack_transaction_bytes(trx)
+    dapi_hex(bytes.view_of())
+}
+
+pub fn DatabaseApi.get_vested_balances(api: DatabaseApi, objs: Vec<bitshares.protocol.ObjectId>) -> Vec<bitshares.protocol.Asset> {
+    let out: Vec<bitshares.protocol.Asset> = []
+    let now = api.db.head_block_time()
+    for id in objs {
+        match api.db.vesting_balances.lookup(id) {
+            .Some(v) => out.push(v.get_allowed_withdraw(now)),
+            .None => out.push(bitshares.protocol.Asset {}),
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_witness_by_account(api: DatabaseApi, account_name_or_id: str) -> Option<bitshares.chain.WitnessObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let ids = api.db.witnesses.keys()
+    for id in ids {
+        let w = api.db.witnesses.lookup(id) ?? bitshares.chain.WitnessObject {}
+        if w.witness_account == acct { return .Some(w) }
+    }
+    .None
+}
+
+pub fn DatabaseApi.get_witness_count(api: DatabaseApi) -> u64 { api.db.witnesses.len() }
+
+pub fn DatabaseApi.get_witnesses(api: DatabaseApi, witness_ids: Vec<bitshares.protocol.ObjectId>) -> Vec<Option<bitshares.chain.WitnessObject>> {
+    let out: Vec<Option<bitshares.chain.WitnessObject>> = []
+    for id in witness_ids { out.push(api.db.witnesses.lookup(id)) }
+    out
+}
+
+pub fn DatabaseApi.get_worker_count(api: DatabaseApi) -> u64 { api.db.workers.len() }
+
+pub fn DatabaseApi.get_workers_by_account(api: DatabaseApi, account_name_or_id: str) -> Vec<bitshares.chain.WorkerObject> {
+    let acct = dapi_account_id(api, account_name_or_id)
+    let out: Vec<bitshares.chain.WorkerObject> = []
+    let ids = api.db.workers.keys()
+    for id in ids {
+        let w = api.db.workers.lookup(id) ?? bitshares.chain.WorkerObject {}
+        if w.worker_account == acct { out.push(w) }
+    }
+    out
+}
+
+pub fn DatabaseApi.list_credit_deals(api: DatabaseApi, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditDealObject> {
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.CreditDealObject> = []
+    let ids = api.db.credit_deals.keys()
+    for id in ids {
+        if id >= start {
+            out.push(api.db.credit_deals.lookup(id) ?? bitshares.chain.CreditDealObject {})
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.list_credit_offers(api: DatabaseApi, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.CreditOfferObject> {
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.CreditOfferObject> = []
+    let ids = api.db.credit_offers.keys()
+    for id in ids {
+        if id >= start {
+            out.push(api.db.credit_offers.lookup(id) ?? bitshares.chain.CreditOfferObject {})
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.list_liquidity_pools(api: DatabaseApi, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>, with_statistics: Option<bool>) -> Vec<ExtendedLiquidityPoolObject> {
+    let _ = with_statistics
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<ExtendedLiquidityPoolObject> = []
+    let ids = api.db.liquidity_pools.keys()
+    for id in ids {
+        if id >= start {
+            out.push(ExtendedLiquidityPoolObject { pool: api.db.liquidity_pools.lookup(id) ?? bitshares.chain.LiquidityPoolObject {} })
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.list_samet_funds(api: DatabaseApi, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>, start: Option<i64>) -> Vec<bitshares.chain.SametFundObject> {
+    let _ = start
+    let max = limit ?? 100
+    let s = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.SametFundObject> = []
+    let ids = api.db.samet_funds.keys()
+    for id in ids {
+        if id >= s {
+            out.push(api.db.samet_funds.lookup(id) ?? bitshares.chain.SametFundObject {})
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.list_tickets(api: DatabaseApi, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.TicketObject> {
+    let max = limit ?? 100
+    let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
+    let out: Vec<bitshares.chain.TicketObject> = []
+    let ids = api.db.tickets.keys()
+    for id in ids {
+        if id >= start {
+            out.push(api.db.tickets.lookup(id) ?? bitshares.chain.TicketObject {})
+            if out.len() >= max.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.lookup_account_names(api: DatabaseApi, account_names: Vec<str>) -> Vec<Option<bitshares.chain.AccountObject>> {
+    let out: Vec<Option<bitshares.chain.AccountObject>> = []
+    for name in account_names { out.push(bitshares.chain.account_by_name(api.db, name)) }
+    out
+}
+
+pub fn DatabaseApi.lookup_committee_member_accounts(api: DatabaseApi, lower_bound_name: str, limit: u32) -> Map<str, bitshares.protocol.ObjectId> {
+    let result: Map<str, bitshares.protocol.ObjectId> = Map.new()
+    let mut_list: Vec<(str, bitshares.protocol.ObjectId)> = []
+    let ids = api.db.committee_members.keys()
+    for id in ids {
+        let c = api.db.committee_members.lookup(id) ?? bitshares.chain.CommitteeMemberObject {}
+        let name = match api.db.accounts.lookup(c.committee_member_account) {
+            .Some(a) => a.name.clone(),
+            .None => "".clone(),
+        }
+        if name > lower_bound_name { mut_list.push((name, c.id)) }
+    }
+    mut_list.sort_by { a, b => a.0.cmp(b.0) }
+    let count: u32 = 0
+    for pair in mut_list {
+        if count >= limit { break }
+        result.insert(pair.0.clone(), pair.1)
+        count += 1
+    }
+    result
+}
+
+pub fn DatabaseApi.lookup_vote_ids(api: DatabaseApi, votes: Vec<bitshares.protocol.VoteId>) -> Vec<Option<bitshares.protocol.ObjectId>> {
+    let out: Vec<Option<bitshares.protocol.ObjectId>> = []
+    for v in votes {
+        let found: Option<bitshares.protocol.ObjectId> = .None
+        if v.vote_type() == bitshares.protocol.VOTE_TYPE_WITNESS {
+            let ids = api.db.witnesses.keys()
+            for id in ids {
+                let w = api.db.witnesses.lookup(id) ?? bitshares.chain.WitnessObject {}
+                if w.vote_id == v { found = .Some(w.id) }
+            }
+        } else if v.vote_type() == bitshares.protocol.VOTE_TYPE_COMMITTEE {
+            let ids = api.db.committee_members.keys()
+            for id in ids {
+                let c = api.db.committee_members.lookup(id) ?? bitshares.chain.CommitteeMemberObject {}
+                if c.vote_id == v { found = .Some(c.id) }
+            }
+        } else if v.vote_type() == bitshares.protocol.VOTE_TYPE_WORKER {
+            let ids = api.db.workers.keys()
+            for id in ids {
+                let w = api.db.workers.lookup(id) ?? bitshares.chain.WorkerObject {}
+                if w.vote_for == v || w.vote_against == v { found = .Some(w.id) }
+            }
+        }
+        out.push(found)
+    }
+    out
+}
+
+pub fn DatabaseApi.lookup_witness_accounts(api: DatabaseApi, lower_bound_name: str, limit: u32) -> Map<str, bitshares.protocol.ObjectId> {
+    let result: Map<str, bitshares.protocol.ObjectId> = Map.new()
+    let mut_list: Vec<(str, bitshares.protocol.ObjectId)> = []
+    let ids = api.db.witnesses.keys()
+    for id in ids {
+        let w = api.db.witnesses.lookup(id) ?? bitshares.chain.WitnessObject {}
+        let name = match api.db.accounts.lookup(w.witness_account) {
+            .Some(a) => a.name.clone(),
+            .None => "".clone(),
+        }
+        if name > lower_bound_name { mut_list.push((name, w.id)) }
+    }
+    mut_list.sort_by { a, b => a.0.cmp(b.0) }
+    let count: u32 = 0
+    for pair in mut_list {
+        if count >= limit { break }
+        result.insert(pair.0.clone(), pair.1)
+        count += 1
+    }
+    result
+}
+
+pub fn DatabaseApi.set_block_applied_callback(mut api: DatabaseApi, callback: u64) -> () {
+    let _ = callback
+    api.block_applied_events = true
+}
+
+pub fn DatabaseApi.set_pending_transaction_callback(mut api: DatabaseApi, callback: u64) -> () {
+    let _ = callback
+    api.pending_transaction_events = true
+}
+
+pub fn DatabaseApi.set_subscribe_callback(mut api: DatabaseApi, callback: u64, notify_remove_create: bool) -> () {
+    api.subscribed_events = true
+}
+
+pub fn DatabaseApi.subscribe_to_market(mut api: DatabaseApi, callback: u64, a: str, b: str) -> () {
+    let _ = callback
+    api.market_subscriptions.push("${a}/${b}")
+}
+
+pub fn DatabaseApi.unsubscribe_from_market(mut api: DatabaseApi, a: str, b: str) -> () {
+    let key = "${a}/${b}"
+    let kept: Vec<str> = []
+    for s in api.market_subscriptions { if s != key { kept.push(s.clone()) } }
+    api.market_subscriptions = kept
+}
+
+pub fn DatabaseApi.validate_transaction(mut api: DatabaseApi, trx: bitshares.protocol.SignedTransaction) -> bitshares.protocol.ProcessedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.Transaction.validate(trx.transaction)?
+    let processed = bitshares.protocol.ProcessedTransaction {}
+    processed.transaction = trx.transaction.clone()
+    processed.signatures = trx.signatures.clone()
+    let _ = api
+    processed
+}
+
+pub fn DatabaseApi.verify_account_authority(api: DatabaseApi, account_name_or_id: str, signers: Vec<bitshares.protocol.PublicKey>) -> bool {
+    let acct = match api.get_account_by_name(account_name_or_id) {
+        .Some(a) => a,
+        .None => match api.db.accounts.lookup(dapi_account_id(api, account_name_or_id)) {
+            .Some(a) => a,
+            .None => return false,
+        },
+    }
+    bitshares.app.verify_account_authority_db(api.db, acct.id, signers)
+}
+
+pub fn DatabaseApi.verify_authority(api: DatabaseApi, trx: bitshares.protocol.SignedTransaction) -> bool {
+    bitshares.app.verify_signed_transaction(api.db, trx)
+}

@@ -55,6 +55,8 @@ pub struct Database {
     pub undo_db_active_sessions: u32 = 0
     pub last_irreversible_block_num: u32 = 0
     pub checkpoints: Map<u32, bool> = Map.new()
+    pub custom_storage: Map<str, str> = Map.new()
+    pub virtual_op_count: u32 = 0
 }
 
 pub fn Database.new() -> Database {
@@ -286,16 +288,112 @@ pub fn Database.adjust_balance(mut db: Database, owner: bitshares.protocol.Objec
     }
 }
 
-pub fn Database.charge_fee(mut db: Database, payer: bitshares.protocol.ObjectId, fee: bitshares.protocol.Asset) -> () fails { ChainError, std.Overflow } {
+fn fee_cut_core(amount: i64, percent: u16) -> i64 {
+    if amount <= 0 || percent == 0 { return 0 }
+    if percent >= bitshares.protocol.GRAPHENE_100_PERCENT.to_u16() { return amount }
+    let product = bitshares.protocol.mul_u128(amount.to_u64(), percent.to_u64())
+    let (q, _) = bitshares.protocol.divmod_u128(product, 10000)
+    q.lo.to_i64()
+}
+
+pub fn Database.charge_fee(mut db: Database, payer: bitshares.protocol.ObjectId, fee: bitshares.protocol.Asset) -> () fails { ChainError, std.Overflow, bitshares.protocol.AssertionFailed, std.DivByZero } {
     if fee.amount <= 0 { return }
-    let _account = db.require_account(payer)?
-    db.require_asset(fee.asset_id)?
+    let account = db.require_account(payer)?
+    let asset = db.require_asset(fee.asset_id)?
     let neg = bitshares.protocol.Asset.neg(fee) ?? fee
     db.adjust_balance(payer, neg)?
-    let asset = db.require_asset(fee.asset_id)?
-    let dyn = db.require_dynamic(fee.asset_id)?
-    dyn.accumulated_fees += fee.amount
-    db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+    let core_id = bitshares.protocol.asset_id(0)
+    let core_fee: i64 = if fee.asset_id == core_id {
+        fee.amount
+    } else {
+        let conv = bitshares.protocol.Price.mul_asset(asset.options.core_exchange_rate, fee) ?? bitshares.protocol.Asset {}
+        let core_amt: i64 = if conv.asset_id == core_id {
+            conv.amount
+        } else {
+            let inv = bitshares.protocol.Price.invert(asset.options.core_exchange_rate)
+            let conv2 = bitshares.protocol.Price.mul_asset(inv, fee) ?? bitshares.protocol.Asset {}
+            if conv2.asset_id == core_id { conv2.amount } else { 0 }
+        }
+        let dyn = db.require_dynamic(fee.asset_id)?
+        if core_amt > dyn.fee_pool {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee pool balance is less than the amount required to convert fee")
+        }
+        dyn.accumulated_fees += fee.amount
+        dyn.fee_pool -= core_amt
+        db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+        core_amt
+    }
+    // Route fee shares via the payer's account statistics.
+    let threshold = db.global_property.parameters.cashback_vesting_threshold
+    match db.account_stats.lookup(account.statistics) {
+        .Some(stat) => {
+            let s = stat
+            s.pay_fee(core_fee, threshold)
+            db.account_stats.insert(s.id, s)
+        },
+        .None => {
+            let s = AccountStatisticsObject {}
+            s.id = db.next_id(2, IMPL_ACCOUNT_STATISTICS_TYPE)
+            s.owner = account.id
+            s.name = account.name.clone()
+            s.pay_fee(core_fee, threshold)
+            db.account_stats.insert(s.id, s)
+        },
+    }
+}
+
+pub fn Database.record_operation(
+    mut db: Database,
+    op: bitshares.protocol.Operation,
+    result: bitshares.protocol.OperationResult,
+    is_virtual: bool
+) -> bitshares.protocol.ObjectId {
+    let vop: u32 = 0
+    if is_virtual {
+        db.virtual_op_count += 1
+        vop = db.virtual_op_count
+    }
+    let oh = OperationHistoryObject {}
+    oh.id = db.next_id(1, bitshares.protocol.OPERATION_HISTORY_OBJECT_TYPE)
+    oh.op = op.clone()
+    oh.result = result.clone()
+    oh.block_num = db.current_block_num
+    oh.block_time = db.head_block_time()
+    oh.is_virtual = is_virtual
+    oh.virtual_op = vop
+    oh.trx_in_block = 0
+    oh.op_in_trx = 0
+    let oh_id = oh.id
+    db.operation_history.insert(oh.id, oh)
+    let impacted = operation_impacted_accounts(op)
+    for acct_id in impacted {
+        let seq: u64 = 0
+        match db.accounts.lookup(acct_id) {
+            .Some(acct) => match db.account_stats.lookup(acct.statistics) {
+                .Some(stat) => {
+                    seq = stat.total_ops
+                    let s = stat
+                    s.total_ops += 1
+                    s.most_recent_op = oh_id
+                    db.account_stats.insert(s.id, s)
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        let ah = AccountHistoryObject {}
+        ah.id = db.next_id(2, IMPL_ACCOUNT_HISTORY_TYPE)
+        ah.account = acct_id
+        ah.operation_id = oh_id
+        ah.sequence = seq
+        ah.next = bitshares.protocol.ObjectId { number: 0 }
+        db.account_history.insert(ah.id, ah)
+    }
+    oh_id
+}
+
+pub fn Database.record_virtual_operation(mut db: Database, op: bitshares.protocol.Operation, result: bitshares.protocol.OperationResult) {
+    let _ = db.record_operation(op, result, true)
 }
 
 pub fn Database.validate_operation(mut db: Database, op: bitshares.protocol.Operation) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
@@ -310,7 +408,7 @@ pub fn Database.apply_operation(mut db: Database, op: bitshares.protocol.Operati
         let payer = op.fee_payer()
         db.charge_fee(payer, fee)?
     }
-    match op {
+    let result = match op {
         .Transfer(o) => apply_transfer(mut db, o)?,
         .LimitOrderCreate(o) => apply_limit_order_create(mut db, o)?,
         .LimitOrderCancel(o) => apply_limit_order_cancel(mut db, o)?,
@@ -390,6 +488,8 @@ pub fn Database.apply_operation(mut db: Database, op: bitshares.protocol.Operati
         .CreditDealUpdate(o) => apply_credit_deal_update(mut db, o)?,
         .LimitOrderUpdate(o) => apply_limit_order_update(mut db, o)?,
     }
+    db.record_operation(op, result.clone(), false)
+    result
 }
 
 pub fn Database.apply_transaction(mut db: Database, trx: bitshares.protocol.Transaction, apply: bool) -> bitshares.protocol.ProcessedTransaction fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {

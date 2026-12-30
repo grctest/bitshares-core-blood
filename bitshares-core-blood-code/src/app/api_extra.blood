@@ -48,11 +48,19 @@ pub fn HistoryApi.get_block_operations_by_time(api: HistoryApi, start: Option<bi
 }
 
 pub fn HistoryApi.get_fill_order_history(api: HistoryApi, a: str, b: str, limit: u32) -> Vec<bitshares.market_history.OrderHistoryObject> {
-    []
+    let dapi = DatabaseApi.new(api.db.clone())
+    let aid = resolve_asset_id(dapi, a)
+    let bid = resolve_asset_id(dapi, b)
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    bitshares.market_history.MarketHistoryPlugin.get_order_history(api.db, plugin, aid, bid, limit)
 }
 
 pub fn HistoryApi.get_market_history(api: HistoryApi, a: str, b: str, bucket_seconds: u32, start: bitshares.protocol.TimePointSec, end: bitshares.protocol.TimePointSec) -> Vec<bitshares.market_history.BucketObject> {
-    []
+    let dapi = DatabaseApi.new(api.db.clone())
+    let aid = resolve_asset_id(dapi, a)
+    let bid = resolve_asset_id(dapi, b)
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    bitshares.market_history.MarketHistoryPlugin.get_market_history(api.db, plugin, aid, bid, bucket_seconds, start, end)
 }
 
 pub fn HistoryApi.get_market_history_buckets(api: HistoryApi) -> Vec<u32> {
@@ -60,8 +68,8 @@ pub fn HistoryApi.get_market_history_buckets(api: HistoryApi) -> Vec<u32> {
     [15, 60, 300, 3600, 86400]
 }
 
-pub fn HistoryApi.get_liquidity_pool_history(api: HistoryApi, pool_id: bitshares.protocol.ObjectId, start: Option<bitshares.protocol.TimePointSec>, stop: Option<bitshares.protocol.TimePointSec>, limit: u32) -> Vec<bitshares.chain.OperationHistoryObject> {
-    []
+pub fn HistoryApi.get_liquidity_pool_history(api: HistoryApi, pool_id: bitshares.protocol.ObjectId, start: Option<bitshares.protocol.TimePointSec>, stop: Option<bitshares.protocol.TimePointSec>, limit: u32) -> Vec<bitshares.market_history.LiquidityPoolHistoryObject> {
+    bitshares.market_history.get_liquidity_pool_history_records(api.db, pool_id, start, stop, limit, .None, .None)
 }
 
 pub fn NetworkNodeApi.add_node(mut api: NetworkNodeApi, address: str) -> () { api.node.add_node(address) }

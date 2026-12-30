@@ -1,6 +1,12 @@
 // Ported from plugins/elasticsearch and utilities/elasticsearch
 namespace bitshares.elasticsearch
 
+pub enum ElasticsearchMode {
+    OnlySave
+    OnlyQuery
+    All
+}
+
 pub struct ElasticsearchPlugin {
     pub initialized: bool = false
     pub running: bool = false
@@ -8,14 +14,85 @@ pub struct ElasticsearchPlugin {
     pub bucket_size: u32 = 0
     pub operation_index: str = ""
     pub visibled_accounts: Vec<bitshares.protocol.ObjectId> = []
+    pub bulk_replay: u32 = 10000
+    pub bulk_sync: u32 = 1000
+    pub index_prefix: str = ""
+    pub start_es_after_block: u32 = 0
+    pub visitor: bool = true
+    pub operation_object: bool = false
+    pub operation_string: bool = false
+    pub max_mapping_depth: u16 = 10
+    pub mode: ElasticsearchMode = .All
+    pub indexed_operations: Vec<str> = []
+    pub last_indexed_block: u32 = 0
 }
 
 pub fn ElasticsearchPlugin.plugin_name(_p: ElasticsearchPlugin) -> str { "elasticsearch" }
 pub fn ElasticsearchPlugin.plugin_description(_p: ElasticsearchPlugin) -> str { "Elasticsearch plugin" }
 pub fn ElasticsearchPlugin.plugin_initialize(mut p: ElasticsearchPlugin, options: Map<str, str>) {
-    if options.lookup_str("elasticsearch-node") is .Some(v) { p.elasticsearch_node = v.clone() }
+    if options.lookup_str("elasticsearch-node-url") is .Some(v) { p.elasticsearch_node = v.clone() }
+    else if options.lookup_str("elasticsearch-node") is .Some(v) { p.elasticsearch_node = v.clone() }
+    if options.lookup_str("elasticsearch-bulk-replay") is .Some(v) { p.bulk_replay = (std.num.parse_u64(v) ?? 10000).to_u32() }
+    if options.lookup_str("elasticsearch-bulk-sync") is .Some(v) { p.bulk_sync = (std.num.parse_u64(v) ?? 1000).to_u32() }
+    if options.lookup_str("elasticsearch-index-prefix") is .Some(v) { p.index_prefix = v.clone() }
+    if options.lookup_str("elasticsearch-start-es-after-block") is .Some(v) { p.start_es_after_block = (std.num.parse_u64(v) ?? 0).to_u32() }
+    if options.lookup_str("elasticsearch-visitor") is .Some(v) { p.visitor = v == "true" }
+    if options.lookup_str("elasticsearch-operation-object") is .Some(v) { p.operation_object = v == "true" }
+    if options.lookup_str("elasticsearch-operation-string") is .Some(v) { p.operation_string = v == "true" }
+    if options.lookup_str("elasticsearch-max-mapping-depth") is .Some(v) { p.max_mapping_depth = (std.num.parse_u64(v) ?? 10).to_u16() }
+    if options.lookup_str("elasticsearch-mode") is .Some(v) {
+        let n = std.num.parse_u64(v) ?? 2
+        if n == 0 { p.mode = .OnlySave } else if n == 1 { p.mode = .OnlyQuery } else { p.mode = .All }
+    }
     p.initialized = true
 }
 pub fn ElasticsearchPlugin.plugin_startup(mut p: ElasticsearchPlugin) { p.running = true }
 pub fn ElasticsearchPlugin.plugin_shutdown(mut p: ElasticsearchPlugin) { p.running = false }
 pub fn ElasticsearchPlugin.is_running(p: ElasticsearchPlugin) -> bool { p.running }
+pub fn ElasticsearchPlugin.get_running_mode(p: ElasticsearchPlugin) -> ElasticsearchMode { p.mode }
+
+pub fn ElasticsearchPlugin.get_operation_by_id(p: ElasticsearchPlugin, db: bitshares.chain.Database, id: bitshares.protocol.ObjectId) -> Option<bitshares.chain.OperationHistoryObject> {
+    let _ = p
+    db.operation_history.lookup(id)
+}
+
+pub fn ElasticsearchPlugin.get_account_history(
+    p: ElasticsearchPlugin,
+    db: bitshares.chain.Database,
+    account_id: bitshares.protocol.ObjectId,
+    stop: bitshares.protocol.ObjectId,
+    limit: u64,
+    start: bitshares.protocol.ObjectId
+) -> Vec<bitshares.chain.OperationHistoryObject> {
+    let _ = p
+    let out: Vec<bitshares.chain.OperationHistoryObject> = []
+    let ah_ids = db.account_history.keys()
+    for ah_id in ah_ids {
+        let ah = db.account_history.lookup(ah_id) ?? bitshares.chain.AccountHistoryObject {}
+        if ah.account != account_id { continue }
+        if !start.is_null() && ah.operation_id > start { continue }
+        if !stop.is_null() && ah.operation_id <= stop { continue }
+        match db.operation_history.lookup(ah.operation_id) {
+            .Some(oh) => {
+                out.push(oh)
+                if out.len() >= limit { break }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn ElasticsearchPlugin.summarize_operation(oh: bitshares.chain.OperationHistoryObject) -> str {
+    let payer = oh.op.fee_payer()
+    "{\"block_num\":${oh.block_num},\"trx_in_block\":${oh.trx_in_block},\"op_in_trx\":${oh.op_in_trx},\"virtual_op\":${oh.virtual_op},\"is_virtual\":${oh.is_virtual},\"operation_type\":${oh.op.tag()},\"fee_payer\":\"${payer.to_string()}\"}"
+}
+
+pub fn ElasticsearchPlugin.enqueue_operation(mut p: ElasticsearchPlugin, db: bitshares.chain.Database, oh: bitshares.chain.OperationHistoryObject) {
+    if db.current_block_num <= p.start_es_after_block { return }
+    let line = ElasticsearchPlugin.summarize_operation(oh)
+    p.indexed_operations.push(line)
+    p.last_indexed_block = db.current_block_num
+}
+
+pub fn ElasticsearchPlugin.indexed_count(p: ElasticsearchPlugin) -> u64 { p.indexed_operations.len() }

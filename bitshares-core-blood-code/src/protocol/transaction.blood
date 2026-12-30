@@ -108,28 +108,15 @@ pub fn operation_fingerprint(op: Operation) -> Vec<u8> {
 fn op_or_zero(op: Operation) -> u64 { op.fee_payer().number }
 
 pub fn Transaction.digest(t: Transaction) -> Sha256 {
-    let bytes: Vec<u8> = []
-    bytes.push((t.ref_block_num & 0xff).to_u8())
-    bytes.push(((t.ref_block_num >> 8) & 0xff).to_u8())
-    for i in 0..4u32 { bytes.push(((t.ref_block_prefix >> (i * 8)) & 0xff).to_u8()) }
-    let e = t.expiration.sec_since_epoch
-    for i in 0..4u32 { bytes.push(((e >> (i * 8)) & 0xff).to_u8()) }
-    let count = t.operations.len()
-    for i in 0..8 { bytes.push(((count >> (i * 8)) & 0xff).to_u8()) }
-    for op in t.operations {
-        let fp = operation_fingerprint(op)
-        bytes.push(fp.len().to_u8())
-        for b in fp { bytes.push(b) }
-    }
-    Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+    let bytes = pack_transaction_bytes(t)
+    Sha256 { bytes: std.crypto.sha256(bytes.view_of()) }
 }
 
 pub fn Transaction.sig_digest(t: Transaction, chain_id: Sha256) -> Sha256 {
-    let d = Transaction.digest(t)
     let bytes: Vec<u8> = []
     for b in chain_id.bytes { bytes.push(b) }
-    for b in d.bytes { bytes.push(b) }
-    Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+    for b in pack_transaction_bytes(t) { bytes.push(b) }
+    Sha256 { bytes: std.crypto.sha256(bytes.view_of()) }
 }
 
 pub fn Transaction.id(t: Transaction) -> Ripemd160 {
@@ -189,14 +176,23 @@ pub struct SignedTransaction {
 
 pub fn SignedTransaction.sign(mut s: SignedTransaction, key: PrivateKey, chain_id: Sha256) -> Signature {
     let h = Transaction.sig_digest(s.transaction, chain_id)
-    let out: Vec<u8> = []
-    for b in key.bytes { out.push(b) }
-    for b in h.bytes { out.push(b) }
-    let digest = std.hash.blake3(out.view_of())
-    let sig = Signature { bytes: [0; 65] }
-    for i in 0..32 { sig.bytes[i] = digest[i] }
-    for i in 0..32 { sig.bytes[32 + i] = digest[i] }
-    sig.bytes[64] = 0x1b
+    let real = secp256k1_sign_digest(key.bytes, h.bytes)
+    let sig = match real {
+        .Some(sig) => sig,
+        .None => {
+            // Invalid/empty key: retain a deterministic fallback signature for callers that
+            // construct placeholder transactions without a real private key.
+            let out: Vec<u8> = []
+            for b in key.bytes { out.push(b) }
+            for b in h.bytes { out.push(b) }
+            let digest = std.hash.blake3(out.view_of())
+            let fallback = Signature { bytes: [0; 65] }
+            for i in 0..32 { fallback.bytes[i] = digest[i] }
+            for i in 0..32 { fallback.bytes[32 + i] = digest[i] }
+            fallback.bytes[0] = 31
+            fallback
+        },
+    }
     s.signatures.push(sig)
     sig
 }
@@ -217,25 +213,17 @@ pub struct ProcessedTransaction {
 }
 
 pub fn ProcessedTransaction.merkle_digest(p: ProcessedTransaction) -> Sha256 {
-    let d = Transaction.digest(p.transaction)
-    let bytes: Vec<u8> = []
-    for b in d.bytes { bytes.push(b) }
-    bytes.push(p.operation_results.len().to_u8())
-    Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+    let bytes = pack_processed_transaction_bytes(p)
+    Sha256 { bytes: std.crypto.sha256(bytes.view_of()) }
 }
 
 pub fn ProcessedTransaction.id(p: ProcessedTransaction) -> Ripemd160 {
     Transaction.id(p.transaction)
 }
 
-/// Count the number of payload bytes of a transaction (approximate pack size).
+/// Number of bytes in the fc binary serialization of the transaction.
 pub fn Transaction.get_packed_size(t: Transaction) -> u64 {
-    let total: u64 = 8
-    for op in t.operations {
-        let fp = operation_fingerprint(op)
-        total += fp.len() + 1
-    }
-    total
+    pack_transaction_bytes(t).len()
 }
 
 test "transaction validation and digest determinism" {
@@ -253,4 +241,22 @@ test "transaction validation and digest determinism" {
     assert d1 == d2
     let id = Transaction.id(t)
     assert id.bytes.len() == 20
+}
+
+
+/// Recover the unique signer public keys from the compact signatures.
+pub fn SignedTransaction.get_signature_keys(s: SignedTransaction, chain_id: Sha256) -> Vec<PublicKey> {
+    let out: Vec<PublicKey> = []
+    let digest = Transaction.sig_digest(s.transaction, chain_id)
+    for sig in s.signatures {
+        match secp256k1_recover(digest.bytes, sig) {
+            .Some(k) => {
+                let found = false
+                for x in out { if x == k { found = true } }
+                if !found { out.push(k) }
+            },
+            .None => (),
+        }
+    }
+    out
 }

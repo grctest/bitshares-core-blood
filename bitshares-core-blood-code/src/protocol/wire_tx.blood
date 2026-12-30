@@ -1,0 +1,299 @@
+// Exact fc binary codec for transaction, operation results, processed transactions and blocks.
+namespace bitshares.protocol
+
+pub fn Writer.write_transaction(mut w: Writer, t: Transaction) {
+    w.write_u16(t.ref_block_num)
+    w.write_u32(t.ref_block_prefix)
+    w.write_time_point_sec(t.expiration)
+    w.write_varint(t.operations.len())
+    for op in t.operations { w.write_operation(op) }
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_transaction(mut r: Reader) -> Transaction fails { std.Malformed } {
+    let t = Transaction {}
+    t.ref_block_num = r.read_u16()?
+    t.ref_block_prefix = r.read_u32()?
+    t.expiration = r.read_time_point_sec()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count {
+        t.operations.push(r.read_operation()?)
+        i += 1
+    }
+    r.read_extensions_type()?
+    t
+}
+
+pub fn Writer.write_signed_transaction(mut w: Writer, s: SignedTransaction) {
+    w.write_transaction(s.transaction)
+    w.write_varint(s.signatures.len())
+    for sig in s.signatures { w.write_signature(sig) }
+}
+
+pub fn Reader.read_signed_transaction(mut r: Reader) -> SignedTransaction fails { std.Malformed } {
+    let s = SignedTransaction {}
+    s.transaction = r.read_transaction()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count {
+        s.signatures.push(r.read_signature()?)
+        i += 1
+    }
+    s
+}
+
+fn write_full_id_set(mut w: Writer, ids: Vec<ObjectId>) {
+    let s = sorted_ids(ids)
+    w.write_varint(s.len())
+    for id in s { w.write_full_id(id) }
+}
+
+fn read_full_id_set(mut r: Reader) -> Vec<ObjectId> fails { std.Malformed } {
+    let out: Vec<ObjectId> = []
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { out.push(r.read_full_id()?); i += 1 }
+    out
+}
+
+fn write_asset_vec(mut w: Writer, xs: Vec<Asset>) {
+    w.write_varint(xs.len())
+    for x in xs { w.write_asset(x) }
+}
+
+fn read_asset_vec(mut r: Reader) -> Vec<Asset> fails { std.Malformed } {
+    let out: Vec<Asset> = []
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { out.push(r.read_asset()?); i += 1 }
+    out
+}
+
+pub fn Writer.write_generic_operation_result(mut w: Writer, res: GenericObjectResult) {
+    write_full_id_set(mut w, res.new_objects)
+    write_full_id_set(mut w, res.updated_objects)
+    write_full_id_set(mut w, res.removed_objects)
+}
+
+pub fn Reader.read_generic_operation_result(mut r: Reader) -> GenericObjectResult fails { std.Malformed } {
+    GenericObjectResult {
+        new_objects: read_full_id_set(mut r)?,
+        updated_objects: read_full_id_set(mut r)?,
+        removed_objects: read_full_id_set(mut r)?,
+    }
+}
+
+pub fn Writer.write_generic_exchange_result(mut w: Writer, res: GenericExchangeResult) {
+    write_asset_vec(mut w, res.paid)
+    write_asset_vec(mut w, res.received)
+    write_asset_vec(mut w, res.fees)
+}
+
+pub fn Reader.read_generic_exchange_result(mut r: Reader) -> GenericExchangeResult fails { std.Malformed } {
+    GenericExchangeResult {
+        paid: read_asset_vec(mut r)?,
+        received: read_asset_vec(mut r)?,
+        fees: read_asset_vec(mut r)?,
+    }
+}
+
+pub fn Writer.write_extendable_operation_result(mut w: Writer, res: ExtendableOperationResult) {
+    let count: u64 = 0
+    match res.impacted_accounts { .Some(_) => count += 1, .None => () }
+    match res.new_objects { .Some(_) => count += 1, .None => () }
+    match res.updated_objects { .Some(_) => count += 1, .None => () }
+    match res.removed_objects { .Some(_) => count += 1, .None => () }
+    match res.paid { .Some(_) => count += 1, .None => () }
+    match res.received { .Some(_) => count += 1, .None => () }
+    match res.fees { .Some(_) => count += 1, .None => () }
+    w.write_varint(count)
+    match res.impacted_accounts {
+        .Some(vs) => {
+            w.write_varint(0)
+            let s = sorted_ids(vs)
+            w.write_varint(s.len())
+            for id in s { w.write_typed_id(id) }
+        },
+        .None => (),
+    }
+    match res.new_objects { .Some(vs) => { w.write_varint(1); write_full_id_set(mut w, vs) }, .None => () }
+    match res.updated_objects { .Some(vs) => { w.write_varint(2); write_full_id_set(mut w, vs) }, .None => () }
+    match res.removed_objects { .Some(vs) => { w.write_varint(3); write_full_id_set(mut w, vs) }, .None => () }
+    match res.paid { .Some(vs) => { w.write_varint(4); write_asset_vec(mut w, vs) }, .None => () }
+    match res.received { .Some(vs) => { w.write_varint(5); write_asset_vec(mut w, vs) }, .None => () }
+    match res.fees { .Some(vs) => { w.write_varint(6); write_asset_vec(mut w, vs) }, .None => () }
+}
+
+pub fn Reader.read_extendable_operation_result(mut r: Reader) -> ExtendableOperationResult fails { std.Malformed } {
+    let res = ExtendableOperationResult {}
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count {
+        let idx = r.read_varint()?
+        if idx == 0 { res.impacted_accounts = .Some(read_id_vec(mut r, 1, ACCOUNT_OBJECT_TYPE)?) }
+        else if idx == 1 { res.new_objects = .Some(read_full_id_set(mut r)?) }
+        else if idx == 2 { res.updated_objects = .Some(read_full_id_set(mut r)?) }
+        else if idx == 3 { res.removed_objects = .Some(read_full_id_set(mut r)?) }
+        else if idx == 4 { res.paid = .Some(read_asset_vec(mut r)?) }
+        else if idx == 5 { res.received = .Some(read_asset_vec(mut r)?) }
+        else if idx == 6 { res.fees = .Some(read_asset_vec(mut r)?) }
+        else { fail std.Malformed { at: r.pos } }
+        i += 1
+    }
+    res
+}
+
+pub fn Writer.write_operation_result(mut w: Writer, res: OperationResult) {
+    match res {
+        .VoidResult => w.write_varint(0),
+        .ObjectId(id) => { w.write_varint(1); w.write_full_id(id) },
+        .AssetResult(a) => { w.write_varint(2); w.write_asset(a) },
+        .GenericResult(g) => { w.write_varint(3); w.write_generic_operation_result(g) },
+        .ExchangeResult(e) => { w.write_varint(4); w.write_generic_exchange_result(e) },
+        .ExtendableResult(x) => { w.write_varint(5); w.write_extendable_operation_result(x) },
+    }
+}
+
+pub fn Reader.read_operation_result(mut r: Reader) -> OperationResult fails { std.Malformed } {
+    let tag = r.read_varint()?
+    if tag == 0 { .VoidResult }
+    else if tag == 1 { .ObjectId(r.read_full_id()?) }
+    else if tag == 2 { .AssetResult(r.read_asset()?) }
+    else if tag == 3 { .GenericResult(r.read_generic_operation_result()?) }
+    else if tag == 4 { .ExchangeResult(r.read_generic_exchange_result()?) }
+    else if tag == 5 { .ExtendableResult(r.read_extendable_operation_result()?) }
+    else { fail std.Malformed { at: r.pos } }
+}
+
+pub fn Writer.write_processed_transaction(mut w: Writer, p: ProcessedTransaction) {
+    w.write_transaction(p.transaction)
+    w.write_varint(p.signatures.len())
+    for sig in p.signatures { w.write_signature(sig) }
+    w.write_varint(p.operation_results.len())
+    for res in p.operation_results { w.write_operation_result(res) }
+}
+
+pub fn Reader.read_processed_transaction(mut r: Reader) -> ProcessedTransaction fails { std.Malformed } {
+    let p = ProcessedTransaction {}
+    p.transaction = r.read_transaction()?
+    let sig_count = r.read_varint()?
+    let i: u64 = 0
+    while i < sig_count { p.signatures.push(r.read_signature()?); i += 1 }
+    let res_count = r.read_varint()?
+    let j: u64 = 0
+    while j < res_count { p.operation_results.push(r.read_operation_result()?); j += 1 }
+    p
+}
+
+pub fn Writer.write_block_header(mut w: Writer, h: BlockHeader) {
+    w.write_ripemd160(h.previous)
+    w.write_time_point_sec(h.timestamp)
+    w.write_typed_id(h.witness)
+    w.write_ripemd160(h.transaction_merkle_root)
+    w.write_extensions_type()
+}
+
+pub fn Reader.read_block_header(mut r: Reader) -> BlockHeader fails { std.Malformed } {
+    let h = BlockHeader {}
+    h.previous = r.read_ripemd160()?
+    h.timestamp = r.read_time_point_sec()?
+    h.witness = r.read_typed_id(1, WITNESS_OBJECT_TYPE)?
+    h.transaction_merkle_root = r.read_ripemd160()?
+    r.read_extensions_type()?
+    h
+}
+
+pub fn Writer.write_signed_block_header(mut w: Writer, h: SignedBlockHeader) {
+    w.write_block_header(h.header)
+    w.write_signature(h.witness_signature)
+}
+
+pub fn Reader.read_signed_block_header(mut r: Reader) -> SignedBlockHeader fails { std.Malformed } {
+    let h = SignedBlockHeader {}
+    h.header = r.read_block_header()?
+    h.witness_signature = r.read_signature()?
+    h
+}
+
+pub fn Writer.write_signed_block(mut w: Writer, b: SignedBlock) {
+    w.write_signed_block_header(b.header)
+    w.write_varint(b.transactions.len())
+    for tx in b.transactions { w.write_processed_transaction(tx) }
+}
+
+pub fn Reader.read_signed_block(mut r: Reader) -> SignedBlock fails { std.Malformed } {
+    let b = SignedBlock {}
+    b.header = r.read_signed_block_header()?
+    let count = r.read_varint()?
+    let i: u64 = 0
+    while i < count { b.transactions.push(r.read_processed_transaction()?); i += 1 }
+    b
+}
+
+pub fn pack_transaction_bytes(t: Transaction) -> Vec<u8> {
+    let w = Writer.new()
+    w.write_transaction(t)
+    w.finish()
+}
+
+pub fn unpack_transaction_bytes(data: [u8]) -> Transaction fails { std.Malformed } {
+    let r = Reader.new(data)
+    r.read_transaction()?
+}
+
+pub fn pack_signed_transaction_bytes(s: SignedTransaction) -> Vec<u8> {
+    let w = Writer.new()
+    w.write_signed_transaction(s)
+    w.finish()
+}
+
+pub fn unpack_signed_transaction_bytes(data: [u8]) -> SignedTransaction fails { std.Malformed } {
+    let r = Reader.new(data)
+    r.read_signed_transaction()?
+}
+
+pub fn pack_processed_transaction_bytes(p: ProcessedTransaction) -> Vec<u8> {
+    let w = Writer.new()
+    w.write_processed_transaction(p)
+    w.finish()
+}
+
+pub fn unpack_processed_transaction_bytes(data: [u8]) -> ProcessedTransaction fails { std.Malformed } {
+    let r = Reader.new(data)
+    r.read_processed_transaction()?
+}
+
+pub fn pack_signed_block_bytes(b: SignedBlock) -> Vec<u8> {
+    let w = Writer.new()
+    w.write_signed_block(b)
+    w.finish()
+}
+
+pub fn unpack_signed_block_bytes(data: [u8]) -> SignedBlock fails { std.Malformed } {
+    let r = Reader.new(data)
+    r.read_signed_block()?
+}
+
+pub fn pack_operation_bytes(op: Operation) -> Vec<u8> {
+    let w = Writer.new()
+    w.write_operation(op)
+    w.finish()
+}
+
+pub fn unpack_operation_bytes(data: [u8]) -> Operation fails { std.Malformed } {
+    let r = Reader.new(data)
+    r.read_operation()?
+}
+
+pub fn pack_block_header_bytes(h: BlockHeader) -> Vec<u8> {
+    let w = Writer.new()
+    w.write_block_header(h)
+    w.finish()
+}
+
+pub fn pack_signed_block_header_bytes(h: SignedBlockHeader) -> Vec<u8> {
+    let w = Writer.new()
+    w.write_signed_block_header(h)
+    w.finish()
+}

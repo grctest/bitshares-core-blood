@@ -25,10 +25,41 @@ pub enum RestrictionArgument {
     KeyArg(PublicKey)
     ShaArg(Sha256)
     IdArg(ObjectId)
+    AccountIdArg(ObjectId)
+    AssetIdArg(ObjectId)
+    ForceSettlementIdArg(ObjectId)
+    CommitteeMemberIdArg(ObjectId)
+    WitnessIdArg(ObjectId)
+    LimitOrderIdArg(ObjectId)
+    CallOrderIdArg(ObjectId)
+    CustomIdArg(ObjectId)
+    ProposalIdArg(ObjectId)
+    WithdrawPermissionIdArg(ObjectId)
+    VestingBalanceIdArg(ObjectId)
+    WorkerIdArg(ObjectId)
+    BalanceIdArg(ObjectId)
     BoolSet(Vec<bool>)
     IntSet(Vec<i64>)
     StrSet(Vec<str>)
-    IdSet(Vec<ObjectId>)
+    TimeSet(Vec<TimePointSec>)
+    KeySet(Vec<PublicKey>)
+    ShaSet(Vec<Sha256>)
+    AccountIdSet(Vec<ObjectId>)
+    AssetIdSet(Vec<ObjectId>)
+    ForceSettlementIdSet(Vec<ObjectId>)
+    CommitteeMemberIdSet(Vec<ObjectId>)
+    WitnessIdSet(Vec<ObjectId>)
+    LimitOrderIdSet(Vec<ObjectId>)
+    CallOrderIdSet(Vec<ObjectId>)
+    CustomIdSet(Vec<ObjectId>)
+    ProposalIdSet(Vec<ObjectId>)
+    WithdrawPermissionIdSet(Vec<ObjectId>)
+    VestingBalanceIdSet(Vec<ObjectId>)
+    WorkerIdSet(Vec<ObjectId>)
+    BalanceIdSet(Vec<ObjectId>)
+    RestrictionList(Vec<Restriction>)
+    RestrictionListList(Vec<Vec<Restriction>>)
+    VariantAssert { tag: i64, restrictions: Vec<Restriction> }
 }
 
 pub struct Restriction {
@@ -41,8 +72,19 @@ pub fn Restriction.restriction_count(r: Restriction) -> u64 {
     match r.argument {
         .IntSet(v) => v.len(),
         .StrSet(v) => v.len(),
-        .IdSet(v) => v.len(),
+        .AccountIdSet(v) => v.len(),
+        .AssetIdSet(v) => v.len(),
         .BoolSet(v) => v.len(),
+        .TimeSet(v) => v.len(),
+        .KeySet(v) => v.len(),
+        .ShaSet(v) => v.len(),
+        .RestrictionList(v) => restriction_count_all(v),
+        .RestrictionListList(vs) => {
+            let total: u64 = 0
+            for v in vs { total += restriction_count_all(v) }
+            total
+        },
+        .VariantAssert { restrictions: rs, .. } => restriction_count_all(rs),
         _ => 1,
     }
 }

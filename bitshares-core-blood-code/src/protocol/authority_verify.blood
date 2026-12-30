@@ -16,13 +16,13 @@ pub fn authority_satisfied(auth: Authority, signed_keys: Vec<PublicKey>, approve
     }
     for addr in auth.address_auths.keys() {
         let weight = auth.address_auths.lookup(addr) ?? 0
-        // Address authorities are legacy and cannot be checked without
-        // deriving an address from each signed key; treat as satisfied when
-        // any key is present.
-        if signed_keys.len() > 0 {
-            total += weight.to_u64()
-            if total >= auth.weight_threshold.to_u64() { return true }
+        for sk in signed_keys {
+            if public_key_matches_address(sk, addr) {
+                total += weight.to_u64()
+                break
+            }
         }
+        if total >= auth.weight_threshold.to_u64() { return true }
     }
     for acct in auth.account_auths.keys() {
         let weight = auth.account_auths.lookup(acct) ?? 0

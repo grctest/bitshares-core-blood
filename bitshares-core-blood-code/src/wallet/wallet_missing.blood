@@ -1,0 +1,539 @@
+// Remaining public wallet_api methods ported from graphene/wallet/wallet*.cpp
+namespace bitshares.wallet
+
+fn w_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let alpha: [u8; 16] = b"0123456789abcdef"
+    for b in data {
+        out.push_byte(alpha[(b >> 4).to_u64()])
+        out.push_byte(alpha[(b & 0xf).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn WalletApi.account_store_map(mut api: WalletApi, account: str, catalog: str, is_to_remove: bool, key_values: Vec<(str, Option<str>)>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(account)?
+    let op = bitshares.protocol.CustomOperation {}
+    op.payer = acct.id
+    op.id = 0
+    op.data = std.bytes.of_str(catalog.clone())
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.Custom(op))
+    let signed = api.submit_transaction(tx, broadcast)?
+    if broadcast {
+        for kv in key_values {
+            let storage_key = "${acct.id.to_string()}|${catalog}|${kv.0}"
+            match kv.1 {
+                .Some(v) => { if is_to_remove { let _ = api.impl.db.custom_storage.remove(storage_key) } else { api.impl.db.custom_storage.insert(storage_key, v.clone()) } },
+                .None => { let _ = api.impl.db.custom_storage.remove(storage_key) },
+            }
+        }
+    }
+    signed
+}
+
+pub fn WalletApi.get_account_storage(api: WalletApi, account: str, catalog: str) -> Vec<(str, str)> {
+    let acct_id = api.get_account_id(account) ?? bitshares.protocol.ObjectId { number: 0 }
+    let prefix = "${acct_id.to_string()}|${catalog}|"
+    let out: Vec<(str, str)> = []
+    let keys = api.impl.db.custom_storage.keys()
+    for k in keys {
+        if k.starts_with(prefix) && k.len() > prefix.len() {
+            let val = api.impl.db.custom_storage.lookup_str(k) ?? ""
+            out.push((k[prefix.len()..].clone(), val))
+        }
+    }
+    out
+}
+
+pub fn WalletApi.blind_history(api: WalletApi, key_or_account: str) -> Vec<BlindReceipt> {
+    let _ = key_or_account
+    api.impl.wallet.blind_receipts.clone()
+}
+
+pub fn WalletApi.get_blind_balances(api: WalletApi, key_or_label: str) -> Vec<bitshares.protocol.Asset> {
+    []
+}
+
+pub fn WalletApi.get_blind_accounts(api: WalletApi) -> Map<str, bitshares.protocol.PublicKey> {
+    let result: Map<str, bitshares.protocol.PublicKey> = Map.new()
+    for kl in api.impl.wallet.labeled_keys { result.insert(kl.label.clone(), kl.key) }
+    result
+}
+
+pub fn WalletApi.get_my_blind_accounts(api: WalletApi) -> Map<str, bitshares.protocol.PublicKey> {
+    api.get_blind_accounts()
+}
+
+pub fn WalletApi.create_blind_account(mut api: WalletApi, label: str, brain_key: str) -> bitshares.protocol.PublicKey {
+    let key = derive_private_key("${label}:${normalize_brain_key(brain_key)}", 0)
+    let pubkey = private_key_to_public_key(key)
+    api.impl.keys.insert(pubkey, key)
+    api.impl.wallet.labeled_keys.push(KeyLabel { label: label.clone(), key: pubkey })
+    pubkey
+}
+
+pub fn WalletApi.get_public_key(api: WalletApi, label: str) -> Option<bitshares.protocol.PublicKey> {
+    for kl in api.impl.wallet.labeled_keys {
+        if kl.label == label { return .Some(kl.key) }
+    }
+    match api.get_account(label) {
+        .Some(a) => return .Some(a.options.memo_key),
+        .None => (),
+    }
+    try { .Some(bitshares.protocol.PublicKey.parse(label)?) } catch {
+        bitshares.protocol.AssertionFailed { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn WalletApi.get_key_label(api: WalletApi, key: bitshares.protocol.PublicKey) -> str {
+    for kl in api.impl.wallet.labeled_keys {
+        if kl.key == key { return kl.label.clone() }
+    }
+    ""
+}
+
+pub fn WalletApi.set_key_label(mut api: WalletApi, key: bitshares.protocol.PublicKey, label: str) -> bool {
+    let updated = false
+    let items = api.impl.wallet.labeled_keys.clone()
+    let out: Vec<KeyLabel> = []
+    for kl in items {
+        if kl.key == key { out.push(KeyLabel { label: label.clone(), key: key }); updated = true }
+        else { out.push(kl.clone()) }
+    }
+    if !updated { out.push(KeyLabel { label: label.clone(), key: key }) }
+    api.impl.wallet.labeled_keys = out
+    true
+}
+
+pub fn WalletApi.blind_transfer_help(mut api: WalletApi, from_key_or_label: str, to_key_or_label: str, amount: str, symbol: str, broadcast: bool, to_temp: bool) -> BlindConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset = api.require_asset(symbol)?
+    let _to_key = match api.get_public_key(to_key_or_label) {
+        .Some(k) => k,
+        .None => bitshares.protocol.PublicKey {},
+    }
+    let _from_key = match api.get_public_key(from_key_or_label) {
+        .Some(k) => k,
+        .None => bitshares.protocol.PublicKey {},
+    }
+    let input: Option<bitshares.protocol.BlindInput> = .None
+    let ids = api.impl.db.blinded_balances.keys()
+    for id in ids {
+        let b = api.impl.db.blinded_balances.lookup(id) ?? bitshares.chain.BlindedBalanceObject {}
+        if b.asset_id == asset.id {
+            input = .Some(bitshares.protocol.BlindInput { commitment: b.commitment, owner: b.owner.clone() })
+        }
+    }
+    let inp = match input {
+        .Some(i) => i,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "no blinded balance found"),
+    }
+    let op = bitshares.protocol.BlindTransferOperation {}
+    op.fee = bitshares.protocol.Asset.new(0, asset.id)
+    op.inputs.push(inp)
+    let out = bitshares.protocol.BlindOutput {}
+    out.commitment = bitshares.protocol.Commitment {}
+    out.owner = bitshares.protocol.Authority {}
+    op.outputs.push(out)
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.BlindTransfer(op))
+    let signed = api.submit_transaction(tx, broadcast)?
+    let conf = BlindConfirmation {}
+    conf.trx = signed
+    conf
+}
+
+pub fn WalletApi.blind_transfer(mut api: WalletApi, from_key_or_label: str, to_key_or_label: str, amount: str, symbol_or_id: str, broadcast: bool) -> BlindConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    api.blind_transfer_help(from_key_or_label, to_key_or_label, amount, symbol_or_id, broadcast, false)?
+}
+
+pub fn WalletApi.transfer_to_blind(mut api: WalletApi, from_account_name_or_id: str, asset_symbol_or_id: str, to_amounts: Vec<(str, str)>, broadcast: bool) -> BlindConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let from_acct = api.require_account(from_account_name_or_id)?
+    let asset = api.require_asset(asset_symbol_or_id)?
+    let op = bitshares.protocol.TransferToBlindOperation {}
+    op.from = from_acct.id
+    let total: i64 = 0
+    let out_meta: Vec<BlindConfirmationOutput> = []
+    for pair in to_amounts {
+        let amt = asset.amount_from_string(pair.1)?
+        total += amt.amount
+        let pubkey = match api.get_public_key(pair.0) {
+            .Some(k) => k,
+            .None => bitshares.protocol.PublicKey {},
+        }
+        let bo = bitshares.protocol.BlindOutput {}
+        bo.commitment = bitshares.protocol.Commitment {}
+        bo.owner = bitshares.protocol.Authority {}
+        op.outputs.push(bo)
+        let meta = BlindConfirmationOutput {}
+        meta.label = pair.0.clone()
+        meta.pub_key = pubkey
+        out_meta.push(meta)
+    }
+    op.amount = bitshares.protocol.Asset.new(total, asset.id)
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.TransferToBlind(op))
+    let signed = api.submit_transaction(tx, broadcast)?
+    let conf = BlindConfirmation {}
+    conf.trx = signed
+    conf.outputs = out_meta
+    conf
+}
+
+pub fn WalletApi.transfer_from_blind(mut api: WalletApi, from_blind_account_key_or_label: str, to_account_name_or_id: str, amount: str, asset_symbol_or_id: str, broadcast: bool) -> BlindConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _ = from_blind_account_key_or_label
+    let to = api.require_account(to_account_name_or_id)?
+    let asset = api.require_asset(asset_symbol_or_id)?
+    let amt = asset.amount_from_string(amount)?
+    let input: Option<bitshares.protocol.BlindInput> = .None
+    let ids = api.impl.db.blinded_balances.keys()
+    for id in ids {
+        let b = api.impl.db.blinded_balances.lookup(id) ?? bitshares.chain.BlindedBalanceObject {}
+        if b.asset_id == asset.id {
+            input = .Some(bitshares.protocol.BlindInput { commitment: b.commitment, owner: b.owner.clone() })
+        }
+    }
+    let inp = match input {
+        .Some(i) => i,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "no blinded balance found"),
+    }
+    let op = bitshares.protocol.TransferFromBlindOperation {}
+    op.to = to.id
+    op.amount = amt
+    op.inputs.push(inp)
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.TransferFromBlind(op))
+    let signed = api.submit_transaction(tx, broadcast)?
+    let conf = BlindConfirmation {}
+    conf.trx = signed
+    conf
+}
+
+pub fn WalletApi.receive_blind_transfer(mut api: WalletApi, confirmation_receipt: str, opt_from: str, opt_memo: str) -> BlindReceipt {
+    let r = BlindReceipt {}
+    r.memo = opt_memo.clone()
+    r.from_label = opt_from.clone()
+    r.used = false
+    api.impl.wallet.blind_receipts.push(r.clone())
+    r
+}
+
+pub fn WalletApi.borrow_asset_ext(mut api: WalletApi, seller_name: str, amount_to_borrow: str, asset_symbol: str, amount_of_collateral: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    api.borrow_asset(seller_name, amount_to_borrow, asset_symbol, amount_of_collateral, broadcast)?
+}
+
+pub fn WalletApi.cancel_order(mut api: WalletApi, order_id: bitshares.protocol.ObjectId, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let order = match api.impl.db.limit_orders.lookup(order_id) {
+        .Some(o) => o,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "order not found"),
+    }
+    let op = bitshares.protocol.LimitOrderCancelOperation {}
+    op.order = order_id
+    op.fee_paying_account = order.seller
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.LimitOrderCancel(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.copy_wallet_file(api: WalletApi, destination_filename: str) -> bool {
+    api.impl.copy_wallet_file(destination_filename)
+}
+
+pub fn WalletApi.encrypt_keys(mut api: WalletApi) -> () { api.impl.encrypt_keys() }
+
+pub fn WalletApi.dump_private_keys(api: WalletApi) -> Map<bitshares.protocol.PublicKey, str> {
+    let result: Map<bitshares.protocol.PublicKey, str> = Map.new()
+    let keys = api.impl.keys.keys()
+    for pk in keys {
+        let privkey = api.impl.keys.lookup(pk) ?? bitshares.protocol.PrivateKey {}
+        result.insert(pk, bitshares.utilities.key_to_wif(privkey))
+    }
+    result
+}
+
+pub fn WalletApi.get_asset_symbol(api: WalletApi, asset_symbol_or_id: str) -> str {
+    match api.get_asset(asset_symbol_or_id) {
+        .Some(a) => a.symbol.clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn WalletApi.get_asset_name(api: WalletApi, asset_symbol_or_id: str) -> str {
+    api.get_asset_symbol(asset_symbol_or_id)
+}
+
+pub fn WalletApi.get_wallet_filename(api: WalletApi) -> str { api.impl.wallet_filename.clone() }
+
+pub fn WalletApi.set_wallet_filename(mut api: WalletApi, wallet_filename: str) -> () {
+    api.impl.wallet_filename = wallet_filename.clone()
+}
+
+pub fn WalletApi.set_password(mut api: WalletApi, password: str) -> () {
+    let hash = std.hash.blake3(std.bytes.of_str(password).view_of())
+    for i in 0..32 { api.impl.wallet.chain_id.bytes[i] = hash[i] }
+    api.impl.unlocked = true
+}
+
+pub fn WalletApi.load_wallet_file(api: WalletApi, wallet_filename: str) -> bool {
+    let _ = wallet_filename
+    api.impl.load_wallet_file()
+}
+
+pub fn WalletApi.save_wallet_file(api: WalletApi, wallet_filename: str) -> () {
+    let _ = wallet_filename
+    let _ = api.impl.save_wallet_file()
+}
+
+pub fn WalletApi.is_new(api: WalletApi) -> bool {
+    api.impl.wallet.my_accounts.len() == 0 && api.impl.keys.len() == 0
+}
+
+pub fn WalletApi.import_key(mut api: WalletApi, account_name_or_id: str, wif_key: str) -> bool {
+    api.impl.import_key(account_name_or_id, wif_key)
+}
+
+pub fn WalletApi.import_account_keys(api: WalletApi, filename: str, password: str, src_account_name: str, dest_account_name: str) -> bool {
+    false
+}
+
+pub fn WalletApi.import_accounts(api: WalletApi, filename: str, password: str) -> Map<str, bool> {
+    Map.new()
+}
+
+pub fn WalletApi.is_public_key_registered(api: WalletApi, public_key: str) -> bool {
+    let key = try { bitshares.protocol.PublicKey.parse(public_key)? } catch {
+        bitshares.protocol.AssertionFailed { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let ids = api.impl.db.accounts.keys()
+    for id in ids {
+        let a = api.impl.db.accounts.lookup(id) ?? bitshares.chain.AccountObject {}
+        if a.options.memo_key == key { return true }
+        for k in a.owner.key_auths.keys() { if k == key { return true } }
+        for k in a.active.key_auths.keys() { if k == key { return true } }
+    }
+    false
+}
+
+pub fn WalletApi.get_committee_member(api: WalletApi, owner_account: str) -> Option<bitshares.chain.CommitteeMemberObject> {
+    let acct_id = api.get_account_id(owner_account) ?? bitshares.protocol.ObjectId { number: 0 }
+    let ids = api.impl.db.committee_members.keys()
+    for id in ids {
+        let c = api.impl.db.committee_members.lookup(id) ?? bitshares.chain.CommitteeMemberObject {}
+        if c.committee_member_account == acct_id { return .Some(c) }
+    }
+    .None
+}
+
+pub fn WalletApi.get_witness(api: WalletApi, owner_account: str) -> Option<bitshares.chain.WitnessObject> {
+    let acct_id = api.get_account_id(owner_account) ?? bitshares.protocol.ObjectId { number: 0 }
+    let ids = api.impl.db.witnesses.keys()
+    for id in ids {
+        let w = api.impl.db.witnesses.lookup(id) ?? bitshares.chain.WitnessObject {}
+        if w.witness_account == acct_id { return .Some(w) }
+    }
+    .None
+}
+
+pub fn WalletApi.create_committee_member(mut api: WalletApi, owner_account: str, url: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(owner_account)?
+    let op = bitshares.protocol.CommitteeMemberCreateOperation {}
+    op.committee_member_account = acct.id
+    op.url = url.clone()
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.CommitteeMemberCreate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.create_witness(mut api: WalletApi, owner_account: str, url: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(owner_account)?
+    let op = bitshares.protocol.WitnessCreateOperation {}
+    op.witness_account = acct.id
+    op.url = url.clone()
+    op.block_signing_key = acct.options.memo_key
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.WitnessCreate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.update_witness(mut api: WalletApi, witness_name: str, url: str, block_signing_key: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(witness_name)?
+    let mut_wit: Option<bitshares.chain.WitnessObject> = .None
+    let ids = api.impl.db.witnesses.keys()
+    for id in ids {
+        let w = api.impl.db.witnesses.lookup(id) ?? bitshares.chain.WitnessObject {}
+        if w.witness_account == acct.id { mut_wit = .Some(w) }
+    }
+    let wit = match mut_wit {
+        .Some(w) => w,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "witness not found"),
+    }
+    let op = bitshares.protocol.WitnessUpdateOperation {}
+    op.witness = wit.id
+    op.witness_account = acct.id
+    if url.len() > 0 { op.new_url = .Some(url.clone()) }
+    if block_signing_key.len() > 0 {
+        let key = try { bitshares.protocol.PublicKey.parse(block_signing_key)? } catch {
+            bitshares.protocol.AssertionFailed { .. } => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid signing key"),
+            std.Malformed { .. } => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid signing key"),
+        }
+        op.new_signing_key = .Some(key)
+    }
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.WitnessUpdate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.list_committee_members(api: WalletApi, lowerbound: str, limit: u32) -> Map<str, bitshares.protocol.ObjectId> {
+    let result: Map<str, bitshares.protocol.ObjectId> = Map.new()
+    let items: Vec<(str, bitshares.protocol.ObjectId)> = []
+    let ids = api.impl.db.committee_members.keys()
+    for id in ids {
+        let c = api.impl.db.committee_members.lookup(id) ?? bitshares.chain.CommitteeMemberObject {}
+        let name = match api.impl.db.accounts.lookup(c.committee_member_account) { .Some(a) => a.name.clone(), .None => "".clone() }
+        if name > lowerbound { items.push((name, c.id)) }
+    }
+    items.sort_by { a, b => a.0.cmp(b.0) }
+    let count: u32 = 0
+    for it in items {
+        if count >= limit { break }
+        result.insert(it.0.clone(), it.1)
+        count += 1
+    }
+    result
+}
+
+pub fn WalletApi.list_witnesses(api: WalletApi, lowerbound: str, limit: u32) -> Map<str, bitshares.protocol.ObjectId> {
+    let result: Map<str, bitshares.protocol.ObjectId> = Map.new()
+    let items: Vec<(str, bitshares.protocol.ObjectId)> = []
+    let ids = api.impl.db.witnesses.keys()
+    for id in ids {
+        let w = api.impl.db.witnesses.lookup(id) ?? bitshares.chain.WitnessObject {}
+        let name = match api.impl.db.accounts.lookup(w.witness_account) { .Some(a) => a.name.clone(), .None => "".clone() }
+        if name > lowerbound { items.push((name, w.id)) }
+    }
+    items.sort_by { a, b => a.0.cmp(b.0) }
+    let count: u32 = 0
+    for it in items {
+        if count >= limit { break }
+        result.insert(it.0.clone(), it.1)
+        count += 1
+    }
+    result
+}
+
+pub fn WalletApi.create_worker(mut api: WalletApi, owner_account: str, work_begin_date: bitshares.protocol.TimePointSec, work_end_date: bitshares.protocol.TimePointSec, daily_pay: i64, name: str, url: str, worker_settings: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(owner_account)?
+    let op = bitshares.protocol.WorkerCreateOperation {}
+    op.owner = acct.id
+    op.work_begin_date = work_begin_date
+    op.work_end_date = work_end_date
+    op.daily_pay = daily_pay
+    op.name = name.clone()
+    op.url = url.clone()
+    if worker_settings.contains("vesting") {
+        op.initializer = .VestingBalance(bitshares.protocol.VestingBalanceWorkerInitializer { pay_vesting_period_days: 0 })
+    } else if worker_settings.contains("refund") {
+        op.initializer = .Refund(bitshares.protocol.RefundWorkerInitializer {})
+    } else {
+        op.initializer = .Burn(bitshares.protocol.BurnWorkerInitializer {})
+    }
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.WorkerCreate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.get_object(api: WalletApi, id: bitshares.protocol.ObjectId) -> str {
+    if api.impl.db.is_known_object(id) {
+        "${bitshares.chain.protocol_object_type_name(id.object_type())}:${id.to_string()}"
+    } else {
+        "null".clone()
+    }
+}
+
+pub fn WalletApi.gethelp(api: WalletApi, method: str) -> str {
+    let _ = api
+    let doc = ApiDocumentation.new()
+    let desc = doc.get_method_description(method)
+    if desc.len() > 0 { desc } else { "No help available for ${method}".clone() }
+}
+
+pub fn WalletApi.help(api: WalletApi) -> str {
+    let _ = api
+    let doc = ApiDocumentation.new()
+    let out = ""
+    let keys = doc.methods.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    for k in keys {
+        out.push(k.clone())
+        out.push("\n")
+    }
+    out
+}
+
+pub fn WalletApi.quit(api: WalletApi) -> () { let _ = api }
+
+pub fn WalletApi.serialize_transaction(api: WalletApi, tx: bitshares.protocol.SignedTransaction) -> str {
+    let _ = api
+    let bytes = bitshares.protocol.pack_signed_transaction_bytes(tx)
+    w_hex(bytes.view_of())
+}
+
+pub fn WalletApi.propose_parameter_change(mut api: WalletApi, proposing_account: str, expiration_time: bitshares.protocol.TimePointSec, changed_values: Map<str, str>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let proposer = api.require_account(proposing_account)?
+    let params = api.impl.db.global_property.parameters.clone()
+    if changed_values.lookup_str("block_interval") is .Some(v) { params.block_interval = (std.num.parse_u64(v) ?? 5).to_u8() }
+    if changed_values.lookup_str("maintenance_interval") is .Some(v) { params.maintenance_interval = (std.num.parse_u64(v) ?? 86400).to_u32() }
+    if changed_values.lookup_str("maximum_transaction_size") is .Some(v) { params.maximum_transaction_size = (std.num.parse_u64(v) ?? 2048).to_u32() }
+    if changed_values.lookup_str("maximum_block_size") is .Some(v) { params.maximum_block_size = (std.num.parse_u64(v) ?? 2000000).to_u32() }
+    if changed_values.lookup_str("network_percent_of_fee") is .Some(v) { params.network_percent_of_fee = (std.num.parse_u64(v) ?? 2000).to_u16() }
+    let inner = bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}
+    inner.new_parameters = params
+    let op = bitshares.protocol.ProposalCreateOperation {}
+    op.fee_paying_account = proposer.id
+    op.expiration_time = expiration_time
+    op.proposed_ops.push(.CommitteeMemberUpdateGlobalParameters(inner))
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.ProposalCreate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.propose_fee_change(mut api: WalletApi, proposing_account: str, expiration_time: bitshares.protocol.TimePointSec, changed_values: Map<str, str>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let proposer = api.require_account(proposing_account)?
+    let params = api.impl.db.global_property.parameters.clone()
+    if changed_values.lookup_str("scale") is .Some(v) {
+        params.current_fees.scale = (std.num.parse_u64(v) ?? 10000).to_u32()
+    }
+    let inner = bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}
+    inner.new_parameters = params
+    let op = bitshares.protocol.ProposalCreateOperation {}
+    op.fee_paying_account = proposer.id
+    op.expiration_time = expiration_time
+    op.proposed_ops.push(.CommitteeMemberUpdateGlobalParameters(inner))
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.ProposalCreate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.verify_encapsulated_message(api: WalletApi, message: str) -> bool {
+    let _ = api
+    message.starts_with(ENC_HEADER) && message.ends_with(ENC_FOOTER)
+}
+
+pub fn WalletApi.verify_signed_message(api: WalletApi, message: SignedMessage) -> bool {
+    let sig = match message.signature {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let digest = message.digest()
+    let signer = match bitshares.protocol.secp256k1_recover(digest.bytes, sig) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    if signer != message.meta.memo_key { return false }
+    match api.get_account(message.meta.account) {
+        .Some(a) => a.options.memo_key == signer,
+        .None => false,
+    }
+}

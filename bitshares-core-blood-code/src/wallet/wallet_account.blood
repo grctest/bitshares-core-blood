@@ -18,6 +18,7 @@ pub fn WalletApi.register_account(mut api: WalletApi, name: str, owner: bitshare
     op.name = name.clone()
     op.owner = authority_for_key(owner)
     op.active = authority_for_key(active)
+    op.options.memo_key = active
     let tx = bitshares.protocol.Transaction {}
     tx.operations.push(.AccountCreate(op))
     api.submit_transaction(tx, broadcast)?

@@ -77,3 +77,35 @@ test "wallet votes and proposals helpers" {
     let voter2 = api.get_account("voter.one") ?? bitshares.chain.AccountObject {}
     assert voter2.options.voting_account == bitshares.protocol.account_id(0)
 }
+
+
+test "wallet signs and verifies messages with real keys" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.impl.unlocked = true
+    let sk = bitshares.protocol.PrivateKey {}
+    sk.bytes[31] = 1
+    let pk = bitshares.protocol.PublicKey { bytes: [
+        0x02u8, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b,
+        0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17,
+        0x98,
+    ] }
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(pk, 1)
+    let create = bitshares.protocol.AccountCreateOperation {}
+    create.registrar = bitshares.protocol.account_id(0)
+    create.referrer = bitshares.protocol.account_id(0)
+    create.name = "msg.signer".clone()
+    create.owner = auth.clone()
+    create.active = auth.clone()
+    create.options.memo_key = pk
+    let _ = api.impl.db.apply_operation(.AccountCreate(create))?
+    api.impl.keys.insert(pk, sk)
+    let sm = api.sign_message("msg.signer", "hello blood")
+    assert sm.signature is .Some(_)
+    assert api.verify_signed_message(sm)
+    let sm2 = sm.clone()
+    sm2.message = "tampered".clone()
+    assert !api.verify_signed_message(sm2)
+}

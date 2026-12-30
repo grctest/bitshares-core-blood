@@ -4,7 +4,7 @@ namespace bitshares.chain
 /// Runs the per-maintenance-interval housekeeping: clears expired objects,
 /// refreshes feeds and exchange rates, updates credit offers, and refreshes
 /// top-N special authorities.
-pub fn Database.process_maintenance(mut db: Database) {
+pub fn Database.process_maintenance(mut db: Database) fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     // Apply pending chain parameters if any.
     let pending = db.global_property.pending_parameters.clone()
     match pending {
@@ -22,6 +22,9 @@ pub fn Database.process_maintenance(mut db: Database) {
     db.update_expired_feeds()
     db.update_core_exchange_rates()
     db.update_credit_offers_and_deals()
+    db.process_account_fees()
+    let _ = db.check_all_call_orders()?
+    db.process_force_settlements()?
     update_top_n_authorities(mut db)
     db.update_last_irreversible_block()
     // Advance next maintenance time.
@@ -34,4 +37,87 @@ pub fn Database.process_maintenance(mut db: Database) {
 /// Returns true when the head block time has reached the maintenance point.
 pub fn Database.maintenance_due(db: Database) -> bool {
     db.dynamic_global_property.time.sec_since_epoch >= db.dynamic_global_property.next_maintenance_time.sec_since_epoch
+}
+
+
+fn pay_out_account_fees(
+    mut db: Database,
+    acct: AccountObject,
+    total: i64,
+    require_vesting: bool
+) {
+    if total <= 0 { return }
+    let network_cut = fee_cut_core_public(total, acct.network_fee_percentage)
+    let lifetime_cut = fee_cut_core_public(total, acct.lifetime_referrer_fee_percentage)
+    let referral = total - network_cut - lifetime_cut
+    let core_dyn = db.get_core_dynamic_data()
+    core_dyn.accumulated_fees += network_cut
+    db.asset_dynamic.insert(core_dyn.id, core_dyn)
+    let referrer_cut = fee_cut_core_public(referral, acct.referrer_rewards_percentage)
+    let registrar_cut = referral - referrer_cut
+    let lifetime_id = acct.lifetime_referrer
+    let referrer_id = acct.referrer
+    let registrar_id = acct.registrar
+    // If the referrer is no longer a member, route the reward to the lifetime referrer.
+    let now = db.head_block_time()
+    let use_referrer = referrer_id
+    match db.accounts.lookup(referrer_id) {
+        .Some(ref_acc) => {
+            if ref_acc.is_basic_account(now) {
+                let upd = acct.clone()
+                upd.referrer = lifetime_id
+                db.accounts.insert(acct.id, upd)
+                use_referrer = lifetime_id
+            }
+        },
+        .None => use_referrer = lifetime_id,
+    }
+    if lifetime_cut > 0 {
+        match db.accounts.lookup(lifetime_id) {
+            .Some(acc) => db.deposit_cashback(acc, lifetime_cut, require_vesting),
+            .None => (),
+        }
+    }
+    if referrer_cut > 0 {
+        match db.accounts.lookup(use_referrer) {
+            .Some(acc) => db.deposit_cashback(acc, referrer_cut, require_vesting),
+            .None => (),
+        }
+    }
+    if registrar_cut > 0 {
+        match db.accounts.lookup(registrar_id) {
+            .Some(acc) => db.deposit_cashback(acc, registrar_cut, require_vesting),
+            .None => (),
+        }
+    }
+}
+
+pub fn fee_cut_core_public(amount: i64, percent: u16) -> i64 {
+    fee_cut_core(amount, percent)
+}
+
+pub fn Database.process_account_fees(mut db: Database) {
+    let ids = db.account_stats.keys()
+    for id in ids {
+        match db.account_stats.lookup(id) {
+            .Some(stat) => {
+                if stat.pending_fees > 0 || stat.pending_vested_fees > 0 {
+                    match db.accounts.lookup(stat.owner) {
+                        .Some(acct) => {
+                            let pending = stat.pending_fees
+                            let pending_vested = stat.pending_vested_fees
+                            pay_out_account_fees(mut db, acct, pending, true)
+                            pay_out_account_fees(mut db, acct, pending_vested, false)
+                        },
+                        .None => (),
+                    }
+                    let s = stat
+                    s.pending_fees = 0
+                    s.pending_vested_fees = 0
+                    db.account_stats.insert(id, s)
+                }
+            },
+            .None => (),
+        }
+    }
 }

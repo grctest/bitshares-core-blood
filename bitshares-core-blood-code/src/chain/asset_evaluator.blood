@@ -142,10 +142,28 @@ pub fn apply_asset_settle(mut db: Database, op: bitshares.protocol.AssetSettleOp
     if db.get_balance(op.account, op.amount.asset_id).amount < op.amount.amount {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to settle")
     }
-    let neg = bitshares.protocol.Asset.neg(op.amount)?
-    db.adjust_balance(op.account, neg)?
     let bad_id = match asset.bitasset_data_id { .Some(id) => id, .None => bitshares.protocol.ObjectId {} }
     let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+    let neg = bitshares.protocol.Asset.neg(op.amount)?
+    db.adjust_balance(op.account, neg)?
+    if bad.is_globally_settled() {
+        let collateral_id = bad.options.short_backing_asset
+        let collateral = bitshares.protocol.Price.mul_asset(bad.settlement_price, op.amount)?
+        if collateral.asset_id != collateral_id || collateral.amount <= 0 {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "settle amount too small")
+        }
+        if collateral.amount > bad.settlement_fund {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient global settlement fund")
+        }
+        let upd = bad
+        upd.settlement_fund -= collateral.amount
+        db.asset_bitasset.insert(bad_id, upd)
+        let dyn = db.require_dynamic(asset.id)?
+        dyn.current_supply -= op.amount.amount
+        db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+        db.adjust_balance(op.account, collateral)?
+        return bitshares.protocol.OperationResult.VoidResult
+    }
     let fs = ForceSettlementObject {}
     fs.id = db.next_id(1, bitshares.protocol.FORCE_SETTLEMENT_OBJECT_TYPE)
     fs.owner = op.account
@@ -162,8 +180,8 @@ pub fn apply_asset_global_settle(mut db: Database, op: bitshares.protocol.AssetG
     if !asset.can_global_settle() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset may not be globally settled") }
     let bid = match asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
     let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
-    bad.settlement_price = op.settle_price
-    db.asset_bitasset.insert(bid, bad)
+    if bad.is_globally_settled() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset already globally settled") }
+    db.globally_settle_asset(asset, bad, op.settle_price)?
     bitshares.protocol.OperationResult.VoidResult
 }
 

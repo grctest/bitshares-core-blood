@@ -100,6 +100,13 @@ pub fn FeeSchedule.default_parameters() -> Map<u8, FeeParameters> {
     m.insert(75, FeeParameters { tag: 75, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
     m.insert(76, FeeParameters { tag: 76, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
     m.insert(77, FeeParameters { tag: 77, fee: (GRAPHENE_BLOCKCHAIN_PRECISION * 3) / 8 })
+    m.insert(4, FeeParameters { tag: 4 })
+    m.insert(42, FeeParameters { tag: 42 })
+    m.insert(44, FeeParameters { tag: 44 })
+    m.insert(46, FeeParameters { tag: 46 })
+    m.insert(51, FeeParameters { tag: 51 })
+    m.insert(53, FeeParameters { tag: 53 })
+    m.insert(74, FeeParameters { tag: 74 })
     m
 }
 
