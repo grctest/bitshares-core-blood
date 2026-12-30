@@ -1,0 +1,86 @@
+// Ported from graphene/protocol/confidential.hpp and confidential.cpp
+namespace bitshares.protocol
+
+@derive(Copy, Eq)
+pub struct Commitment { pub value: [u8; 33] = [0; 33] }
+@derive(Copy, Eq)
+pub struct BlindFactor { pub value: [u8; 32] = [0; 32] }
+
+pub struct BlindMemo {
+    pub from: ObjectId = ObjectId { number: 0 }
+    pub amount: i64 = 0
+    pub message: str = ""
+    pub check: u32 = 0
+}
+
+pub struct BlindInput {
+    pub commitment: Commitment = Commitment {}
+    pub owner: Authority = Authority {}
+}
+
+pub struct StealthConfirmationMemoData {
+    pub from: Option<PublicKey> = .None
+    pub amount: Asset = Asset {}
+    pub blinding_factor: Sha256 = Sha256 {}
+    pub commitment: Commitment = Commitment {}
+    pub check: u32 = 0
+}
+
+pub struct StealthConfirmation {
+    pub one_time_key: PublicKey = PublicKey { bytes: [0; 33] }
+    pub to: Option<PublicKey> = .None
+    pub encrypted_memo: Vec<u8> = []
+}
+
+pub struct BlindOutput {
+    pub commitment: Commitment = Commitment {}
+    pub range_proof: Vec<u8> = []
+    pub owner: Authority = Authority {}
+    pub stealth_memo: Option<StealthConfirmation> = .None
+}
+
+pub struct TransferToBlindOperation {
+    pub fee: Asset = Asset {}
+    pub amount: Asset = Asset {}
+    pub from: ObjectId = ObjectId { number: 0 }
+    pub blinding_factor: BlindFactor = BlindFactor {}
+    pub outputs: Vec<BlindOutput> = []
+    pub price_per_output: u32 = 0
+}
+pub fn TransferToBlindOperation.fee_payer(op: TransferToBlindOperation) -> ObjectId { op.from }
+pub fn TransferToBlindOperation.calculate_fee(op: TransferToBlindOperation, fee: u64, price_per_output: u32) -> u64 {
+    fee + price_per_output.to_u64() * op.outputs.len()
+}
+pub fn TransferToBlindOperation.validate(op: TransferToBlindOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+    if op.outputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "outputs required") }
+}
+
+pub struct TransferFromBlindOperation {
+    pub fee: Asset = Asset {}
+    pub amount: Asset = Asset {}
+    pub to: ObjectId = ObjectId { number: 0 }
+    pub blinding_factor: BlindFactor = BlindFactor {}
+    pub inputs: Vec<BlindInput> = []
+}
+pub fn TransferFromBlindOperation.fee_payer(_op: TransferFromBlindOperation) -> ObjectId { account_id(GRAPHENE_TEMP_ACCOUNT) }
+pub fn TransferFromBlindOperation.validate(op: TransferFromBlindOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+    if op.inputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "inputs required") }
+}
+
+pub struct BlindTransferOperation {
+    pub fee: Asset = Asset {}
+    pub inputs: Vec<BlindInput> = []
+    pub outputs: Vec<BlindOutput> = []
+}
+pub fn BlindTransferOperation.fee_payer(_op: BlindTransferOperation) -> ObjectId { account_id(GRAPHENE_TEMP_ACCOUNT) }
+pub fn BlindTransferOperation.calculate_fee(op: BlindTransferOperation, fee: u64, price_per_output: u32) -> u64 {
+    fee + price_per_output.to_u64() * op.outputs.len()
+}
+pub fn BlindTransferOperation.validate(op: BlindTransferOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.inputs.len() == 0 || op.outputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "inputs and outputs required") }
+}

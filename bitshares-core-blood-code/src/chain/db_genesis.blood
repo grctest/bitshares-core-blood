@@ -1,0 +1,30 @@
+// Ported from graphene/chain/db_genesis.cpp and genesis_state.cpp
+namespace bitshares.chain
+
+pub fn default_genesis_state() -> GenesisStateType {
+    let gs = GenesisStateType {}
+    gs.initial_timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 1435630800 }
+    gs.max_core_supply = bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+    gs.initial_active_witnesses = bitshares.protocol.GRAPHENE_DEFAULT_MIN_WITNESS_COUNT
+    gs
+}
+
+pub fn create_genesis_database() -> Database {
+    let db = Database {}
+    db.init_genesis(default_genesis_state())
+    db
+}
+
+pub fn genesis_chain_id(gs: GenesisStateType) -> bitshares.protocol.Sha256 {
+    gs.compute_chain_id()
+}
+
+test "default genesis has expected timestamp and chain id" {
+    let gs = default_genesis_state()
+    assert gs.initial_timestamp.sec_since_epoch == 1435630800
+    assert gs.initial_active_witnesses == 11
+    let cid = genesis_chain_id(gs)
+    assert cid.bytes.len() == 32
+    let db = create_genesis_database()
+    assert db.head_block_time().sec_since_epoch == 1435630800
+}

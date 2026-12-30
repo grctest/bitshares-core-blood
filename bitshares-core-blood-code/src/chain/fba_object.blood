@@ -1,0 +1,22 @@
+// Ported from graphene/chain/fba_object.cpp and fba_accumulator_id.hpp
+namespace bitshares.chain
+
+pub fn FbaAccumulatorObject.is_configured(fba: FbaAccumulatorObject, db: Database) -> bool {
+    match fba.designated_asset {
+        .Some(asset_id) => match db.assets.lookup(asset_id) {
+            .Some(_) => true,
+            .None => false,
+        },
+        .None => fba.id.number != 0,
+    }
+}
+
+pub fn Database.pay_fba_fee(mut db: Database, fba_id: bitshares.protocol.ObjectId, fee: i64) {
+    match db.fba_accumulators.lookup(fba_id) {
+        .Some(fba) => {
+            fba.accumulated_fba_fees += fee
+            db.fba_accumulators.insert(fba_id, fba)
+        },
+        .None => (),
+    }
+}

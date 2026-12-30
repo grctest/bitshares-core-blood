@@ -1,0 +1,39 @@
+namespace tests.programs
+
+test "program entry helpers" {
+    assert bitshares.programs.witness_node.run_node(bitshares.programs.witness_node.WitnessNodeConfig {}) == 0
+    assert bitshares.programs.cli_wallet.run_cli(bitshares.programs.cli_wallet.CliWalletConfig {}) == 0
+    assert bitshares.programs.js_operation_serializer.serialize_prototype_names().len() == 78
+    let op = bitshares.protocol.TransferOperation {}
+    let text = bitshares.programs.js_operation_serializer.serialize_operation(.Transfer(op))
+    assert text.len() > 0
+    assert bitshares.programs.size_checker.operation_size(.Transfer(bitshares.protocol.TransferOperation {})) > 0
+    assert bitshares.programs.member_enumerator.enumerate_type_members("asset").len() == 2
+}
+
+test "genesis util address and key helpers" {
+    let h = [0u8; 20]
+    let addr = bitshares.protocol.Address.from_bytes(h)
+    let text = bitshares.protocol.Address.to_string(addr)
+    match bitshares.programs.genesis_util.convert_address(text) {
+        .Some(s) => assert s == text,
+        .None => assert false,
+    }
+    let key = bitshares.wallet.derive_private_key("dev".clone(), 1)
+    let wif = bitshares.utilities.key_to_wif(key)
+    match bitshares.programs.genesis_util.get_dev_key(wif) {
+        .Some(_) => (),
+        .None => assert false,
+    }
+    let gs = bitshares.chain.GenesisStateType {}
+    let updated = bitshares.programs.genesis_util.genesis_update(gs)
+    assert updated.initial_chain_id.bytes.len() == 32
+}
+
+test "network mapper tracks nodes" {
+    let mapper = bitshares.programs.network_mapper.NetworkMapper {}
+    mapper.add("node1".clone())
+    mapper.add("node2".clone())
+    assert mapper.nodes.len() == 2
+    assert mapper.reachable_count() == 0
+}

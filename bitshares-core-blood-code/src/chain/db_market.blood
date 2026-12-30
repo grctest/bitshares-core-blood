@@ -1,0 +1,82 @@
+// Ported from graphene/chain/db_market.cpp (order book matching helpers)
+namespace bitshares.chain
+
+/// True when two limit orders are on opposite sides of the same market and
+/// their prices cross (the seller of A accepts no more B per A than the
+/// seller of B effectively offers).
+pub fn limit_orders_cross(a: LimitOrderObject, b: LimitOrderObject) -> bool {
+    if a.sell_price.base.asset_id == b.sell_price.quote.asset_id
+        && a.sell_price.quote.asset_id == b.sell_price.base.asset_id {
+        // a sells A for B: asks a.quote/a.base units of B per A.
+        // b sells B for A: offers b.base/b.quote units of B per A.
+        // They cross when the ask is not greater than the offer.
+        let ask = bitshares.protocol.mul_u128(a.sell_price.quote.amount.to_u64(), b.sell_price.quote.amount.to_u64())
+        let offer = bitshares.protocol.mul_u128(b.sell_price.base.amount.to_u64(), a.sell_price.base.amount.to_u64())
+        return bitshares.protocol.U128.compare(ask, offer) != .Greater
+    }
+    false
+}
+
+fn price_rate_less(a: bitshares.protocol.Price, b: bitshares.protocol.Price) -> bool {
+    if a.base.amount <= 0 || b.base.amount <= 0 { return false }
+    let lhs = bitshares.protocol.mul_u128(a.quote.amount.to_u64(), b.base.amount.to_u64())
+    let rhs = bitshares.protocol.mul_u128(b.quote.amount.to_u64(), a.base.amount.to_u64())
+    bitshares.protocol.U128.compare(lhs, rhs) == .Less
+}
+
+/// Returns the ids of all orders on the opposite side that cross `order`.
+pub fn Database.find_crossing_orders(db: Database, order: LimitOrderObject) -> Vec<bitshares.protocol.ObjectId> {
+    let result: Vec<bitshares.protocol.ObjectId> = []
+    let ids = db.limit_orders.keys()
+    for id in ids {
+        if id == order.id { continue }
+        let other = db.limit_orders.lookup(id) ?? LimitOrderObject {}
+        if limit_orders_cross(order, other) {
+            result.push(id)
+        }
+    }
+    result
+}
+
+/// Returns the best (lowest price) ask for the given market.
+pub fn Database.best_ask(db: Database, base: bitshares.protocol.ObjectId, quote: bitshares.protocol.ObjectId) -> Option<LimitOrderObject> {
+    let best: Option<LimitOrderObject> = .None
+    let ids = db.limit_orders.keys()
+    for id in ids {
+        let o = db.limit_orders.lookup(id) ?? LimitOrderObject {}
+        if o.sell_price.base.asset_id == base && o.sell_price.quote.asset_id == quote {
+            match best {
+                .Some(b) => {
+                    if price_rate_less(o.sell_price, b.sell_price) { best = .Some(o) }
+                },
+                .None => best = .Some(o),
+            }
+        }
+    }
+    best
+}
+
+/// Returns the best (highest price) bid for the given market, expressed from
+/// the perspective of a buyer of `base` (i.e. orders selling `quote`).
+pub fn Database.best_bid(db: Database, base: bitshares.protocol.ObjectId, quote: bitshares.protocol.ObjectId) -> Option<LimitOrderObject> {
+    let best: Option<LimitOrderObject> = .None
+    let ids = db.limit_orders.keys()
+    for id in ids {
+        let o = db.limit_orders.lookup(id) ?? LimitOrderObject {}
+        if o.sell_price.base.asset_id == quote && o.sell_price.quote.asset_id == base {
+            match best {
+                .Some(b) => {
+                    if price_rate_less(o.sell_price, b.sell_price) { best = .Some(o) }
+                },
+                .None => best = .Some(o),
+            }
+        }
+    }
+    best
+}
+
+/// Computes the amount received when selling `amount` of base at `price`,
+/// rounding down (same as operator*(asset, price)).
+pub fn compute_exchange_received(amount: bitshares.protocol.Asset, price: bitshares.protocol.Price) -> bitshares.protocol.Asset {
+    bitshares.protocol.Price.mul_asset(price, amount) ?? bitshares.protocol.Asset {}
+}

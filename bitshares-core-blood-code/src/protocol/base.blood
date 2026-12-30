@@ -1,0 +1,47 @@
+// Ported from graphene/protocol/base.hpp
+namespace bitshares.protocol
+
+@derive(Copy, Eq)
+pub struct GenericOperationResult {
+    // Simplified fixed-size result; flat_set semantics are provided by helper functions.
+}
+
+pub struct GenericExchangeResult {
+    pub paid: Vec<Asset> = []
+    pub received: Vec<Asset> = []
+    pub fees: Vec<Asset> = []
+}
+
+pub struct GenericObjectResult {
+    pub new_objects: Vec<ObjectId> = []
+    pub updated_objects: Vec<ObjectId> = []
+    pub removed_objects: Vec<ObjectId> = []
+}
+
+pub struct ExtendableOperationResult {
+    pub impacted_accounts: Option<Vec<ObjectId>> = .None
+    pub new_objects: Option<Vec<ObjectId>> = .None
+    pub updated_objects: Option<Vec<ObjectId>> = .None
+    pub removed_objects: Option<Vec<ObjectId>> = .None
+    pub paid: Option<Vec<Asset>> = .None
+    pub received: Option<Vec<Asset>> = .None
+    pub fees: Option<Vec<Asset>> = .None
+}
+
+pub enum OperationResult {
+    VoidResult
+    ObjectId(ObjectId)
+    AssetResult(Asset)
+    GenericResult(GenericObjectResult)
+    ExchangeResult(GenericExchangeResult)
+    ExtendableResult(ExtendableOperationResult)
+}
+
+/// Calculate the data fee for an operation payload:
+/// floor(bytes * price_per_kbyte / 1024), matching base_operation::calculate_data_fee.
+pub fn calculate_data_fee(bytes: u64, price_per_kbyte: u64) -> u64 {
+    if bytes == 0 || price_per_kbyte == 0 { return 0 }
+    let p = mul_u128(bytes, price_per_kbyte)
+    let (q, _) = divmod_u128(p, 1024)
+    q.lo
+}

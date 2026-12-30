@@ -1,0 +1,131 @@
+// Ported from graphene/wallet/wallet_voting.cpp
+namespace bitshares.wallet
+
+fn vote_list_contains(votes: Vec<bitshares.protocol.VoteId>, id: bitshares.protocol.VoteId) -> bool {
+    for v in votes { if v == id { return true } }
+    false
+}
+
+fn vote_list_add(mut votes: Vec<bitshares.protocol.VoteId>, id: bitshares.protocol.VoteId) {
+    if !vote_list_contains(votes, id) { votes.push(id) }
+}
+
+fn vote_list_remove(mut votes: Vec<bitshares.protocol.VoteId>, id: bitshares.protocol.VoteId) {
+    let out: Vec<bitshares.protocol.VoteId> = []
+    for v in votes { if v != id { out.push(v) } }
+    votes = out
+}
+
+fn submit_account_options(mut api: WalletApi, acct: bitshares.chain.AccountObject, opts: bitshares.protocol.AccountOptions, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.AccountUpdateOperation {}
+    op.account = acct.id
+    op.new_options = .Some(opts.clone())
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AccountUpdate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.update_worker_votes(mut api: WalletApi, account: str, delta: WorkerVoteDelta, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(account)?
+    let opts = acct.options.clone()
+    for wid in delta.vote_for {
+        match api.impl.db.workers.lookup(wid) {
+            .Some(w) => vote_list_add(mut opts.votes, w.vote_for),
+            .None => (),
+        }
+    }
+    for wid in delta.vote_against {
+        match api.impl.db.workers.lookup(wid) {
+            .Some(w) => vote_list_add(mut opts.votes, w.vote_against),
+            .None => (),
+        }
+    }
+    for wid in delta.vote_abstain {
+        match api.impl.db.workers.lookup(wid) {
+            .Some(w) => {
+                vote_list_remove(mut opts.votes, w.vote_for)
+                vote_list_remove(mut opts.votes, w.vote_against)
+            },
+            .None => (),
+        }
+    }
+    submit_account_options(mut api, acct, opts, broadcast)?
+}
+
+pub fn WalletApi.vote_for_committee_member(mut api: WalletApi, voting_account: str, committee_member: str, approve: bool, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let voter = api.require_account(voting_account)?
+    let member_acct = api.require_account(committee_member)?
+    let mut_vote: Option<bitshares.protocol.VoteId> = .None
+    let ids = api.impl.db.committee_members.keys()
+    for id in ids {
+        let cm = api.impl.db.committee_members.lookup(id) ?? bitshares.chain.CommitteeMemberObject {}
+        if cm.committee_member_account == member_acct.id { mut_vote = .Some(cm.vote_id) }
+    }
+    let vote = match mut_vote {
+        .Some(v) => v,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "committee member not found"),
+    }
+    let opts = voter.options.clone()
+    if approve { vote_list_add(mut opts.votes, vote) } else { vote_list_remove(mut opts.votes, vote) }
+    submit_account_options(mut api, voter, opts, broadcast)?
+}
+
+pub fn WalletApi.vote_for_witness(mut api: WalletApi, voting_account: str, witness: str, approve: bool, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let voter = api.require_account(voting_account)?
+    let witness_acct = api.require_account(witness)?
+    let mut_vote: Option<bitshares.protocol.VoteId> = .None
+    let ids = api.impl.db.witnesses.keys()
+    for id in ids {
+        let w = api.impl.db.witnesses.lookup(id) ?? bitshares.chain.WitnessObject {}
+        if w.witness_account == witness_acct.id { mut_vote = .Some(w.vote_id) }
+    }
+    let vote = match mut_vote {
+        .Some(v) => v,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "witness not found"),
+    }
+    let opts = voter.options.clone()
+    if approve { vote_list_add(mut opts.votes, vote) } else { vote_list_remove(mut opts.votes, vote) }
+    submit_account_options(mut api, voter, opts, broadcast)?
+}
+
+pub fn WalletApi.set_voting_proxy(mut api: WalletApi, account_to_modify: str, voting_account: Option<str>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let voter = api.require_account(account_to_modify)?
+    let opts = voter.options.clone()
+    match voting_account {
+        .Some(name) => opts.voting_account = api.require_account(name)?.id,
+        .None => opts.voting_account = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_PROXY_TO_SELF_ACCOUNT),
+    }
+    submit_account_options(mut api, voter, opts, broadcast)?
+}
+
+pub fn WalletApi.approve_proposal(mut api: WalletApi, fee_paying_account: str, proposal_id: str, delta: ApprovalDelta, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let payer = api.require_account(fee_paying_account)?
+    let pid = try { bitshares.protocol.ObjectId.parse(proposal_id)? } catch {
+        std.Overflow { .. } => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid proposal id"),
+        std.Malformed { .. } => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid proposal id"),
+        std.NotFound { .. } => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid proposal id"),
+    }
+    let op = bitshares.protocol.ProposalUpdateOperation {}
+    op.fee_paying_account = payer.id
+    op.proposal = pid
+    for name in delta.active_approvals_to_add { op.active_approvals_to_add.push(api.require_account(name)?.id) }
+    for name in delta.active_approvals_to_remove { op.active_approvals_to_remove.push(api.require_account(name)?.id) }
+    for name in delta.owner_approvals_to_add { op.owner_approvals_to_add.push(api.require_account(name)?.id) }
+    for name in delta.owner_approvals_to_remove { op.owner_approvals_to_remove.push(api.require_account(name)?.id) }
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.ProposalUpdate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.create_proposal(mut api: WalletApi, fee_paying_account: str, expiration_time: bitshares.protocol.TimePointSec, proposed_ops: Vec<bitshares.protocol.Operation>, review_period_seconds: Option<u32>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let payer = api.require_account(fee_paying_account)?
+    let op = bitshares.protocol.ProposalCreateOperation {}
+    op.fee_paying_account = payer.id
+    op.expiration_time = expiration_time
+    op.proposed_ops = proposed_ops.clone()
+    op.review_period_seconds = review_period_seconds
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.ProposalCreate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+

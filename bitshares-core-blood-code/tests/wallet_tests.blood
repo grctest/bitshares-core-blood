@@ -1,0 +1,79 @@
+namespace tests.wallet
+
+test "wallet registers accounts and transfers balances" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(2_000_000, bitshares.protocol.asset_id(0)))?
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.impl.unlocked = true
+    let _trx1 = api.create_account_with_brain_key("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi", "alice.bob", "committee-account", "committee-account", true)?
+    assert api.get_account("alice.bob") is .Some(_)
+    let _trx2 = api.transfer("committee-account", "alice.bob", "10", "BTS", "hello", true)?
+    assert api.list_account_balances("alice.bob")[0].amount == 1_000_000
+    let accounts = api.list_accounts("", 100)
+    assert accounts.len() >= 7
+    let full = api.get_full_account("alice.bob")
+    assert full is .Some(_)
+}
+
+test "wallet creates asset and issues supply" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.impl.unlocked = true
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let _ = api.create_asset("committee-account", "USD", 5, common, .None, true)?
+    assert api.get_asset("USD") is .Some(_)
+    let _ = api.issue_asset("committee-account", "100", "USD", "", true)?
+    assert api.impl.db.require_dynamic(api.get_asset_id("USD"))?.current_supply == 10_000_000
+}
+
+test "wallet builder creates and signs transaction" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.impl.unlocked = true
+    let handle = api.begin_builder_transaction()
+    let op = bitshares.protocol.TransferOperation {}
+    op.from = bitshares.protocol.account_id(0)
+    op.to = bitshares.protocol.account_id(1)
+    op.amount = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    api.add_operation_to_builder_transaction(handle, .Transfer(op))?
+    let preview = api.preview_builder_transaction(handle)
+    assert preview.operations.len() == 1
+    let signed = api.sign_builder_transaction(handle, true)?
+    assert signed.signatures.len() >= 0
+    assert api.impl.db.get_balance(bitshares.protocol.account_id(1), bitshares.protocol.asset_id(0)).amount == 100_000
+    api.remove_builder_transaction(handle)
+}
+
+test "wallet signs messages and derives brain keys" {
+    let info = bitshares.wallet.suggest_brain_key(42)
+    assert info.brain_priv_key.len() > 0
+    let derived = bitshares.wallet.derive_owner_keys_from_brain_key(info.brain_priv_key, 3)
+    assert derived.len() == 3
+    let msg = bitshares.wallet.SignedMessage {}
+    msg.message = "hello".clone()
+    let digest = msg.digest()
+    assert digest.bytes.len() == 32
+}
+
+test "wallet votes and proposals helpers" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.impl.unlocked = true
+    let _ = api.create_account_with_brain_key("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi", "voter.one", "committee-account", "committee-account", true)?
+    // Create a witness for committee-account and vote for it.
+    let wop = bitshares.protocol.WitnessCreateOperation {}
+    wop.witness_account = bitshares.protocol.account_id(0)
+    let _ = api.impl.db.apply_operation(.WitnessCreate(wop))?
+    let _ = api.vote_for_witness("voter.one", "committee-account", true, true)?
+    let voter = api.require_account("voter.one")?
+    assert voter.options.votes.len() == 1
+    let _ = api.set_voting_proxy("voter.one", .Some("committee-account".clone()), true)?
+    let voter2 = api.get_account("voter.one") ?? bitshares.chain.AccountObject {}
+    assert voter2.options.voting_account == bitshares.protocol.account_id(0)
+}

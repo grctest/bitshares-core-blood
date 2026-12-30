@@ -1,0 +1,25 @@
+// Ported from graphene/wallet/reflect_util.hpp and reflect_util.cpp
+namespace bitshares.wallet
+
+pub const MAX_REFLECT_DEPTH: u64 = 200
+
+/// Helper that parses a numeric or `space.type.instance` object id string.
+pub fn parse_object_id(s: str) -> Option<bitshares.protocol.ObjectId> {
+    try {
+        let id = bitshares.protocol.ObjectId.parse(s)?
+        .Some(id)
+    } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.NotFound { .. } => .None,
+    }
+}
+
+pub fn parse_u32_id(s: str) -> Option<u32> {
+    try {
+        .Some(std.num.parse_u32(s.trim())?)
+    } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}

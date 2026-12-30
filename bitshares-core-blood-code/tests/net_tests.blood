@@ -1,0 +1,34 @@
+namespace tests.net
+
+test "message framing and header parsing" {
+    let payload: Vec<u8> = [1, 2, 3, 4]
+    let m = bitshares.net.build_message(bitshares.net.BLOCK_MESSAGE_TYPE, payload.view_of())
+    assert m.header.msg_type == 1001
+    assert m.header.size == 4
+    let bytes = bitshares.net.encode_header(m.header)
+    assert bytes.len() == 8
+    let parsed = bitshares.net.parse_message_header(bytes.view_of())
+    assert parsed.msg_type == 1001
+    assert parsed.size == 4
+    assert bitshares.net.validate_message_size(1000)
+    assert !bitshares.net.validate_message_size(bitshares.net.MAX_MESSAGE_SIZE + 1)
+    assert m.id().bytes.len() == 20
+}
+
+test "node peers and peer database" {
+    let node = bitshares.net.Node.new()
+    node.add_node("127.0.0.1:1776".clone())
+    assert node.peers.len() == 1
+    let info = node.get_info()
+    assert info.current_connections.len() == 1
+    node.remove_node("127.0.0.1:1776".clone())
+    assert node.peers.len() == 0
+    let pdb = bitshares.net.PeerDatabase.new()
+    let peer = bitshares.net.PeerInfo { address: "10.0.0.1:1776".clone() }
+    pdb.add(peer)
+    assert pdb.size() == 1
+    assert bitshares.net.peer_address_is_valid("10.0.0.1:1776")
+    assert !bitshares.net.peer_address_is_valid("")
+    let merged = bitshares.net.merge_peer_lists([peer.clone()], [peer.clone()])
+    assert merged.len() == 1
+}

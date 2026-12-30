@@ -1,0 +1,19 @@
+// Ported from plugins/delayed_node
+namespace bitshares.delayed_node
+
+pub struct DelayedNodePlugin {
+    pub initialized: bool = false
+    pub delayed_block_num: u32 = 0
+    pub max_delay_seconds: u32 = 0
+    pub database: bitshares.chain.Database = bitshares.chain.Database {}
+}
+
+pub fn DelayedNodePlugin.plugin_name(_p: DelayedNodePlugin) -> str { "delayed_node" }
+pub fn DelayedNodePlugin.plugin_description(_p: DelayedNodePlugin) -> str { "Delayed node plugin" }
+pub fn DelayedNodePlugin.plugin_initialize(mut p: DelayedNodePlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
+pub fn DelayedNodePlugin.plugin_startup(_p: DelayedNodePlugin) -> () {}
+pub fn DelayedNodePlugin.plugin_shutdown(_p: DelayedNodePlugin) -> () {}
+pub fn DelayedNodePlugin.delay_block(mut p: DelayedNodePlugin, block: bitshares.protocol.SignedBlock) -> () {
+    let _ = block
+    p.delayed_block_num += 1
+}

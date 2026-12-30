@@ -1,0 +1,17 @@
+// Framing helpers ported from graphene/net/message_oriented_connection.cpp
+namespace bitshares.net
+
+pub fn build_message(msg_type: u32, payload: [u8]) -> Message {
+    let m = Message {}
+    m.header.msg_type = msg_type
+    m.header.size = payload.len().to_u32()
+    m.data = payload.to_vec()
+    m
+}
+
+pub fn parse_message_header(bytes: [u8]) -> MessageHeader {
+    if bytes.len() < 8 { return MessageHeader {} }
+    let size = bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16) | (bytes[3].to_u32() << 24)
+    let mt = bytes[4].to_u32() | (bytes[5].to_u32() << 8) | (bytes[6].to_u32() << 16) | (bytes[7].to_u32() << 24)
+    MessageHeader { size: size, msg_type: mt }
+}

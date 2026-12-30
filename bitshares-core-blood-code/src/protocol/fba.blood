@@ -1,0 +1,14 @@
+// Ported from graphene/protocol/fba.hpp
+namespace bitshares.protocol
+
+pub const FBA_ACCUMULATOR_ID_MARKET_FEE: u64 = 0
+pub const FBA_ACCUMULATOR_ID_PAYBACK_FFEES: u64 = 1
+pub const FBA_ACCUMULATOR_ID_REFERRER_REBATE: u64 = 2
+
+pub struct FbaDistributeOperation {
+    pub fee: Asset = Asset {}
+    pub account_id: ObjectId = ObjectId { number: 0 }
+    pub fba_id: ObjectId = ObjectId { number: 0 }
+    pub amount: i64 = 0
+}
+pub fn FbaDistributeOperation.fee_payer(op: FbaDistributeOperation) -> ObjectId { op.account_id }

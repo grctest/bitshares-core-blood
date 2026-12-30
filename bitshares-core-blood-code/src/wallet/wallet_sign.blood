@@ -1,0 +1,76 @@
+// Ported from graphene/wallet/wallet_sign.cpp
+namespace bitshares.wallet
+
+pub fn WalletApi.sign_transaction(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let signed = tx.clone()
+    let pubkeys = api.impl.keys.keys()
+    for pk in pubkeys {
+        let privkey = api.impl.keys.lookup(pk) ?? bitshares.protocol.PrivateKey {}
+        let _sig = signed.sign(privkey, api.impl.chain_id)
+    }
+    if broadcast {
+        let _ = api.impl.db.apply_transaction(signed.transaction, true)?
+    }
+    signed
+}
+
+pub fn WalletApi.sign_transaction2(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, signing_keys: Vec<bitshares.protocol.PublicKey>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let signed = tx.clone()
+    for pk in signing_keys {
+        match api.impl.keys.lookup(pk) {
+            .Some(privkey) => {
+                let _sig = signed.sign(privkey, api.impl.chain_id)
+            },
+            .None => (),
+        }
+    }
+    if broadcast {
+        let _ = api.impl.db.apply_transaction(signed.transaction, true)?
+    }
+    signed
+}
+
+pub fn WalletApi.add_transaction_signature(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    api.sign_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.broadcast_transaction(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction) -> (bitshares.protocol.Ripemd160, bitshares.protocol.SignedTransaction) fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _ = api.impl.db.apply_transaction(tx.transaction, true)?
+    let id = bitshares.protocol.Transaction.id(tx.transaction)
+    (id, tx.clone())
+}
+
+pub fn WalletApi.get_owned_required_keys(api: WalletApi, tx: bitshares.protocol.SignedTransaction, erase_existing_sigs: bool) -> Vec<bitshares.protocol.PublicKey> {
+    let _ = tx
+    let _ = erase_existing_sigs
+    api.impl.keys.keys()
+}
+
+pub fn WalletApi.get_transaction_signers(api: WalletApi, tx: bitshares.protocol.SignedTransaction) -> Vec<bitshares.protocol.PublicKey> {
+    let _ = api
+    let _ = tx
+    []
+}
+
+pub fn WalletApi.get_transaction_id(api: WalletApi, tx: bitshares.protocol.SignedTransaction) -> bitshares.protocol.Ripemd160 {
+    let _ = api
+    bitshares.protocol.Transaction.id(tx.transaction)
+}
+
+pub fn WalletApi.get_private_key(api: WalletApi, pubkey: bitshares.protocol.PublicKey) -> Option<str> {
+    match api.impl.keys.lookup(pubkey) {
+        .Some(k) => .Some(bitshares.utilities.key_to_wif(k)),
+        .None => .None,
+    }
+}
+
+pub fn WalletApi.get_key_references(api: WalletApi, keys: Vec<bitshares.protocol.PublicKey>) -> Vec<Vec<bitshares.protocol.ObjectId>> {
+    let out: Vec<Vec<bitshares.protocol.ObjectId>> = []
+    let _ = api
+    for k in keys {
+        let matches: Vec<bitshares.protocol.ObjectId> = []
+        let _ = k
+        out.push(matches)
+    }
+    out
+}

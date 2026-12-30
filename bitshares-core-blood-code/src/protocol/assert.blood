@@ -1,0 +1,31 @@
+// Ported from graphene/protocol/assert.hpp
+namespace bitshares.protocol
+
+pub struct AccountNameEqLitPredicate {
+    pub account_id: ObjectId = ObjectId { number: 0 }
+    pub name: str = ""
+}
+
+pub struct AssetSymbolEqLitPredicate {
+    pub asset_id: ObjectId = ObjectId { number: 0 }
+    pub symbol: str = ""
+}
+
+pub struct BlockIdPredicate {
+    pub id: Ripemd160 = Ripemd160 { bytes: [0; 20] }
+}
+
+pub enum Predicate {
+    AccountNameEqLit(AccountNameEqLitPredicate)
+    AssetSymbolEqLit(AssetSymbolEqLitPredicate)
+    BlockId(BlockIdPredicate)
+}
+
+pub struct AssertOperation {
+    pub fee: Asset = Asset {}
+    pub fee_paying_account: ObjectId = ObjectId { number: 0 }
+    pub predicates: Vec<Predicate> = []
+    pub required_auths: Vec<ObjectId> = []
+}
+
+pub fn AssertOperation.fee_payer(op: AssertOperation) -> ObjectId { op.fee_paying_account }

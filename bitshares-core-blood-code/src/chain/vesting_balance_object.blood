@@ -1,0 +1,225 @@
+// Ported from graphene/chain/vesting_balance_object.hpp and vesting_balance_object.cpp
+namespace bitshares.chain
+
+pub struct VestingPolicyContext {
+    pub balance: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+    pub now: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub amount: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+}
+
+pub struct LinearVestingPolicy {
+    pub begin_timestamp: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub vesting_cliff_seconds: u32 = 0
+    pub vesting_duration_seconds: u32 = 0
+    pub begin_balance: i64 = 0
+}
+
+pub fn LinearVestingPolicy.get_allowed_withdraw(p: LinearVestingPolicy, ctx: VestingPolicyContext) -> bitshares.protocol.Asset {
+    let allowed: i64 = 0
+    if ctx.now.sec_since_epoch > p.begin_timestamp.sec_since_epoch {
+        let elapsed = ctx.now.sec_since_epoch - p.begin_timestamp.sec_since_epoch
+        if elapsed >= p.vesting_cliff_seconds {
+            let total_vested: i64 = if elapsed < p.vesting_duration_seconds && p.vesting_duration_seconds > 0 {
+                let prod = bitshares.protocol.mul_u128(p.begin_balance.to_u64(), elapsed.to_u64())
+                let (q, _) = bitshares.protocol.divmod_u128(prod, p.vesting_duration_seconds.to_u64())
+                q.lo.to_i64()
+            } else {
+                p.begin_balance
+            }
+            let withdrawn_already = p.begin_balance - ctx.balance.amount
+            allowed = total_vested - withdrawn_already
+            if allowed < 0 { allowed = 0 }
+        }
+    }
+    bitshares.protocol.Asset { amount: allowed, asset_id: ctx.balance.asset_id }
+}
+
+pub fn LinearVestingPolicy.is_deposit_allowed(p: LinearVestingPolicy, ctx: VestingPolicyContext) -> bool {
+    ctx.amount.asset_id == ctx.balance.asset_id
+        && ctx.amount.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+        && ctx.balance.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+        && ctx.amount.amount + ctx.balance.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+}
+
+pub fn LinearVestingPolicy.is_withdraw_allowed(p: LinearVestingPolicy, ctx: VestingPolicyContext) -> bool {
+    ctx.amount.asset_id == ctx.balance.asset_id && ctx.amount.amount <= p.get_allowed_withdraw(ctx).amount
+}
+
+pub struct CddVestingPolicy {
+    pub vesting_seconds: u32 = 0
+    pub coin_seconds_earned_hi: u64 = 0
+    pub coin_seconds_earned_lo: u64 = 0
+    pub start_claim: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub coin_seconds_earned_last_update: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub fn CddVestingPolicy.compute_coin_seconds_earned(p: CddVestingPolicy, ctx: VestingPolicyContext) -> (u64, u64) {
+    let last = p.coin_seconds_earned_last_update.sec_since_epoch
+    let now = ctx.now.sec_since_epoch
+    let delta_seconds: u64 = if now > last { (now - last).to_u64() } else { 0 }
+    let delta = bitshares.protocol.mul_u128(ctx.balance.amount.to_u64(), delta_seconds)
+    let cap_mult: u64 = if p.vesting_seconds > 0 { p.vesting_seconds.to_u64() } else { 1 }
+    let cap = bitshares.protocol.mul_u128(ctx.balance.amount.to_u64(), cap_mult)
+    let total = bitshares.protocol.U128.add(bitshares.protocol.U128 { hi: p.coin_seconds_earned_hi, lo: p.coin_seconds_earned_lo }, delta)
+    let capped = if bitshares.protocol.U128.compare(total, cap) == .Greater { cap } else { total }
+    (capped.hi, capped.lo)
+}
+
+pub fn CddVestingPolicy.update_coin_seconds_earned(mut p: CddVestingPolicy, ctx: VestingPolicyContext) {
+    let (hi, lo) = p.compute_coin_seconds_earned(ctx)
+    p.coin_seconds_earned_hi = hi
+    p.coin_seconds_earned_lo = lo
+    p.coin_seconds_earned_last_update = ctx.now
+}
+
+pub fn CddVestingPolicy.get_allowed_withdraw(p: CddVestingPolicy, ctx: VestingPolicyContext) -> bitshares.protocol.Asset {
+    if ctx.now.sec_since_epoch <= p.start_claim.sec_since_epoch {
+        return bitshares.protocol.Asset.new(0, ctx.balance.asset_id)
+    }
+    let (hi, lo) = p.compute_coin_seconds_earned(ctx)
+    let denom: u64 = if p.vesting_seconds > 0 { p.vesting_seconds.to_u64() } else { 1 }
+    let (q, _) = bitshares.protocol.divmod_u128(bitshares.protocol.U128 { hi: hi, lo: lo }, denom)
+    let amount = q.lo.to_i64()
+    let capped = if amount > ctx.balance.amount { ctx.balance.amount } else { amount }
+    bitshares.protocol.Asset.new(capped, ctx.balance.asset_id)
+}
+
+pub fn CddVestingPolicy.is_deposit_allowed(p: CddVestingPolicy, ctx: VestingPolicyContext) -> bool {
+    ctx.amount.asset_id == ctx.balance.asset_id
+        && ctx.amount.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+        && ctx.balance.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+        && ctx.amount.amount + ctx.balance.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+}
+
+pub fn CddVestingPolicy.is_withdraw_allowed(p: CddVestingPolicy, ctx: VestingPolicyContext) -> bool {
+    ctx.amount.amount <= p.get_allowed_withdraw(ctx).amount
+}
+
+pub fn CddVestingPolicy.on_deposit(mut p: CddVestingPolicy, ctx: VestingPolicyContext) {
+    p.update_coin_seconds_earned(ctx)
+}
+
+pub fn CddVestingPolicy.on_deposit_vested(mut p: CddVestingPolicy, ctx: VestingPolicyContext) {
+    p.update_coin_seconds_earned(ctx)
+    let mult: u64 = if p.vesting_seconds > 0 { p.vesting_seconds.to_u64() } else { 1 }
+    let bonus = bitshares.protocol.mul_u128(ctx.amount.amount.to_u64(), mult)
+    let cur = bitshares.protocol.U128 { hi: p.coin_seconds_earned_hi, lo: p.coin_seconds_earned_lo }
+    let sum = bitshares.protocol.U128.add(cur, bonus)
+    p.coin_seconds_earned_hi = sum.hi
+    p.coin_seconds_earned_lo = sum.lo
+}
+
+pub fn CddVestingPolicy.on_withdraw(mut p: CddVestingPolicy, ctx: VestingPolicyContext) {
+    p.update_coin_seconds_earned(ctx)
+    let mult: u64 = if p.vesting_seconds > 0 { p.vesting_seconds.to_u64() } else { 1 }
+    let needed = bitshares.protocol.mul_u128(ctx.amount.amount.to_u64(), mult)
+    let cur = bitshares.protocol.U128 { hi: p.coin_seconds_earned_hi, lo: p.coin_seconds_earned_lo }
+    let next = if bitshares.protocol.U128.compare(cur, needed) == .Less { bitshares.protocol.U128.zero() } else { bitshares.protocol.U128.sub(cur, needed) }
+    p.coin_seconds_earned_hi = next.hi
+    p.coin_seconds_earned_lo = next.lo
+}
+
+pub struct InstantVestingPolicy {}
+
+pub fn InstantVestingPolicy.get_allowed_withdraw(_p: InstantVestingPolicy, ctx: VestingPolicyContext) -> bitshares.protocol.Asset {
+    ctx.balance
+}
+pub fn InstantVestingPolicy.is_deposit_allowed(_p: InstantVestingPolicy, ctx: VestingPolicyContext) -> bool {
+    ctx.amount.asset_id == ctx.balance.asset_id
+        && ctx.amount.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+        && ctx.balance.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+        && ctx.amount.amount + ctx.balance.amount <= bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+}
+pub fn InstantVestingPolicy.is_withdraw_allowed(_p: InstantVestingPolicy, ctx: VestingPolicyContext) -> bool {
+    ctx.amount.asset_id == ctx.balance.asset_id && ctx.amount.amount <= ctx.balance.amount
+}
+
+pub enum VestingPolicy {
+    Linear(LinearVestingPolicy)
+    Cdd(CddVestingPolicy)
+    Instant(InstantVestingPolicy)
+}
+
+pub const VESTING_UNSPECIFIED: u8 = 0
+pub const VESTING_CASHBACK: u8 = 1
+pub const VESTING_WORKER: u8 = 2
+pub const VESTING_WITNESS: u8 = 3
+pub const VESTING_MARKET_FEE_SHARING: u8 = 4
+
+pub struct VestingBalanceObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub balance: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+    pub policy: VestingPolicy = .Instant(InstantVestingPolicy {})
+    pub balance_type: u8 = 0
+}
+
+pub fn VestingBalanceObject.get_allowed_withdraw(o: VestingBalanceObject, now: bitshares.protocol.TimePointSec) -> bitshares.protocol.Asset {
+    let ctx = VestingPolicyContext { balance: o.balance, now: now, amount: bitshares.protocol.Asset {} }
+    match o.policy {
+        .Linear(p) => p.get_allowed_withdraw(ctx),
+        .Cdd(p) => p.get_allowed_withdraw(ctx),
+        .Instant(p) => p.get_allowed_withdraw(ctx),
+    }
+}
+
+pub fn VestingBalanceObject.is_deposit_allowed(o: VestingBalanceObject, now: bitshares.protocol.TimePointSec, amount: bitshares.protocol.Asset) -> bool {
+    let ctx = VestingPolicyContext { balance: o.balance, now: now, amount: amount }
+    match o.policy {
+        .Linear(p) => p.is_deposit_allowed(ctx),
+        .Cdd(p) => p.is_deposit_allowed(ctx),
+        .Instant(p) => p.is_deposit_allowed(ctx),
+    }
+}
+
+pub fn VestingBalanceObject.is_withdraw_allowed(o: VestingBalanceObject, now: bitshares.protocol.TimePointSec, amount: bitshares.protocol.Asset) -> bool {
+    let ctx = VestingPolicyContext { balance: o.balance, now: now, amount: amount }
+    match o.policy {
+        .Linear(p) => p.is_withdraw_allowed(ctx),
+        .Cdd(p) => p.is_withdraw_allowed(ctx),
+        .Instant(p) => p.is_withdraw_allowed(ctx),
+    }
+}
+
+pub fn VestingBalanceObject.deposit(mut o: VestingBalanceObject, now: bitshares.protocol.TimePointSec, amount: bitshares.protocol.Asset) {
+    let ctx = VestingPolicyContext { balance: o.balance, now: now, amount: amount }
+    match o.policy {
+        .Linear(_) => (),
+        .Cdd(p0) => { let p = p0; p.on_deposit(ctx); o.policy = .Cdd(p) },
+        .Instant(_) => (),
+    }
+    o.balance = bitshares.protocol.Asset.add(o.balance, amount) ?? o.balance
+}
+
+pub fn VestingBalanceObject.deposit_vested(mut o: VestingBalanceObject, now: bitshares.protocol.TimePointSec, amount: bitshares.protocol.Asset) {
+    let ctx = VestingPolicyContext { balance: o.balance, now: now, amount: amount }
+    match o.policy {
+        .Cdd(p0) => { let p = p0; p.on_deposit_vested(ctx); o.policy = .Cdd(p) },
+        _ => (),
+    }
+    o.balance = bitshares.protocol.Asset.add(o.balance, amount) ?? o.balance
+}
+
+pub fn VestingBalanceObject.withdraw(mut o: VestingBalanceObject, now: bitshares.protocol.TimePointSec, amount: bitshares.protocol.Asset) {
+    let ctx = VestingPolicyContext { balance: o.balance, now: now, amount: amount }
+    match o.policy {
+        .Cdd(p0) => { let p = p0; p.on_withdraw(ctx); o.policy = .Cdd(p) },
+        _ => (),
+    }
+    o.balance = bitshares.protocol.Asset.sub(o.balance, amount) ?? o.balance
+}
+
+test "linear vesting withdraw schedule" {
+    let p = LinearVestingPolicy {
+        begin_timestamp: bitshares.protocol.TimePointSec { sec_since_epoch: 100 },
+        vesting_cliff_seconds: 0,
+        vesting_duration_seconds: 1000,
+        begin_balance: 1000,
+    }
+    let ctx = VestingPolicyContext {
+        balance: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0)),
+        now: bitshares.protocol.TimePointSec { sec_since_epoch: 600 },
+        amount: bitshares.protocol.Asset {},
+    }
+    assert p.get_allowed_withdraw(ctx).amount == 500
+}

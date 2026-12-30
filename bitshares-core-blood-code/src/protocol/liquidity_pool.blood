@@ -1,0 +1,81 @@
+// Ported from graphene/protocol/liquidity_pool.hpp
+namespace bitshares.protocol
+
+pub struct LiquidityPoolCreateOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub asset_a: ObjectId = ObjectId { number: 0 }
+    pub asset_b: ObjectId = ObjectId { number: 0 }
+    pub share_asset: ObjectId = ObjectId { number: 0 }
+    pub taker_fee_percent: u16 = 0
+    pub withdrawal_fee_percent: u16 = 0
+}
+pub fn LiquidityPoolCreateOperation.fee_payer(op: LiquidityPoolCreateOperation) -> ObjectId { op.account }
+pub fn LiquidityPoolCreateOperation.validate(op: LiquidityPoolCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.asset_a == op.asset_b { fail AssertionFailed.new(ERR_VALIDATION, "pool assets must differ") }
+    if op.taker_fee_percent > GRAPHENE_100_PERCENT.to_u16() || op.withdrawal_fee_percent > GRAPHENE_100_PERCENT.to_u16() {
+        fail AssertionFailed.new(ERR_VALIDATION, "fee percent too high")
+    }
+}
+
+pub struct LiquidityPoolDeleteOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub pool: ObjectId = ObjectId { number: 0 }
+}
+pub fn LiquidityPoolDeleteOperation.fee_payer(op: LiquidityPoolDeleteOperation) -> ObjectId { op.account }
+pub fn LiquidityPoolDeleteOperation.validate(op: LiquidityPoolDeleteOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}
+
+pub struct LiquidityPoolUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub pool: ObjectId = ObjectId { number: 0 }
+    pub taker_fee_percent: Option<u16> = .None
+    pub withdrawal_fee_percent: Option<u16> = .None
+}
+pub fn LiquidityPoolUpdateOperation.fee_payer(op: LiquidityPoolUpdateOperation) -> ObjectId { op.account }
+pub fn LiquidityPoolUpdateOperation.validate(op: LiquidityPoolUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.taker_fee_percent is .None && op.withdrawal_fee_percent is .None { fail AssertionFailed.new(ERR_VALIDATION, "no update") }
+}
+
+pub struct LiquidityPoolDepositOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub pool: ObjectId = ObjectId { number: 0 }
+    pub amount_a: Asset = Asset {}
+    pub amount_b: Asset = Asset {}
+}
+pub fn LiquidityPoolDepositOperation.fee_payer(op: LiquidityPoolDepositOperation) -> ObjectId { op.account }
+pub fn LiquidityPoolDepositOperation.validate(op: LiquidityPoolDepositOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount_a.amount <= 0 || op.amount_b.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amounts must be positive") }
+}
+
+pub struct LiquidityPoolWithdrawOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub pool: ObjectId = ObjectId { number: 0 }
+    pub share_amount: Asset = Asset {}
+}
+pub fn LiquidityPoolWithdrawOperation.fee_payer(op: LiquidityPoolWithdrawOperation) -> ObjectId { op.account }
+pub fn LiquidityPoolWithdrawOperation.validate(op: LiquidityPoolWithdrawOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.share_amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "share_amount must be positive") }
+}
+
+pub struct LiquidityPoolExchangeOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub pool: ObjectId = ObjectId { number: 0 }
+    pub amount_to_sell: Asset = Asset {}
+    pub min_to_receive: Asset = Asset {}
+}
+pub fn LiquidityPoolExchangeOperation.fee_payer(op: LiquidityPoolExchangeOperation) -> ObjectId { op.account }
+pub fn LiquidityPoolExchangeOperation.validate(op: LiquidityPoolExchangeOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount_to_sell.amount <= 0 || op.min_to_receive.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amounts must be positive") }
+}

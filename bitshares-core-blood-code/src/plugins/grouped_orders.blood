@@ -1,0 +1,27 @@
+// Ported from plugins/grouped_orders
+namespace bitshares.grouped_orders
+
+pub struct GroupedLimitOrder {
+    pub key: str = ""
+    pub is_bid: bool = false
+    pub price: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub total_for_sale: i64 = 0
+    pub total_to_receive: i64 = 0
+}
+
+pub struct GroupedLimitOrders {
+    pub base: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub quote: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub bids: Vec<GroupedLimitOrder> = []
+    pub asks: Vec<GroupedLimitOrder> = []
+}
+
+pub struct GroupedOrdersPlugin {
+    pub initialized: bool = false
+}
+
+pub fn GroupedOrdersPlugin.plugin_name(_p: GroupedOrdersPlugin) -> str { "grouped_orders" }
+pub fn GroupedOrdersPlugin.plugin_description(_p: GroupedOrdersPlugin) -> str { "Grouped orders plugin" }
+pub fn GroupedOrdersPlugin.plugin_initialize(mut p: GroupedOrdersPlugin, options: Map<str, str>) -> () { let _ = options; p.initialized = true }
+pub fn GroupedOrdersPlugin.plugin_startup(_p: GroupedOrdersPlugin) -> () {}
+pub fn GroupedOrdersPlugin.plugin_shutdown(_p: GroupedOrdersPlugin) -> () {}

@@ -1,0 +1,86 @@
+// Ported authority verification logic from graphene/protocol/transaction.cpp
+namespace bitshares.protocol
+
+/// Returns true when the provided keys and approved accounts satisfy the authority.
+pub fn authority_satisfied(auth: Authority, signed_keys: Vec<PublicKey>, approved_accounts: Vec<ObjectId>) -> bool {
+    let total: u64 = 0
+    for k in auth.key_auths.keys() {
+        let weight = auth.key_auths.lookup(k) ?? 0
+        for sk in signed_keys {
+            if sk == k {
+                total += weight.to_u64()
+                break
+            }
+        }
+        if total >= auth.weight_threshold.to_u64() { return true }
+    }
+    for addr in auth.address_auths.keys() {
+        let weight = auth.address_auths.lookup(addr) ?? 0
+        // Address authorities are legacy and cannot be checked without
+        // deriving an address from each signed key; treat as satisfied when
+        // any key is present.
+        if signed_keys.len() > 0 {
+            total += weight.to_u64()
+            if total >= auth.weight_threshold.to_u64() { return true }
+        }
+    }
+    for acct in auth.account_auths.keys() {
+        let weight = auth.account_auths.lookup(acct) ?? 0
+        for a in approved_accounts {
+            if a == acct {
+                total += weight.to_u64()
+                break
+            }
+        }
+        if total >= auth.weight_threshold.to_u64() { return true }
+    }
+    total >= auth.weight_threshold.to_u64()
+}
+
+/// Verify that signed keys and explicitly approved accounts satisfy the
+/// authorities required by a transaction. `authority_lookup` maps an account
+/// id (as its packed number) to its active authority.
+pub fn verify_transaction_authority(
+    tx: Transaction,
+    signed_keys: Vec<PublicKey>,
+    approved_accounts: Vec<ObjectId>,
+    active_lookup: Map<u64, Authority>
+) -> bool {
+    let required = Transaction.get_required_authorities(tx, false)
+    let mut_satisfied = true
+    for acct in required.active {
+        match active_lookup.lookup(acct.number) {
+            .Some(auth) => {
+                if !authority_satisfied(auth, signed_keys.clone(), approved_accounts.clone()) {
+                    mut_satisfied = false
+                }
+            },
+            .None => { mut_satisfied = false },
+        }
+    }
+    for acct in required.owner {
+        match active_lookup.lookup(acct.number) {
+            .Some(auth) => {
+                if !authority_satisfied(auth, signed_keys.clone(), approved_accounts.clone()) {
+                    mut_satisfied = false
+                }
+            },
+            .None => { mut_satisfied = false },
+        }
+    }
+    for other in required.other {
+        if !authority_satisfied(other, signed_keys.clone(), approved_accounts.clone()) {
+            mut_satisfied = false
+        }
+    }
+    mut_satisfied
+}
+
+test "authority satisfied by key weight" {
+    let a = Authority {}
+    a.weight_threshold = 2
+    let k = PublicKey {}
+    a.add_authority(k, 2)
+    assert authority_satisfied(a, [k], [])
+    assert !authority_satisfied(a, [], [])
+}

@@ -1,0 +1,60 @@
+// Ported from graphene/protocol/proposal.hpp and proposal.cpp
+namespace bitshares.protocol
+
+pub struct ProposalCreateOperation {
+    pub fee: Asset = Asset {}
+    pub fee_paying_account: ObjectId = ObjectId { number: 0 }
+    pub proposed_ops: Vec<Operation> = []
+    pub expiration_time: TimePointSec = TimePointSec {}
+    pub review_period_seconds: Option<u32> = .None
+}
+pub fn ProposalCreateOperation.fee_payer(op: ProposalCreateOperation) -> ObjectId { op.fee_paying_account }
+pub fn ProposalCreateOperation.calculate_fee(op: ProposalCreateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    fee + calculate_data_fee(64 + op.proposed_ops.len() * 64, price_per_kbyte.to_u64())
+}
+pub fn ProposalCreateOperation.committee_proposal(param: ChainParameters, head_block_time: TimePointSec) -> ProposalCreateOperation {
+    let p = ProposalCreateOperation {}
+    p.fee.asset_id = asset_id(0)
+    p.expiration_time = TimePointSec { sec_since_epoch: head_block_time.sec_since_epoch + param.maximum_proposal_lifetime }
+    p.review_period_seconds = .Some(param.committee_proposal_review_period)
+    p
+}
+pub fn ProposalCreateOperation.validate(op: ProposalCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.proposed_ops.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "proposal must contain operations") }
+    if op.review_period_seconds is .Some(r) && r == 0 { fail AssertionFailed.new(ERR_VALIDATION, "review period must be positive") }
+}
+
+pub struct ProposalUpdateOperation {
+    pub fee_paying_account: ObjectId = ObjectId { number: 0 }
+    pub fee: Asset = Asset {}
+    pub proposal: ObjectId = ObjectId { number: 0 }
+    pub active_approvals_to_add: Vec<ObjectId> = []
+    pub active_approvals_to_remove: Vec<ObjectId> = []
+    pub owner_approvals_to_add: Vec<ObjectId> = []
+    pub owner_approvals_to_remove: Vec<ObjectId> = []
+    pub key_approvals_to_add: Vec<PublicKey> = []
+    pub key_approvals_to_remove: Vec<PublicKey> = []
+}
+pub fn ProposalUpdateOperation.fee_payer(op: ProposalUpdateOperation) -> ObjectId { op.fee_paying_account }
+pub fn ProposalUpdateOperation.calculate_fee(op: ProposalUpdateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    fee + calculate_data_fee(128, price_per_kbyte.to_u64())
+}
+pub fn ProposalUpdateOperation.validate(op: ProposalUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    let has_action = op.active_approvals_to_add.len() + op.active_approvals_to_remove.len()
+        + op.owner_approvals_to_add.len() + op.owner_approvals_to_remove.len()
+        + op.key_approvals_to_add.len() + op.key_approvals_to_remove.len() > 0
+    if !has_action { fail AssertionFailed.new(ERR_VALIDATION, "proposal update has no action") }
+}
+
+pub struct ProposalDeleteOperation {
+    pub fee_paying_account: ObjectId = ObjectId { number: 0 }
+    pub using_owner_authority: bool = false
+    pub fee: Asset = Asset {}
+    pub proposal: ObjectId = ObjectId { number: 0 }
+}
+pub fn ProposalDeleteOperation.fee_payer(op: ProposalDeleteOperation) -> ObjectId { op.fee_paying_account }
+pub fn ProposalDeleteOperation.validate(op: ProposalDeleteOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}

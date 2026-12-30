@@ -1,0 +1,128 @@
+// Ported from graphene/chain/hardfork.hpp (generated from hardfork.d/*.hf)
+// and include/graphene/chain/hardfork_visitor.hpp
+namespace bitshares.chain
+
+pub const HARDFORK_385_TIME: u32 = 1445558400
+pub const HARDFORK_436_TIME: u32 = 1450288800
+pub const HARDFORK_445_TIME: u32 = 1450288800
+pub const HARDFORK_453_TIME: u32 = 1450288800
+pub const HARDFORK_480_TIME: u32 = 1450378800
+pub const HARDFORK_483_TIME: u32 = 1450378800
+pub const HARDFORK_533_TIME: u32 = 1456250400
+pub const HARDFORK_555_TIME: u32 = 1456250400
+pub const HARDFORK_563_TIME: u32 = 1458752400
+pub const HARDFORK_607_TIME: u32 = 1458752400
+pub const HARDFORK_613_TIME: u32 = 1458752400
+pub const HARDFORK_615_TIME: u32 = 1458752400
+pub const HARDFORK_BSIP_40_TIME: u32 = 1893456000
+pub const HARDFORK_BSIP_48_75_TIME: u32 = 1596117300
+pub const HARDFORK_BSIP_77_TIME: u32 = 1596117300
+pub const HARDFORK_BSIP_81_TIME: u32 = 1596117300
+pub const HARDFORK_BSIP_85_TIME: u32 = 1596117300
+pub const HARDFORK_BSIP_86_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_1270_TIME: u32 = 1556028120
+pub const HARDFORK_CORE_143_TIME: u32 = 1512747600
+pub const HARDFORK_CORE_1465_TIME: u32 = 1556028120
+pub const HARDFORK_CORE_1468_TIME: u32 = 1556028120
+pub const HARDFORK_CORE_1479_TIME: u32 = 1545436800
+pub const HARDFORK_CORE_1573_TIME: u32 = 1556028120
+pub const HARDFORK_CORE_1604_TIME: u32 = 1700143200
+pub const HARDFORK_CORE_1669_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_1692_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_1780_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_1800_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_184_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_199_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_210_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_2103_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_2103_BALANCE_ID: u64 = 56720
+pub const HARDFORK_CORE_214_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_216_TIME: u32 = 1512747600
+pub const HARDFORK_CORE_2262_TIME: u32 = 1601312520
+pub const HARDFORK_CORE_2281_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2282_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2290_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2295_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2350_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2351_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2362_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2467_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2481_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_2535_TIME: u32 = 1700143200
+pub const HARDFORK_CORE_2582_TIME: u32 = 1656203698
+pub const HARDFORK_CORE_2587_TIME: u32 = 1700143200
+pub const HARDFORK_CORE_2591_TIME: u32 = 1700143200
+pub const HARDFORK_CORE_2595_TIME: u32 = 1700143200
+pub const HARDFORK_CORE_2604_TIME: u32 = 1700143200
+pub const HARDFORK_CORE_265_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_338_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_342_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_343_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_429_TIME: u32 = 1512747600
+pub const HARDFORK_CORE_453_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_460_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_518_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_583_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_584_TIME: u32 = 1556028120
+pub const HARDFORK_CORE_604_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_606_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_625_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_834_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_868_890_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_922_931_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_935_TIME: u32 = 1532008920
+pub const HARDFORK_CORE_973_TIME: u32 = 1641909720
+pub const HARDFORK_CORE_BSIP64_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_BSIP74_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_BSIP87_TIME: u32 = 1596117300
+pub const HARDFORK_CORE_BSIP_87_74_COLLATFEE_TIME: u32 = 1596117300
+pub const HARDFORK_LIQUIDITY_POOL_TIME: u32 = 1601312520
+
+pub fn hardfork_passed(now: bitshares.protocol.TimePointSec, hardfork_time: u32) -> bool {
+    now.sec_since_epoch >= hardfork_time
+}
+
+pub fn hardfork_next_maintenance_passed(next_maintenance_time: bitshares.protocol.TimePointSec, hardfork_time: u32) -> bool {
+    next_maintenance_time.sec_since_epoch > hardfork_time
+}
+
+/// Returns true if the operation type is enabled at the given chain time.
+/// Mirrors hardfork_visitor::visit. Operations before custom_authority_create
+/// (tag < 54) are always enabled.
+pub fn operation_hardfork_check(op_tag: u8, now: bitshares.protocol.TimePointSec) -> bool {
+    if op_tag < 54 { return true }
+    // BSIP-40: custom_authority_create/update/delete
+    if op_tag >= 54 && op_tag <= 56 { return hardfork_passed(now, HARDFORK_BSIP_40_TIME) }
+    // CORE-2103: ticket_create/update
+    if op_tag == 57 || op_tag == 58 { return hardfork_passed(now, HARDFORK_CORE_2103_TIME) }
+    // Liquidity pool operations
+    if op_tag >= 59 && op_tag <= 63 { return hardfork_passed(now, HARDFORK_LIQUIDITY_POOL_TIME) }
+    // CORE-2351: samet fund operations
+    if op_tag >= 64 && op_tag <= 68 { return hardfork_passed(now, HARDFORK_CORE_2351_TIME) }
+    // CORE-2362: credit offer/deal operations
+    if op_tag >= 69 && op_tag <= 74 { return hardfork_passed(now, HARDFORK_CORE_2362_TIME) }
+    // CORE-2604: liquidity pool update
+    if op_tag == 75 { return hardfork_passed(now, HARDFORK_CORE_2604_TIME) }
+    // CORE-2595: credit deal update
+    if op_tag == 76 { return hardfork_passed(now, HARDFORK_CORE_2595_TIME) }
+    // CORE-1604: limit order update
+    if op_tag == 77 { return hardfork_passed(now, HARDFORK_CORE_1604_TIME) }
+    true
+}
+
+pub fn operation_hardfork_check_op(op: bitshares.protocol.Operation, now: bitshares.protocol.TimePointSec) -> bool {
+    operation_hardfork_check(op.tag(), now)
+}
+
+test "hardfork constants and operation gating" {
+    let before = bitshares.protocol.TimePointSec { sec_since_epoch: 1500000000 }
+    let after_lp = bitshares.protocol.TimePointSec { sec_since_epoch: 1601312520 }
+    let after_bsip40 = bitshares.protocol.TimePointSec { sec_since_epoch: 1893456000 }
+    assert operation_hardfork_check(0, before)
+    assert !operation_hardfork_check(59, before)
+    assert operation_hardfork_check(59, after_lp)
+    assert !operation_hardfork_check(54, after_lp)
+    assert operation_hardfork_check(54, after_bsip40)
+    assert hardfork_passed(after_lp, HARDFORK_LIQUIDITY_POOL_TIME)
+    assert !hardfork_passed(before, HARDFORK_LIQUIDITY_POOL_TIME)
+}

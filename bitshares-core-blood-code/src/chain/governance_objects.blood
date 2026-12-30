@@ -1,0 +1,121 @@
+// Ported from global_property_object.hpp, chain_property_object.hpp, witness*, committee_member*, proposal_object.hpp, worker_object.hpp
+namespace bitshares.chain
+
+pub struct GlobalPropertyObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub parameters: bitshares.protocol.ChainParameters = bitshares.protocol.ChainParameters {}
+    pub pending_parameters: Option<bitshares.protocol.ChainParameters> = .None
+    pub next_available_vote_id: u32 = 0
+    pub active_committee_members: Vec<bitshares.protocol.ObjectId> = []
+    pub active_witnesses: Vec<bitshares.protocol.ObjectId> = []
+}
+
+pub struct DynamicGlobalPropertyObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub head_block_number: u32 = 0
+    pub head_block_id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+    pub time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub current_witness: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub next_maintenance_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub last_vote_tally_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub last_budget_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub witness_budget: i64 = 0
+    pub total_pob: i64 = 0
+    pub total_inactive: i64 = 0
+    pub accounts_registered_this_interval: u32 = 0
+    pub recently_missed_count: u32 = 0
+    pub current_aslot: u64 = 0
+    pub recent_slots_filled_hi: u64 = 0
+    pub recent_slots_filled_lo: u64 = 0
+    pub dynamic_flags: u32 = 0
+    pub last_irreversible_block_num: u32 = 0
+}
+
+pub const DYNAMIC_FLAG_MAINTENANCE: u32 = 0x01
+
+pub struct ChainPropertyObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub immutable_parameters: ImmutableChainParameters = ImmutableChainParameters {}
+}
+
+pub struct WitnessObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub witness_account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub last_aslot: u64 = 0
+    pub signing_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub pay_vb: Option<bitshares.protocol.ObjectId> = .None
+    pub vote_id: bitshares.protocol.VoteId = bitshares.protocol.VoteId.new(1, 0)
+    pub total_votes: u64 = 0
+    pub url: str = ""
+    pub total_missed: i64 = 0
+    pub last_confirmed_block_num: u32 = 0
+}
+
+pub struct WitnessScheduleObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub current_shuffled_witnesses: Vec<bitshares.protocol.ObjectId> = []
+}
+
+pub struct CommitteeMemberObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub committee_member_account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub vote_id: bitshares.protocol.VoteId = bitshares.protocol.VoteId.new(0, 0)
+    pub total_votes: u64 = 0
+    pub url: str = ""
+}
+
+pub struct ProposalObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub expiration_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub review_period_time: Option<bitshares.protocol.TimePointSec> = .None
+    pub proposed_transaction: bitshares.protocol.Transaction = bitshares.protocol.Transaction {}
+    pub required_active_approvals: Vec<bitshares.protocol.ObjectId> = []
+    pub available_active_approvals: Vec<bitshares.protocol.ObjectId> = []
+    pub required_owner_approvals: Vec<bitshares.protocol.ObjectId> = []
+    pub available_owner_approvals: Vec<bitshares.protocol.ObjectId> = []
+    pub available_key_approvals: Vec<bitshares.protocol.PublicKey> = []
+    pub proposer: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub fail_reason: str = ""
+}
+
+pub struct RefundWorkerType {
+    pub total_burned: i64 = 0
+}
+
+pub struct VestingBalanceWorkerType {
+    pub balance: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct BurnWorkerType {
+    pub total_burned: i64 = 0
+}
+
+pub enum WorkerType {
+    Refund(RefundWorkerType)
+    VestingBalance(VestingBalanceWorkerType)
+    Burn(BurnWorkerType)
+}
+
+pub struct WorkerObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub worker_account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub work_begin_date: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub work_end_date: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub daily_pay: i64 = 0
+    pub worker: WorkerType = .Refund(RefundWorkerType {})
+    pub name: str = ""
+    pub url: str = ""
+    pub vote_for: bitshares.protocol.VoteId = bitshares.protocol.VoteId.new(2, 0)
+    pub vote_against: bitshares.protocol.VoteId = bitshares.protocol.VoteId.new(2, 0)
+    pub total_votes_for: u64 = 0
+    pub total_votes_against: u64 = 0
+}
+
+pub fn WorkerObject.is_active(w: WorkerObject, now: bitshares.protocol.TimePointSec) -> bool {
+    now.sec_since_epoch >= w.work_begin_date.sec_since_epoch && now.sec_since_epoch <= w.work_end_date.sec_since_epoch
+}
+
+pub fn WorkerObject.approving_stake(w: WorkerObject) -> i64 {
+    w.total_votes_for.to_i64() - w.total_votes_against.to_i64()
+}

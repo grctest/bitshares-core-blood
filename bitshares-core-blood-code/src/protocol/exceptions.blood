@@ -1,0 +1,25 @@
+// Ported protocol-level assertions and exceptions.
+namespace bitshares.protocol
+
+@derive(Eq)
+pub struct AssertionFailed {
+    pub code: u16
+    pub message: str
+}
+
+pub fn AssertionFailed.new(code: u16, message: str) -> AssertionFailed {
+    AssertionFailed { code: code, message: message.clone() }
+}
+
+pub const ERR_ASSET_ID_MISMATCH: u16 = 1
+pub const ERR_INVALID_ASSET_PRICE: u16 = 2
+pub const ERR_PRICE_NULL: u16 = 3
+pub const ERR_INVALID_PRICE: u16 = 4
+pub const ERR_OVERFLOW: u16 = 5
+pub const ERR_INVALID_AUTHORITY: u16 = 10
+pub const ERR_VALIDATION: u16 = 11
+pub const ERR_FEE: u16 = 12
+pub const ERR_INSUFFICIENT_BALANCE: u16 = 13
+pub const ERR_OBJECT_NOT_FOUND: u16 = 14
+pub const ERR_VIRTUAL_OPERATION: u16 = 15
+pub const ERR_INVALID_OPERATION: u16 = 16

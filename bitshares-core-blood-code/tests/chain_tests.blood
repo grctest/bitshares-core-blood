@@ -1,0 +1,293 @@
+namespace tests.chain
+
+fn fund(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))?
+}
+
+fn create_asset(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, symbol: str, max_supply: i64) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = max_supply
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = issuer
+    op.symbol = symbol.clone()
+    op.precision = 5
+    op.common_options = common
+    let res = db.apply_operation(.AssetCreate(op))?
+    match res {
+        .ObjectId(id) => id,
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+test "genesis initializes special accounts and core asset" {
+    let db = bitshares.chain.Database.new()
+    assert db.accounts.len() == 6
+    assert db.assets.len() == 1
+    let core = db.get_core_asset()
+    assert core.symbol == "BTS"
+    assert db.accounts.lookup(bitshares.protocol.account_id(0)) is .Some(_)
+    assert db.global_property.parameters.block_interval == 5
+}
+
+test "transfer operation moves balances" {
+    let db = bitshares.chain.Database.new()
+    fund(mut db, bitshares.protocol.account_id(0), 1_000_000)?
+    let op = bitshares.protocol.TransferOperation {}
+    op.from = bitshares.protocol.account_id(0)
+    op.to = bitshares.protocol.account_id(1)
+    op.amount = bitshares.protocol.Asset.new(250_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.Transfer(op))?
+    assert db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 750_000
+    assert db.get_balance(bitshares.protocol.account_id(1), bitshares.protocol.asset_id(0)).amount == 250_000
+}
+
+test "account create registers a new account" {
+    let db = bitshares.chain.Database.new()
+    let owner_auth = bitshares.protocol.Authority {}
+    owner_auth.weight_threshold = 1
+    owner_auth.add_authority(bitshares.protocol.PublicKey {}, 1)
+    let op = bitshares.protocol.AccountCreateOperation {}
+    op.registrar = bitshares.protocol.account_id(0)
+    op.referrer = bitshares.protocol.account_id(0)
+    op.name = "alice.bob".clone()
+    op.owner = owner_auth.clone()
+    op.active = owner_auth.clone()
+    let res = db.apply_operation(.AccountCreate(op))?
+    match res {
+        .ObjectId(id) => assert id.is_null() == false,
+        _ => assert false,
+    }
+    assert db.accounts.len() == 7
+    assert bitshares.chain.account_by_name(db, "alice.bob") is .Some(_)
+}
+
+test "asset create issue and reserve update supply and balances" {
+    let db = bitshares.chain.Database.new()
+    let issuer = bitshares.protocol.account_id(0)
+    let usd = create_asset(mut db, issuer, "USD", 1_000_000_000)?
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = issuer
+    issue.asset_to_issue = bitshares.protocol.Asset.new(500_000, usd)
+    issue.issue_to_account = bitshares.protocol.account_id(1)
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    assert db.get_balance(bitshares.protocol.account_id(1), usd).amount == 500_000
+    assert db.require_dynamic(usd)?.current_supply == 500_000
+    let reserve = bitshares.protocol.AssetReserveOperation {}
+    reserve.payer = bitshares.protocol.account_id(1)
+    reserve.amount_to_reserve = bitshares.protocol.Asset.new(200_000, usd)
+    let _ = db.apply_operation(.AssetReserve(reserve))?
+    assert db.get_balance(bitshares.protocol.account_id(1), usd).amount == 300_000
+    assert db.require_dynamic(usd)?.current_supply == 300_000
+}
+
+test "limit order create and cancel lock and refund funds" {
+    let db = bitshares.chain.Database.new()
+    let seller = bitshares.protocol.account_id(0)
+    let usd = create_asset(mut db, seller, "USD", 1_000_000_000)?
+    fund(mut db, seller, 1_000_000)?
+    let create = bitshares.protocol.LimitOrderCreateOperation {}
+    create.seller = seller
+    create.amount_to_sell = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    create.min_to_receive = bitshares.protocol.Asset.new(200_000, usd)
+    let res = db.apply_operation(.LimitOrderCreate(create))?
+    let oid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    assert oid.is_null() == false
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 900_000
+    assert db.limit_orders.len() == 1
+    let cancel = bitshares.protocol.LimitOrderCancelOperation {}
+    cancel.order = oid
+    cancel.fee_paying_account = seller
+    let _ = db.apply_operation(.LimitOrderCancel(cancel))?
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 1_000_000
+    assert db.limit_orders.len() == 0
+}
+
+test "htlc create and redeem releases funds" {
+    let db = bitshares.chain.Database.new()
+    let from = bitshares.protocol.account_id(0)
+    let to = bitshares.protocol.account_id(1)
+    fund(mut db, from, 500_000)?
+    let op = bitshares.protocol.HtlcCreateOperation {}
+    op.from = from
+    op.to = to
+    op.amount = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    op.preimage_size = 4
+    op.claim_period_seconds = 1000
+    let res = db.apply_operation(.HtlcCreate(op))?
+    let hid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    assert db.get_balance(from, bitshares.protocol.asset_id(0)).amount == 400_000
+    let redeem = bitshares.protocol.HtlcRedeemOperation {}
+    redeem.htlc_id = hid
+    redeem.redeemer = to
+    redeem.preimage = [1u8, 2, 3, 4]
+    let _ = db.apply_operation(.HtlcRedeem(redeem))?
+    assert db.get_balance(to, bitshares.protocol.asset_id(0)).amount == 100_000
+    assert db.htlc_objects.len() == 0
+}
+
+test "liquidity pool create deposit exchange withdraw" {
+    let db = bitshares.chain.Database.new()
+    let acct = bitshares.protocol.account_id(0)
+    let usd = create_asset(mut db, acct, "USD", 1_000_000_000)?
+    let share = create_asset(mut db, acct, "LPSHARE", 1_000_000_000)?
+    fund(mut db, acct, 2_000_000)?
+    // Issue USD to acct.
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = acct
+    issue.asset_to_issue = bitshares.protocol.Asset.new(2_000_000, usd)
+    issue.issue_to_account = acct
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    let create = bitshares.protocol.LiquidityPoolCreateOperation {}
+    create.account = acct
+    create.asset_a = bitshares.protocol.asset_id(0)
+    create.asset_b = usd
+    create.share_asset = share
+    create.taker_fee_percent = 30
+    let res = db.apply_operation(.LiquidityPoolCreate(create))?
+    let pid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    let deposit = bitshares.protocol.LiquidityPoolDepositOperation {}
+    deposit.account = acct
+    deposit.pool = pid
+    deposit.amount_a = bitshares.protocol.Asset.new(500_000, bitshares.protocol.asset_id(0))
+    deposit.amount_b = bitshares.protocol.Asset.new(1_000_000, usd)
+    let _ = db.apply_operation(.LiquidityPoolDeposit(deposit))?
+    assert db.get_balance(acct, share).amount == 500_000
+    let exchange = bitshares.protocol.LiquidityPoolExchangeOperation {}
+    exchange.account = acct
+    exchange.pool = pid
+    exchange.amount_to_sell = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    exchange.min_to_receive = bitshares.protocol.Asset.new(1, usd)
+    let _ = db.apply_operation(.LiquidityPoolExchange(exchange))?
+    assert db.get_balance(acct, usd).amount > 1_100_000
+    let withdraw = bitshares.protocol.LiquidityPoolWithdrawOperation {}
+    withdraw.account = acct
+    withdraw.pool = pid
+    withdraw.share_amount = bitshares.protocol.Asset.new(500_000, share)
+    let _ = db.apply_operation(.LiquidityPoolWithdraw(withdraw))?
+    assert db.get_balance(acct, share).amount == 0
+}
+
+test "samet fund create borrow repay delete" {
+    let db = bitshares.chain.Database.new()
+    let owner = bitshares.protocol.account_id(0)
+    let borrower = bitshares.protocol.account_id(1)
+    fund(mut db, owner, 1_000_000)?
+    fund(mut db, borrower, 100_000)?
+    let create = bitshares.protocol.SametFundCreateOperation {}
+    create.owner_account = owner
+    create.asset_type = bitshares.protocol.asset_id(0)
+    create.balance = 500_000
+    create.fee_rate = 1000
+    let res = db.apply_operation(.SametFundCreate(create))?
+    let fid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 500_000
+    let borrow = bitshares.protocol.SametFundBorrowOperation {}
+    borrow.borrower = borrower
+    borrow.fund_id = fid
+    borrow.borrow_amount = bitshares.protocol.Asset.new(200_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.SametFundBorrow(borrow))?
+    assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 300_000
+    let repay = bitshares.protocol.SametFundRepayOperation {}
+    repay.account = borrower
+    repay.fund_id = fid
+    repay.repay_amount = bitshares.protocol.Asset.new(200_000, bitshares.protocol.asset_id(0))
+    repay.fund_fee = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.SametFundRepay(repay))?
+    assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 99_000
+    let del = bitshares.protocol.SametFundDeleteOperation {}
+    del.owner_account = owner
+    del.fund_id = fid
+    let _ = db.apply_operation(.SametFundDelete(del))?
+    assert db.samet_funds.len() == 0
+}
+
+test "ticket create and update" {
+    let db = bitshares.chain.Database.new()
+    let acct = bitshares.protocol.account_id(0)
+    fund(mut db, acct, 1_000_000)?
+    let create = bitshares.protocol.TicketCreateOperation {}
+    create.account = acct
+    create.target_type = bitshares.protocol.TICKET_LOCK_180_DAYS
+    create.amount = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    let res = db.apply_operation(.TicketCreate(create))?
+    let tid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    assert db.get_balance(acct, bitshares.protocol.asset_id(0)).amount == 900_000
+    let update = bitshares.protocol.TicketUpdateOperation {}
+    update.ticket = tid
+    update.account = acct
+    update.target_type = bitshares.protocol.TICKET_LOCK_360_DAYS
+    let _ = db.apply_operation(.TicketUpdate(update))?
+    let ticket = db.tickets.lookup(tid) ?? bitshares.chain.TicketObject {}
+    assert ticket.target_type == bitshares.protocol.TICKET_LOCK_360_DAYS
+}
+
+test "custom authority create update delete" {
+    let db = bitshares.chain.Database.new()
+    let acct = bitshares.protocol.account_id(0)
+    let ca = bitshares.protocol.CustomAuthorityCreateOperation {}
+    ca.account = acct
+    ca.enabled = true
+    ca.valid_from = bitshares.protocol.TimePointSec { sec_since_epoch: 0 }
+    ca.valid_to = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    ca.operation_type = 0
+    let res = db.apply_operation(.CustomAuthorityCreate(ca))?
+    let cid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    assert db.custom_authorities.len() == 1
+    let upd = bitshares.protocol.CustomAuthorityUpdateOperation {}
+    upd.account = acct
+    upd.authority_to_update = cid
+    upd.new_enabled = .Some(false)
+    let _ = db.apply_operation(.CustomAuthorityUpdate(upd))?
+    assert (db.custom_authorities.lookup(cid) ?? bitshares.chain.CustomAuthorityObject {}).enabled == false
+    let del = bitshares.protocol.CustomAuthorityDeleteOperation {}
+    del.account = acct
+    del.authority_to_delete = cid
+    let _ = db.apply_operation(.CustomAuthorityDelete(del))?
+    assert db.custom_authorities.len() == 0
+}
+
+test "credit offer accept and repay" {
+    let db = bitshares.chain.Database.new()
+    let owner = bitshares.protocol.account_id(0)
+    let borrower = bitshares.protocol.account_id(1)
+    let collateral = create_asset(mut db, owner, "COLL", 1_000_000_000)?
+    fund(mut db, owner, 1_000_000)?
+    fund(mut db, borrower, 500_000)?
+    // Borrower needs collateral asset.
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = owner
+    issue.asset_to_issue = bitshares.protocol.Asset.new(500_000, collateral)
+    issue.issue_to_account = borrower
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    let create = bitshares.protocol.CreditOfferCreateOperation {}
+    create.owner_account = owner
+    create.asset_type = bitshares.protocol.asset_id(0)
+    create.balance = 500_000
+    create.min_deal_amount = 1000
+    create.fee_rate = 100
+    create.enabled = true
+    create.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 100000 }
+    let res = db.apply_operation(.CreditOfferCreate(create))?
+    let oid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    let accept = bitshares.protocol.CreditOfferAcceptOperation {}
+    accept.borrower = borrower
+    accept.offer_id = oid
+    accept.borrow_amount = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    accept.collateral = bitshares.protocol.Asset.new(200_000, collateral)
+    accept.max_fee_rate = 1000
+    let ares = db.apply_operation(.CreditOfferAccept(accept))?
+    let did = match ares { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 600_000
+    let repay = bitshares.protocol.CreditDealRepayOperation {}
+    repay.account = borrower
+    repay.deal_id = did
+    repay.repay_amount = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    repay.credit_fee = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.CreditDealRepay(repay))?
+    assert db.credit_deals.len() == 0
+    assert db.get_balance(borrower, collateral).amount == 500_000
+}

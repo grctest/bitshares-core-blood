@@ -1,0 +1,121 @@
+// Ported from graphene/chain/transfer_evaluator.cpp and confidential_evaluator.cpp
+namespace bitshares.chain
+
+pub fn apply_transfer(mut db: Database, op: bitshares.protocol.TransferOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    if op.amount.amount <= 0 { fail ChainError.new(TRANSFER_FROM_ACCOUNT_NOT_WHITELISTED, "transfer amount must be positive") }
+    let from_acc = db.require_account(op.from)?
+    let to_acc = db.require_account(op.to)?
+    let asset_obj = db.require_asset(op.amount.asset_id)?
+    if !is_authorized_asset(db, from_acc, asset_obj) {
+        fail ChainError.new(TRANSFER_FROM_ACCOUNT_NOT_WHITELISTED, "from account is not whitelisted for asset")
+    }
+    if !is_authorized_asset(db, to_acc, asset_obj) {
+        fail ChainError.new(TRANSFER_TO_ACCOUNT_NOT_WHITELISTED, "to account is not whitelisted for asset")
+    }
+    if asset_obj.is_transfer_restricted() {
+        if from_acc.id != asset_obj.issuer && to_acc.id != asset_obj.issuer {
+            fail ChainError.new(TRANSFER_RESTRICTED_TRANSFER_ASSET, "asset has transfer_restricted flag enabled")
+        }
+    }
+    let balance = db.get_balance(op.from, op.amount.asset_id)
+    if balance.amount < op.amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Insufficient Balance: unable to transfer")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount)?
+    db.adjust_balance(op.from, neg)?
+    db.adjust_balance(op.to, op.amount)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_override_transfer(mut db: Database, op: bitshares.protocol.OverrideTransferOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset_obj = db.require_asset(op.amount.asset_id)?
+    if !asset_obj.can_override() {
+        fail ChainError.new(LIMIT_ORDER_CREATE_INSUFFICIENT_BALANCE, "override_transfer not permitted for asset")
+    }
+    if asset_obj.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    let from_acc = db.require_account(op.from)?
+    let to_acc = db.require_account(op.to)?
+    if !is_authorized_asset(db, to_acc, asset_obj) {
+        fail ChainError.new(TRANSFER_TO_ACCOUNT_NOT_WHITELISTED, "to account is not allowed to transact the asset")
+    }
+    if db.get_balance(op.from, op.amount.asset_id).amount < op.amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for override transfer")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount)?
+    db.adjust_balance(op.from, neg)?
+    db.adjust_balance(op.to, op.amount)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_transfer_to_blind(mut db: Database, op: bitshares.protocol.TransferToBlindOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.TransferToBlindOperation.validate(op)?
+    let _from = db.require_account(op.from)?
+    let _asset = db.require_asset(op.amount.asset_id)?
+    if db.get_balance(op.from, op.amount.asset_id).amount < op.amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for transfer_to_blind")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount)?
+    db.adjust_balance(op.from, neg)?
+    let dyn = db.require_dynamic(op.amount.asset_id)?
+    dyn.confidential_supply += op.amount.amount
+    db.asset_dynamic.insert(_asset.dynamic_asset_data_id, dyn)
+    for output in op.outputs {
+        let bbo = BlindedBalanceObject {}
+        bbo.id = db.next_id(2, IMPL_BLINDED_BALANCE_TYPE)
+        bbo.commitment = output.commitment
+        bbo.asset_id = op.amount.asset_id
+        bbo.owner = output.owner.clone()
+        db.blinded_balances.insert(bbo.id, bbo)
+    }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_blind_transfer(mut db: Database, op: bitshares.protocol.BlindTransferOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.BlindTransferOperation.validate(op)?
+    // Consume matching blind inputs and create outputs.
+    for input in op.inputs {
+        let ids = db.blinded_balances.keys()
+        let matched: Option<bitshares.protocol.ObjectId> = .None
+        for id in ids {
+            let bbo = db.blinded_balances.lookup(id) ?? BlindedBalanceObject {}
+            if bbo.commitment == input.commitment { matched = .Some(id) }
+        }
+        match matched {
+            .Some(id) => { let _ = db.blinded_balances.remove(id) },
+            .None => fail ChainError.new(op_evaluate_code(40), "unknown commitment in blind transfer"),
+        }
+    }
+    for output in op.outputs {
+        let bbo = BlindedBalanceObject {}
+        bbo.id = db.next_id(2, IMPL_BLINDED_BALANCE_TYPE)
+        bbo.commitment = output.commitment
+        bbo.asset_id = op.fee.asset_id
+        bbo.owner = output.owner.clone()
+        db.blinded_balances.insert(bbo.id, bbo)
+    }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_transfer_from_blind(mut db: Database, op: bitshares.protocol.TransferFromBlindOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.TransferFromBlindOperation.validate(op)?
+    for input in op.inputs {
+        let ids = db.blinded_balances.keys()
+        let matched: Option<bitshares.protocol.ObjectId> = .None
+        for id in ids {
+            let bbo = db.blinded_balances.lookup(id) ?? BlindedBalanceObject {}
+            if bbo.commitment == input.commitment { matched = .Some(id) }
+        }
+        match matched {
+            .Some(id) => { let _ = db.blinded_balances.remove(id) },
+            .None => fail ChainError.new(op_evaluate_code(41), "unknown commitment in transfer_from_blind"),
+        }
+    }
+    let _to = db.require_account(op.to)?
+    let asset = db.require_asset(op.amount.asset_id)?
+    let dyn = db.require_dynamic(op.amount.asset_id)?
+    if dyn.confidential_supply < op.amount.amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient confidential supply") }
+    dyn.confidential_supply -= op.amount.amount
+    db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+    db.adjust_balance(op.to, op.amount)?
+    bitshares.protocol.OperationResult.VoidResult
+}

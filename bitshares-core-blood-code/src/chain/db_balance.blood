@@ -1,0 +1,140 @@
+// Ported from graphene/chain/db_balance.cpp
+namespace bitshares.chain
+
+/// Creates or tops up a CDD vesting balance for lazy vesting deposits.
+pub fn Database.deposit_lazy_vesting(
+    mut db: Database,
+    ovbid: Option<bitshares.protocol.ObjectId>,
+    amount: i64,
+    req_vesting_seconds: u32,
+    balance_type: u8,
+    req_owner: bitshares.protocol.ObjectId,
+    require_vesting: bool
+) -> Option<bitshares.protocol.ObjectId> {
+    if amount == 0 { return .None }
+    let now = db.head_block_time()
+
+    match ovbid {
+        .Some(vbid) => {
+            match db.vesting_balances.lookup(vbid) {
+                .Some(vbo) => {
+                    let matches = match vbo.policy {
+                        .Cdd(p) => vbo.owner == req_owner && p.vesting_seconds == req_vesting_seconds,
+                        _ => false,
+                    }
+                    if matches {
+                        let mut_vbo = vbo
+                        if require_vesting {
+                            mut_vbo.deposit(now, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))
+                        } else {
+                            mut_vbo.deposit_vested(now, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))
+                        }
+                        db.vesting_balances.insert(vbid, mut_vbo)
+                        return .None
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    let vbo = VestingBalanceObject {}
+    vbo.id = db.next_id(1, bitshares.protocol.VESTING_BALANCE_OBJECT_TYPE)
+    vbo.owner = req_owner
+    vbo.balance = bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0))
+    vbo.balance_type = balance_type
+    let earned: i64 = if require_vesting { 0 } else { amount * req_vesting_seconds.to_i64() }
+    vbo.policy = .Cdd(CddVestingPolicy {
+        vesting_seconds: req_vesting_seconds,
+        coin_seconds_earned_hi: 0,
+        coin_seconds_earned_lo: earned.to_u64(),
+        start_claim: now,
+        coin_seconds_earned_last_update: now,
+    })
+    let new_id = vbo.id
+    db.vesting_balances.insert(new_id, vbo)
+    .Some(new_id)
+}
+
+pub fn Database.deposit_cashback(mut db: Database, acct: AccountObject, amount: i64, require_vesting: bool) {
+    if amount == 0 { return }
+    let acct_id = acct.id
+    let is_reserved = acct_id == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT)
+        || acct_id == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_WITNESS_ACCOUNT)
+        || acct_id == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_RELAXED_COMMITTEE_ACCOUNT)
+        || acct_id == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_NULL_ACCOUNT)
+        || acct_id == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_TEMP_ACCOUNT)
+    if is_reserved {
+        let dyn = db.get_core_dynamic_data()
+        dyn.current_supply -= amount
+        db.asset_dynamic.insert(dyn.id, dyn)
+        return
+    }
+    let new_vbid = db.deposit_lazy_vesting(
+        acct.cashback_vb,
+        amount,
+        db.global_property.parameters.cashback_vesting_period_seconds,
+        VESTING_CASHBACK,
+        acct_id,
+        require_vesting
+    )
+    match new_vbid {
+        .Some(vbid) => {
+            let updated = acct.clone()
+            updated.cashback_vb = .Some(vbid)
+            db.accounts.insert(acct_id, updated)
+            match db.get_account_stats_by_owner(acct_id) {
+                .Some(stat) => {
+                    stat.has_cashback_vb = true
+                    db.account_stats.insert(stat.id, stat)
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn Database.deposit_witness_pay(mut db: Database, wit_id: bitshares.protocol.ObjectId, amount: i64) {
+    if amount == 0 { return }
+    let wit = match db.witnesses.lookup(wit_id) {
+        .Some(w) => w,
+        .None => return,
+    }
+    let new_vbid = db.deposit_lazy_vesting(
+        wit.pay_vb,
+        amount,
+        db.global_property.parameters.witness_pay_vesting_seconds,
+        VESTING_WITNESS,
+        wit.witness_account,
+        true
+    )
+    match new_vbid {
+        .Some(vbid) => {
+            wit.pay_vb = .Some(vbid)
+            db.witnesses.insert(wit_id, wit)
+        },
+        .None => (),
+    }
+}
+
+test "lazy vesting creates and reuses cdd balance" {
+    let db = Database.new()
+    let owner = bitshares.protocol.account_id(1)
+    let first = db.deposit_lazy_vesting(.None, 1000, 3600, VESTING_WITNESS, owner, true)
+    assert first is .Some(_)
+    let second = db.deposit_lazy_vesting(first, 500, 3600, VESTING_WITNESS, owner, true)
+    assert second is .None
+    match first {
+        .Some(id) => {
+            let vbo = db.vesting_balances.lookup(id)
+            assert vbo is .Some(_)
+            match vbo {
+                .Some(v) => assert v.balance.amount == 1500,
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}

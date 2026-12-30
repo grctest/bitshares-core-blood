@@ -1,0 +1,94 @@
+// Ported from graphene/chain/vote_count.hpp (see bitshares-core issue #533)
+namespace bitshares.chain
+
+/// Keeps track of vote totals while constructing an authority object.
+/// Weights are scaled into uint16_t by shifting down the larger totals so
+/// that the total remains representable in uint32_t.
+pub struct VoteCounter {
+    pub last_votes: u64 = 0xffffffffffffffff
+    pub total_votes: u64 = 0
+    pub bitshift: i32 = -1
+    pub auth: bitshares.protocol.Authority = bitshares.protocol.Authority {}
+}
+
+fn highest_bit(v: u64) -> i32 {
+    if v == 0 { return -1 }
+    let x = v
+    let bit: i32 = -1
+    while x > 0 {
+        bit += 1
+        x >>= 1
+    }
+    bit
+}
+
+pub fn VoteCounter.new() -> VoteCounter { VoteCounter {} }
+
+pub fn VoteCounter.scaled_votes(mut vc: VoteCounter, votes: u64) -> u16 {
+    if votes == 0 { return 0 }
+    if votes <= vc.last_votes { vc.last_votes = votes }
+    if vc.bitshift == -1 {
+        let msb = highest_bit(votes)
+        vc.bitshift = if msb - 15 > 0 { msb - 15 } else { 0 }
+    }
+    let shift = if vc.bitshift > 0 { vc.bitshift.to_u32() } else { 0u32 }
+    let shifted = votes >> shift
+    let scaled = if shifted == 0 { 1u64 } else { shifted }
+    let capped = if scaled > 0xffff { 0xffffu64 } else { scaled }
+    vc.total_votes += capped
+    capped.to_u16()
+}
+
+pub fn VoteCounter.add_account(mut vc: VoteCounter, who: bitshares.protocol.ObjectId, votes: u64) {
+    let weight = vc.scaled_votes(votes)
+    if weight > 0 { vc.auth.add_account_authority(who, weight) }
+}
+
+pub fn VoteCounter.add_key(mut vc: VoteCounter, who: bitshares.protocol.PublicKey, votes: u64) {
+    let weight = vc.scaled_votes(votes)
+    if weight > 0 { vc.auth.add_authority(who, weight) }
+}
+
+pub fn VoteCounter.add_address(mut vc: VoteCounter, who: bitshares.protocol.Address, votes: u64) {
+    let weight = vc.scaled_votes(votes)
+    if weight > 0 { vc.auth.add_address_authority(who, weight) }
+}
+
+pub fn VoteCounter.is_empty(vc: VoteCounter) -> bool {
+    vc.total_votes == 0
+}
+
+/// Writes the constructed authority into out_auth, but only if at least one
+/// member was added.
+pub fn VoteCounter.finish(mut vc: VoteCounter) -> bitshares.protocol.Authority {
+    if vc.total_votes == 0 { return bitshares.protocol.Authority {} }
+    let total = if vc.total_votes > 0xffffffff { 0xffffffffu64 } else { vc.total_votes }
+    let weight = ((total >> 1) + 1).to_u32()
+    vc.auth.weight_threshold = weight
+    vc.auth.clone()
+}
+
+pub fn VoteCounter.take_authority(mut vc: VoteCounter) -> bitshares.protocol.Authority {
+    let out = vc.finish()
+    vc.auth = bitshares.protocol.Authority {}
+    out
+}
+
+test "vote counter scales large stake and builds threshold" {
+    let vc = VoteCounter.new()
+    vc.add_account(bitshares.protocol.account_id(1), 1000000)
+    vc.add_account(bitshares.protocol.account_id(2), 500000)
+    assert !vc.is_empty()
+    let auth = vc.finish()
+    // 1,000,000 has msb 19, shift 4 -> weights 62500 and 31250.
+    assert auth.account_auths.len() == 2
+    assert auth.weight_threshold == ((62500 + 31250) >> 1) + 1
+}
+
+test "empty vote counter produces empty authority" {
+    let vc = VoteCounter.new()
+    assert vc.is_empty()
+    let auth = vc.finish()
+    assert auth.weight_threshold == 0
+    assert auth.num_auths() == 0
+}

@@ -1,0 +1,139 @@
+// Ported from graphene/wallet/wallet_asset.cpp
+namespace bitshares.wallet
+
+pub fn WalletApi.create_asset(mut api: WalletApi, issuer: str, symbol: str, precision: u8, common: bitshares.protocol.AssetOptions, bitasset_opts: Option<bitshares.protocol.BitassetOptions>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let issuer_account = api.require_account(issuer)?
+    if api.get_asset(symbol) is .Some(_) {
+        fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "Asset with that symbol already exists!")
+    }
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = issuer_account.id
+    op.symbol = symbol.clone()
+    op.precision = precision
+    op.common_options = common.clone()
+    match bitasset_opts { .Some(b) => op.bitasset_opts = .Some(b), .None => () }
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetCreate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.issue_asset(mut api: WalletApi, to_account: str, amount: str, symbol_or_id: str, memo: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let to = api.require_account(to_account)?
+    let asset = api.require_asset(symbol_or_id)?
+    let op = bitshares.protocol.AssetIssueOperation {}
+    op.issuer = asset.issuer
+    op.asset_to_issue = asset.amount_from_string(amount)?
+    op.issue_to_account = to.id
+    if memo.len() > 0 {
+        let md = bitshares.protocol.MemoData {}
+        md.to = to.options.memo_key
+        md.message = std.bytes.of_str(memo)
+        op.memo = .Some(md)
+    }
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetIssue(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.update_asset(mut api: WalletApi, symbol_or_id: str, new_issuer: Option<str>, new_options: bitshares.protocol.AssetOptions, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset = api.require_asset(symbol_or_id)?
+    let op = bitshares.protocol.AssetUpdateOperation {}
+    op.issuer = asset.issuer
+    op.asset_to_update = asset.id
+    match new_issuer {
+        .Some(ni) => {
+            let new_acct = api.require_account(ni)?
+            op.new_issuer = .Some(new_acct.id)
+        },
+        .None => (),
+    }
+    op.new_options = new_options.clone()
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetUpdate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.update_asset_issuer(mut api: WalletApi, symbol_or_id: str, new_issuer: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset = api.require_asset(symbol_or_id)?
+    let new_acct = api.require_account(new_issuer)?
+    let op = bitshares.protocol.AssetUpdateIssuerOperation {}
+    op.issuer = asset.issuer
+    op.asset_to_update = asset.id
+    op.new_issuer = new_acct.id
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetUpdateIssuer(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.update_bitasset(mut api: WalletApi, symbol_or_id: str, new_options: bitshares.protocol.BitassetOptions, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset = api.require_asset(symbol_or_id)?
+    let op = bitshares.protocol.AssetUpdateBitassetOperation {}
+    op.issuer = asset.issuer
+    op.asset_to_update = asset.id
+    op.new_options = new_options.clone()
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetUpdateBitasset(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.update_asset_feed_producers(mut api: WalletApi, symbol_or_id: str, new_feed_producers: Vec<str>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset = api.require_asset(symbol_or_id)?
+    let op = bitshares.protocol.AssetUpdateFeedProducersOperation {}
+    op.issuer = asset.issuer
+    op.asset_to_update = asset.id
+    for name in new_feed_producers {
+        let acct = api.require_account(name)?
+        op.new_feed_producers.push(acct.id)
+    }
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetUpdateFeedProducers(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.publish_asset_feed(mut api: WalletApi, publishing_account: str, symbol_or_id: str, feed: bitshares.protocol.PriceFeed, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let publisher = api.require_account(publishing_account)?
+    let asset = api.require_asset(symbol_or_id)?
+    let op = bitshares.protocol.AssetPublishFeedOperation {}
+    op.publisher = publisher.id
+    op.asset_id = asset.id
+    op.feed = feed
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetPublishFeed(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.fund_asset_fee_pool(mut api: WalletApi, from: str, symbol_or_id: str, amount: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let from_acct = api.require_account(from)?
+    let asset = api.require_asset(symbol_or_id)?
+    let core = api.require_asset("BTS")?
+    let op = bitshares.protocol.AssetFundFeePoolOperation {}
+    op.from_account = from_acct.id
+    op.asset_id = asset.id
+    op.amount = core.amount_from_string(amount)?.amount
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetFundFeePool(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.claim_asset_fee_pool(mut api: WalletApi, symbol_or_id: str, amount: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset = api.require_asset(symbol_or_id)?
+    let core = api.require_asset("BTS")?
+    let op = bitshares.protocol.AssetClaimPoolOperation {}
+    op.issuer = asset.issuer
+    op.asset_id = asset.id
+    op.amount_to_claim = core.amount_from_string(amount)?
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetClaimPool(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.reserve_asset(mut api: WalletApi, from: str, amount: str, symbol_or_id: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let from_acct = api.require_account(from)?
+    let asset = api.require_asset(symbol_or_id)?
+    let op = bitshares.protocol.AssetReserveOperation {}
+    op.payer = from_acct.id
+    op.amount_to_reserve = asset.amount_from_string(amount)?
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AssetReserve(op))
+    api.submit_transaction(tx, broadcast)?
+}

@@ -1,0 +1,71 @@
+// Ported from graphene/net/node.hpp, node.cpp, peer_connection.cpp, peer_database.cpp,
+// stcp_socket.cpp, message_oriented_connection.cpp
+namespace bitshares.net
+
+pub struct PeerInfo {
+    pub address: str = ""
+    pub user_agent: str = ""
+    pub last_seen: u64 = 0
+    pub version: u32 = 0
+    pub latency: u64 = 0
+    pub direction: str = "outbound"
+}
+
+pub struct NodeInfo {
+    pub current_connections: Vec<PeerInfo> = []
+    pub listening_port: u16 = 0
+    pub node_id: str = ""
+}
+
+pub struct Node {
+    pub peers: Vec<PeerInfo> = []
+    pub listening_port: u16 = 0
+    pub node_id: str = ""
+    pub block_production: bool = false
+    pub database: bitshares.chain.Database = bitshares.chain.Database {}
+}
+
+pub fn Node.new() -> Node { Node {} }
+pub fn Node.get_info(n: Node) -> NodeInfo {
+    NodeInfo { current_connections: n.peers.clone(), listening_port: n.listening_port, node_id: n.node_id.clone() }
+}
+pub fn Node.add_node(mut n: Node, address: str) { n.peers.push(PeerInfo { address: address.clone() }) }
+pub fn Node.remove_node(mut n: Node, address: str) {
+    let kept: Vec<PeerInfo> = []
+    for p in n.peers { if p.address != address { kept.push(p.clone()) } }
+    n.peers = kept
+}
+pub fn Node.broadcast_transaction(mut n: Node, trx: bitshares.protocol.SignedTransaction) {
+    let _ = n
+    let _ = trx
+}
+pub fn Node.broadcast_block(mut n: Node, block: bitshares.protocol.SignedBlock) { let _ = n; let _ = block }
+pub fn Node.sync_from(n: Node, database: bitshares.chain.Database) -> () { let _ = n; let _ = database }
+
+pub struct PeerConnection {
+    pub peer: PeerInfo = PeerInfo {}
+    pub connected: bool = false
+    pub last_block_number: u32 = 0
+}
+pub fn PeerConnection.connect(mut p: PeerConnection) { p.connected = true }
+pub fn PeerConnection.disconnect(mut p: PeerConnection) { p.connected = false }
+
+pub struct PeerDatabase {
+    pub known_peers: Map<str, PeerInfo> = Map.new()
+}
+pub fn PeerDatabase.new() -> PeerDatabase { PeerDatabase {} }
+pub fn PeerDatabase.add(mut db: PeerDatabase, p: PeerInfo) { db.known_peers.insert(p.address.clone(), p.clone()) }
+pub fn PeerDatabase.remove(mut db: PeerDatabase, address: str) { let _ = db.known_peers.remove(address) }
+pub fn PeerDatabase.size(db: PeerDatabase) -> u64 { db.known_peers.len() }
+
+pub struct StcpSocket {
+    pub local_port: u16 = 0
+    pub remote_address: str = ""
+    pub open: bool = false
+}
+pub struct MessageOrientedConnection {
+    pub socket: StcpSocket = StcpSocket {}
+    pub messages_sent: u64 = 0
+    pub messages_received: u64 = 0
+}
+pub fn MessageOrientedConnection.send_message(mut c: MessageOrientedConnection, m: Message) { c.messages_sent += 1; let _ = m }

@@ -1,0 +1,33 @@
+// Ported from graphene/protocol/worker.hpp
+namespace bitshares.protocol
+
+pub struct VestingBalanceWorkerInitializer {
+    pub pay_vesting_period_days: u16 = 0
+}
+pub struct BurnWorkerInitializer {}
+pub struct RefundWorkerInitializer {}
+
+pub enum WorkerInitializer {
+    Refund(RefundWorkerInitializer)
+    VestingBalance(VestingBalanceWorkerInitializer)
+    Burn(BurnWorkerInitializer)
+}
+
+pub struct WorkerCreateOperation {
+    pub fee: Asset = Asset {}
+    pub owner: ObjectId = ObjectId { number: 0 }
+    pub work_begin_date: TimePointSec = TimePointSec {}
+    pub work_end_date: TimePointSec = TimePointSec {}
+    pub daily_pay: i64 = 0
+    pub name: str = ""
+    pub url: str = ""
+    pub initializer: WorkerInitializer = .Refund(RefundWorkerInitializer {})
+}
+pub fn WorkerCreateOperation.fee_payer(op: WorkerCreateOperation) -> ObjectId { op.owner }
+pub fn WorkerCreateOperation.validate(op: WorkerCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.daily_pay < 0 { fail AssertionFailed.new(ERR_VALIDATION, "negative daily pay") }
+    if op.name.len() > GRAPHENE_MAX_WORKER_NAME_LENGTH { fail AssertionFailed.new(ERR_VALIDATION, "worker name too long") }
+    if op.url.len() > GRAPHENE_MAX_URL_LENGTH { fail AssertionFailed.new(ERR_VALIDATION, "worker url too long") }
+    if op.work_begin_date > op.work_end_date { fail AssertionFailed.new(ERR_VALIDATION, "work begin after end") }
+}

@@ -1,0 +1,18 @@
+// Ported from graphene/protocol/pts_address.hpp and pts_address.cpp
+namespace bitshares.protocol
+
+@derive(Copy, Eq, Ord)
+pub struct PtsAddress {
+    pub addr: [u8; 25] = [0; 25]
+}
+
+pub fn PtsAddress.default_version() -> u8 { 56 }
+pub fn PtsAddress.version(a: PtsAddress) -> u8 { a.addr[0] }
+pub fn PtsAddress.is_valid(a: PtsAddress) -> bool {
+    // A valid PTS address has a non-zero version and non-zero payload.
+    let nonzero = false
+    for b in a.addr {
+        if b != 0 { nonzero = true }
+    }
+    a.addr[0] != 0 && nonzero
+}

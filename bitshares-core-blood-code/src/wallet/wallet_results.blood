@@ -1,0 +1,99 @@
+// Ported from graphene/wallet/wallet_results.cpp
+namespace bitshares.wallet
+
+pub fn WalletApi.get_vesting_balances(api: WalletApi, account_name: str) -> Vec<VestingBalanceObjectWithInfo> {
+    let out: Vec<VestingBalanceObjectWithInfo> = []
+    let target = api.get_account(account_name)
+    let ids = api.impl.db.vesting_balances.keys()
+    for id in ids {
+        let vbo = api.impl.db.vesting_balances.lookup(id) ?? bitshares.chain.VestingBalanceObject {}
+        let matched = match target {
+            .Some(a) => vbo.owner == a.id || vbo.id == a.id,
+            .None => false,
+        }
+        if matched || vbo.id.to_string() == account_name {
+            let info = VestingBalanceObjectWithInfo {}
+            info.vbo = vbo.clone()
+            info.allowed_withdraw = vbo.get_allowed_withdraw(api.impl.db.head_block_time())
+            info.allowed_withdraw_time = api.impl.db.head_block_time()
+            out.push(info)
+        }
+    }
+    out
+}
+
+pub fn WalletApi.withdraw_vesting(mut api: WalletApi, witness_name: str, amount: str, asset_symbol_or_id: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(witness_name)?
+    let asset = api.require_asset(asset_symbol_or_id)?
+    let amount_asset = asset.amount_from_string(amount)?
+    // Find a vesting balance owned by the account.
+    let mut_vbid: Option<bitshares.protocol.ObjectId> = .None
+    let ids = api.impl.db.vesting_balances.keys()
+    for id in ids {
+        let vbo = api.impl.db.vesting_balances.lookup(id) ?? bitshares.chain.VestingBalanceObject {}
+        if vbo.owner == acct.id { mut_vbid = .Some(id) }
+    }
+    let vbid = match mut_vbid {
+        .Some(v) => v,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "no vesting balance found"),
+    }
+    let op = bitshares.protocol.VestingBalanceWithdrawOperation {}
+    op.vesting_balance = vbid
+    op.owner = acct.id
+    op.amount = amount_asset
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.VestingBalanceWithdraw(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.get_order_book(api: WalletApi, base: str, quote: str, limit: u32) -> bitshares.app.OrderBook {
+    let book = bitshares.app.OrderBook { base: base.clone(), quote: quote.clone() }
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    let orders = dapi.get_limit_orders(base, quote, limit)
+    for o in orders {
+        let entry = bitshares.app.Order {}
+        entry.price = bitshares.app.price_to_string(o.sell_price, 5, 5)
+        entry.quote = quote.clone()
+        entry.base = base.clone()
+        entry.id = o.id
+        entry.owner_id = o.seller
+        entry.expiration = o.expiration
+        if o.sell_price.base.asset_id == o.sell_price.quote.asset_id {
+            book.asks.push(entry)
+        } else if o.sell_price.base.asset_id == bitshares.protocol.asset_id(0) {
+            book.bids.push(entry)
+        } else {
+            book.asks.push(entry)
+        }
+    }
+    book
+}
+
+pub fn WalletApi.get_account_history_by_operations(api: WalletApi, account_name_or_id: str, operation_types: Vec<u16>, start: u32, limit: u32) -> AccountHistoryOperationDetail {
+    let _ = start
+    let detail = AccountHistoryOperationDetail {}
+    let hist = api.get_account_history(account_name_or_id, limit)
+    for od in hist {
+        let matched = operation_types.len() == 0
+        for t in operation_types { if t.to_u8() == od.op.op.tag() { matched = true } }
+        if matched {
+            let ex = OperationDetailEx {}
+            ex.memo = od.memo.clone()
+            ex.description = od.description.clone()
+            ex.op = od.op.clone()
+            detail.details.push(ex)
+        }
+    }
+    detail.result_count = detail.details.len().to_u32()
+    detail.total_count = detail.result_count
+    detail
+}
+
+pub fn WalletApi.get_relative_account_history(api: WalletApi, account_name_or_id: str, stop: u32, limit: u32, start: u32) -> Vec<OperationDetail> {
+    let _ = (stop, start)
+    api.get_account_history(account_name_or_id, limit)
+}
+
+pub fn WalletApi.get_account_id_from_string(api: WalletApi, name_or_id: str) -> Option<bitshares.protocol.ObjectId> {
+    api.get_account_id(name_or_id)
+}

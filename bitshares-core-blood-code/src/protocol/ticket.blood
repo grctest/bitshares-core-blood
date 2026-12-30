@@ -1,0 +1,35 @@
+// Ported from graphene/protocol/ticket.hpp
+namespace bitshares.protocol
+
+pub const TICKET_LIQUID: u32 = 0
+pub const TICKET_LOCK_180_DAYS: u32 = 1
+pub const TICKET_LOCK_360_DAYS: u32 = 2
+pub const TICKET_LOCK_720_DAYS: u32 = 3
+pub const TICKET_LOCK_FOREVER: u32 = 4
+pub const TICKET_TYPE_COUNT: u32 = 5
+
+pub struct TicketCreateOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub target_type: u32 = 0
+    pub amount: Asset = Asset {}
+}
+pub fn TicketCreateOperation.fee_payer(op: TicketCreateOperation) -> ObjectId { op.account }
+pub fn TicketCreateOperation.validate(op: TicketCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.target_type >= TICKET_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid ticket type") }
+    if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+}
+
+pub struct TicketUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub ticket: ObjectId = ObjectId { number: 0 }
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub target_type: u32 = 0
+    pub amount_for_new_target: Option<Asset> = .None
+}
+pub fn TicketUpdateOperation.fee_payer(op: TicketUpdateOperation) -> ObjectId { op.account }
+pub fn TicketUpdateOperation.validate(op: TicketUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.target_type >= TICKET_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid ticket type") }
+}

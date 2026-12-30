@@ -1,0 +1,142 @@
+// Fixed-width 128-bit helpers used by graphene asset and price arithmetic.
+namespace bitshares.protocol
+
+/// Unsigned 128-bit integer as two 64-bit limbs, high first.
+@derive(Copy, Eq, Ord)
+pub struct U128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+pub fn U128.zero() -> U128 { U128 { hi: 0, lo: 0 } }
+
+pub fn U128.from_u64(v: u64) -> U128 { U128 { hi: 0, lo: v } }
+
+pub fn U128.to_u64_checked(x: U128) -> Option<u64> {
+    if x.hi == 0 { .Some(x.lo) } else { .None }
+}
+
+pub fn U128.compare(a: U128, b: U128) -> std.Ordering {
+    if a.hi < b.hi { .Less } else if a.hi > b.hi { .Greater }
+    else if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal }
+}
+
+pub fn U128.add(a: U128, b: U128) -> U128 {
+    let lo = a.lo.wrapping_add(b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    U128 { hi: a.hi.wrapping_add(b.hi).wrapping_add(carry), lo: lo }
+}
+
+pub fn U128.sub(a: U128, b: U128) -> U128 {
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    U128 { hi: a.hi.wrapping_sub(b.hi).wrapping_sub(borrow), lo: a.lo.wrapping_sub(b.lo) }
+}
+
+pub fn U128.shl1(x: U128) -> U128 {
+    U128 { hi: (x.hi << 1) | (x.lo >> 63), lo: x.lo << 1 }
+}
+
+pub fn U128.bit_at(x: U128, bit: u64) -> bool {
+    if bit < 64 { ((x.lo >> bit) & 1) == 1 } else { ((x.hi >> (bit - 64)) & 1) == 1 }
+}
+
+pub fn U128.set_bit(mut x: U128, bit: u64) {
+    if bit < 64 { x.lo |= 1 << bit } else { x.hi |= 1 << (bit - 64) }
+}
+
+/// Full 64x64 -> 128 multiply.
+pub fn mul_u128(a: u64, b: u64) -> U128 {
+    let a0 = a & 0xffff_ffff
+    let a1 = a >> 32
+    let b0 = b & 0xffff_ffff
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32) + (p01 & 0xffff_ffff) + (p10 & 0xffff_ffff)
+    let lo = (p00 & 0xffff_ffff) | (mid << 32)
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+    U128 { hi: hi, lo: lo }
+}
+
+/// Division of a 128-bit integer by a 64-bit integer, returning (quotient, remainder).
+/// Precondition: divisor > 0. Quotient may not fit 64 bits; returns full quotient.
+pub fn divmod_u128(num: U128, divisor: u64) -> (U128, u64) {
+    let q = U128.zero()
+    let r: u64 = 0
+    loop (bit: u64 = 128) {
+        if bit == 0 { break }
+        let next = bit - 1
+        // r = (r << 1) | bit(num, next), track carry out of 64 bits
+        let high = r >> 63
+        r = (r << 1) | (if U128.bit_at(num, next) { 1 } else { 0 })
+        if high == 1 || r >= divisor {
+            r = r.wrapping_sub(divisor)
+            U128.set_bit(mut q, next)
+        }
+        continue(next)
+    }
+    (q, r)
+}
+
+/// a * b / c with floor rounding, failing on overflow of the result or divide by zero.
+pub fn mul_div_floor(a: u64, b: u64, c: u64) -> u64 fails { std.DivByZero, std.Overflow } {
+    if c == 0 { fail std.DivByZero {} }
+    let p = mul_u128(a, b)
+    let (q, _) = divmod_u128(p, c)
+    match q.to_u64_checked() {
+        .Some(v) => v,
+        .None => fail std.Overflow {},
+    }
+}
+
+/// (a * b + c - 1) / c with ceiling rounding.
+pub fn mul_div_ceil(a: u64, b: u64, c: u64) -> u64 fails { std.DivByZero, std.Overflow } {
+    if c == 0 { fail std.DivByZero {} }
+    let p = mul_u128(a, b)
+    let (q, r) = divmod_u128(p, c)
+    let extra: u64 = if r > 0 { 1 } else { 0 }
+    let out = q.add(U128.from_u64(extra))
+    match out.to_u64_checked() {
+        .Some(v) => v,
+        .None => fail std.Overflow {},
+    }
+}
+
+pub fn gcd_u64(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x } else { continue(y, x % y) }
+    }
+}
+
+/// Reduced rational number matching boost::rational<int32_t> / uint128_t usages.
+@derive(Copy, Eq, Ord)
+pub struct Rational {
+    pub numerator: i64
+    pub denominator: i64
+}
+
+pub fn Rational.new(num: i64, den: i64) -> Rational fails { std.DivByZero } {
+    if den == 0 { fail std.DivByZero {} }
+    let n = if den < 0 { -num } else { num }
+    let d = if den < 0 { -den } else { den }
+    let an: u64 = if n < 0 { (-n).to_u64() } else { n.to_u64() }
+    let ad: u64 = if d < 0 { (-d).to_u64() } else { d.to_u64() }
+    let g = gcd_u64(an, ad).to_i64()
+    Rational { numerator: n / g, denominator: d / g }
+}
+
+pub fn U128.shr1(x: U128) -> U128 {
+    U128 { hi: x.hi >> 1, lo: (x.lo >> 1) | (x.hi << 63) }
+}
+
+pub fn U128.bit_len(x: U128) -> u64 {
+    if x.hi != 0 {
+        128u64 - x.hi.leading_zeros()
+    } else if x.lo != 0 {
+        64u64 - x.lo.leading_zeros()
+    } else {
+        0
+    }
+}

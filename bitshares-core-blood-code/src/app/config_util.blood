@@ -1,0 +1,33 @@
+// Ported from graphene/app/config_util.hpp and config_util.cpp
+namespace bitshares.app
+
+pub const DEFAULT_LOGGING_CONFIG: str = """
+[log.console_appender.stderr]
+stream=std_error
+
+[log.file_appender.default]
+filename=logs/default/default.log
+rotation_interval=60
+rotation_limit=7
+
+[logger.default]
+level=info
+appenders=stderr,default
+"""
+
+pub fn load_configuration_options(data_dir: str, config_file: str, options: Map<str, str>) -> Map<str, str> needs { std.sys.Fs } {
+    let result = options.clone()
+    let path = std.path.join(data_dir, config_file)
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if text.len() > 0 {
+        for line in text.lines() {
+            let l = line.trim()
+            if l.is_empty() || l.byte(0) == '#' || l.byte(0) == '[' { continue }
+            let kv = try { l.split_once("=")? } catch { std.NotFound { .. } => continue }
+            result.insert(kv.before.trim().clone(), kv.after.trim().clone())
+        }
+    }
+    result
+}
+
+pub fn write_default_logging_config() -> str { DEFAULT_LOGGING_CONFIG.clone() }

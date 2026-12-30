@@ -1,0 +1,94 @@
+// Ported from graphene/protocol/htlc.hpp
+namespace bitshares.protocol
+
+@derive(Copy, Eq)
+pub struct HtlcAlgoSha256 { pub hash: [u8; 32] = [0; 32] }
+@derive(Copy, Eq)
+pub struct HtlcAlgoRipemd160 { pub hash: [u8; 20] = [0; 20] }
+@derive(Copy, Eq)
+pub struct HtlcAlgoSha1 { pub hash: [u8; 20] = [0; 20] }
+@derive(Copy, Eq)
+pub struct HtlcAlgoHash160 { pub hash: [u8; 20] = [0; 20] }
+
+pub enum HtlcHash {
+    Ripemd160(HtlcAlgoRipemd160)
+    Sha1(HtlcAlgoSha1)
+    Sha256(HtlcAlgoSha256)
+    Hash160(HtlcAlgoHash160)
+}
+
+pub struct HtlcCreateOperation {
+    pub fee: Asset = Asset {}
+    pub from: ObjectId = ObjectId { number: 0 }
+    pub to: ObjectId = ObjectId { number: 0 }
+    pub amount: Asset = Asset {}
+    pub preimage_hash: HtlcHash = .Sha256(HtlcAlgoSha256 {})
+    pub preimage_size: u16 = 0
+    pub claim_period_seconds: u32 = 0
+    pub memo: Option<MemoData> = .None
+}
+pub fn HtlcCreateOperation.fee_payer(op: HtlcCreateOperation) -> ObjectId { op.from }
+pub fn HtlcCreateOperation.validate(op: HtlcCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+    if op.preimage_size == 0 { fail AssertionFailed.new(ERR_VALIDATION, "preimage_size must be positive") }
+    if op.claim_period_seconds == 0 { fail AssertionFailed.new(ERR_VALIDATION, "claim period must be positive") }
+}
+pub fn HtlcCreateOperation.calculate_fee(op: HtlcCreateOperation, fee: u64, fee_per_day: u64, price_per_kb: u32) -> u64 {
+    let days = (op.claim_period_seconds.to_u64() + 86399) / 86400
+    let memo_len: u64 = match op.memo { .Some(m) => m.message.len(), .None => 0 }
+    fee + fee_per_day * days + calculate_data_fee(memo_len, price_per_kb.to_u64())
+}
+
+pub struct HtlcRedeemOperation {
+    pub fee: Asset = Asset {}
+    pub htlc_id: ObjectId = ObjectId { number: 0 }
+    pub redeemer: ObjectId = ObjectId { number: 0 }
+    pub preimage: Vec<u8> = []
+}
+pub fn HtlcRedeemOperation.fee_payer(op: HtlcRedeemOperation) -> ObjectId { op.redeemer }
+pub fn HtlcRedeemOperation.validate(op: HtlcRedeemOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}
+pub fn HtlcRedeemOperation.calculate_fee(op: HtlcRedeemOperation, fee: u64, fee_per_kb: u64) -> u64 {
+    fee + calculate_data_fee(op.preimage.len(), fee_per_kb)
+}
+
+pub struct HtlcRedeemedOperation {
+    pub htlc_id: ObjectId = ObjectId { number: 0 }
+    pub from: ObjectId = ObjectId { number: 0 }
+    pub to: ObjectId = ObjectId { number: 0 }
+    pub redeemer: ObjectId = ObjectId { number: 0 }
+    pub amount: Asset = Asset {}
+    pub htlc_preimage_hash: HtlcHash = .Sha256(HtlcAlgoSha256 {})
+    pub htlc_preimage_size: u16 = 0
+    pub fee: Asset = Asset {}
+    pub preimage: Vec<u8> = []
+}
+pub fn HtlcRedeemedOperation.fee_payer(op: HtlcRedeemedOperation) -> ObjectId { op.to }
+
+pub struct HtlcExtendOperation {
+    pub fee: Asset = Asset {}
+    pub htlc_id: ObjectId = ObjectId { number: 0 }
+    pub update_issuer: ObjectId = ObjectId { number: 0 }
+    pub seconds_to_add: u32 = 0
+}
+pub fn HtlcExtendOperation.fee_payer(op: HtlcExtendOperation) -> ObjectId { op.update_issuer }
+pub fn HtlcExtendOperation.validate(op: HtlcExtendOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.seconds_to_add == 0 { fail AssertionFailed.new(ERR_VALIDATION, "seconds_to_add must be positive") }
+}
+pub fn HtlcExtendOperation.calculate_fee(op: HtlcExtendOperation, fee: u64, fee_per_day: u64) -> u64 {
+    fee + fee_per_day * ((op.seconds_to_add.to_u64() + 86399) / 86400)
+}
+
+pub struct HtlcRefundOperation {
+    pub fee: Asset = Asset {}
+    pub htlc_id: ObjectId = ObjectId { number: 0 }
+    pub to: ObjectId = ObjectId { number: 0 }
+    pub original_htlc_recipient: ObjectId = ObjectId { number: 0 }
+    pub htlc_amount: Asset = Asset {}
+    pub htlc_preimage_hash: HtlcHash = .Sha256(HtlcAlgoSha256 {})
+    pub htlc_preimage_size: u16 = 0
+}
+pub fn HtlcRefundOperation.fee_payer(op: HtlcRefundOperation) -> ObjectId { op.to }

@@ -1,0 +1,356 @@
+// Ported from graphene/protocol/operations.hpp and operations.cpp
+namespace bitshares.protocol
+
+/// All protocol operations as a tagged union; variant order matches fc::static_variant tags.
+pub enum Operation {
+    Transfer(TransferOperation)
+    LimitOrderCreate(LimitOrderCreateOperation)
+    LimitOrderCancel(LimitOrderCancelOperation)
+    CallOrderUpdate(CallOrderUpdateOperation)
+    FillOrder(FillOrderOperation)
+    AccountCreate(AccountCreateOperation)
+    AccountUpdate(AccountUpdateOperation)
+    AccountWhitelist(AccountWhitelistOperation)
+    AccountUpgrade(AccountUpgradeOperation)
+    AccountTransfer(AccountTransferOperation)
+    AssetCreate(AssetCreateOperation)
+    AssetUpdate(AssetUpdateOperation)
+    AssetUpdateBitasset(AssetUpdateBitassetOperation)
+    AssetUpdateFeedProducers(AssetUpdateFeedProducersOperation)
+    AssetIssue(AssetIssueOperation)
+    AssetReserve(AssetReserveOperation)
+    AssetFundFeePool(AssetFundFeePoolOperation)
+    AssetSettle(AssetSettleOperation)
+    AssetGlobalSettle(AssetGlobalSettleOperation)
+    AssetPublishFeed(AssetPublishFeedOperation)
+    WitnessCreate(WitnessCreateOperation)
+    WitnessUpdate(WitnessUpdateOperation)
+    ProposalCreate(ProposalCreateOperation)
+    ProposalUpdate(ProposalUpdateOperation)
+    ProposalDelete(ProposalDeleteOperation)
+    WithdrawPermissionCreate(WithdrawPermissionCreateOperation)
+    WithdrawPermissionUpdate(WithdrawPermissionUpdateOperation)
+    WithdrawPermissionClaim(WithdrawPermissionClaimOperation)
+    WithdrawPermissionDelete(WithdrawPermissionDeleteOperation)
+    CommitteeMemberCreate(CommitteeMemberCreateOperation)
+    CommitteeMemberUpdate(CommitteeMemberUpdateOperation)
+    CommitteeMemberUpdateGlobalParameters(CommitteeMemberUpdateGlobalParametersOperation)
+    VestingBalanceCreate(VestingBalanceCreateOperation)
+    VestingBalanceWithdraw(VestingBalanceWithdrawOperation)
+    WorkerCreate(WorkerCreateOperation)
+    Custom(CustomOperation)
+    Assert(AssertOperation)
+    BalanceClaim(BalanceClaimOperation)
+    OverrideTransfer(OverrideTransferOperation)
+    TransferToBlind(TransferToBlindOperation)
+    BlindTransfer(BlindTransferOperation)
+    TransferFromBlind(TransferFromBlindOperation)
+    AssetSettleCancel(AssetSettleCancelOperation)
+    AssetClaimFees(AssetClaimFeesOperation)
+    FbaDistribute(FbaDistributeOperation)
+    BidCollateral(BidCollateralOperation)
+    ExecuteBid(ExecuteBidOperation)
+    AssetClaimPool(AssetClaimPoolOperation)
+    AssetUpdateIssuer(AssetUpdateIssuerOperation)
+    HtlcCreate(HtlcCreateOperation)
+    HtlcRedeem(HtlcRedeemOperation)
+    HtlcRedeemed(HtlcRedeemedOperation)
+    HtlcExtend(HtlcExtendOperation)
+    HtlcRefund(HtlcRefundOperation)
+    CustomAuthorityCreate(CustomAuthorityCreateOperation)
+    CustomAuthorityUpdate(CustomAuthorityUpdateOperation)
+    CustomAuthorityDelete(CustomAuthorityDeleteOperation)
+    TicketCreate(TicketCreateOperation)
+    TicketUpdate(TicketUpdateOperation)
+    LiquidityPoolCreate(LiquidityPoolCreateOperation)
+    LiquidityPoolDelete(LiquidityPoolDeleteOperation)
+    LiquidityPoolDeposit(LiquidityPoolDepositOperation)
+    LiquidityPoolWithdraw(LiquidityPoolWithdrawOperation)
+    LiquidityPoolExchange(LiquidityPoolExchangeOperation)
+    SametFundCreate(SametFundCreateOperation)
+    SametFundDelete(SametFundDeleteOperation)
+    SametFundUpdate(SametFundUpdateOperation)
+    SametFundBorrow(SametFundBorrowOperation)
+    SametFundRepay(SametFundRepayOperation)
+    CreditOfferCreate(CreditOfferCreateOperation)
+    CreditOfferDelete(CreditOfferDeleteOperation)
+    CreditOfferUpdate(CreditOfferUpdateOperation)
+    CreditOfferAccept(CreditOfferAcceptOperation)
+    CreditDealRepay(CreditDealRepayOperation)
+    CreditDealExpired(CreditDealExpiredOperation)
+    LiquidityPoolUpdate(LiquidityPoolUpdateOperation)
+    CreditDealUpdate(CreditDealUpdateOperation)
+    LimitOrderUpdate(LimitOrderUpdateOperation)
+}
+
+pub fn Operation.tag(op: Operation) -> u8 {
+    match op {
+        .Transfer(_) => 0, .LimitOrderCreate(_) => 1, .LimitOrderCancel(_) => 2,
+        .CallOrderUpdate(_) => 3, .FillOrder(_) => 4, .AccountCreate(_) => 5,
+        .AccountUpdate(_) => 6, .AccountWhitelist(_) => 7, .AccountUpgrade(_) => 8,
+        .AccountTransfer(_) => 9, .AssetCreate(_) => 10, .AssetUpdate(_) => 11,
+        .AssetUpdateBitasset(_) => 12, .AssetUpdateFeedProducers(_) => 13,
+        .AssetIssue(_) => 14, .AssetReserve(_) => 15, .AssetFundFeePool(_) => 16,
+        .AssetSettle(_) => 17, .AssetGlobalSettle(_) => 18, .AssetPublishFeed(_) => 19,
+        .WitnessCreate(_) => 20, .WitnessUpdate(_) => 21, .ProposalCreate(_) => 22,
+        .ProposalUpdate(_) => 23, .ProposalDelete(_) => 24,
+        .WithdrawPermissionCreate(_) => 25, .WithdrawPermissionUpdate(_) => 26,
+        .WithdrawPermissionClaim(_) => 27, .WithdrawPermissionDelete(_) => 28,
+        .CommitteeMemberCreate(_) => 29, .CommitteeMemberUpdate(_) => 30,
+        .CommitteeMemberUpdateGlobalParameters(_) => 31,
+        .VestingBalanceCreate(_) => 32, .VestingBalanceWithdraw(_) => 33,
+        .WorkerCreate(_) => 34, .Custom(_) => 35, .Assert(_) => 36,
+        .BalanceClaim(_) => 37, .OverrideTransfer(_) => 38,
+        .TransferToBlind(_) => 39, .BlindTransfer(_) => 40,
+        .TransferFromBlind(_) => 41, .AssetSettleCancel(_) => 42,
+        .AssetClaimFees(_) => 43, .FbaDistribute(_) => 44,
+        .BidCollateral(_) => 45, .ExecuteBid(_) => 46,
+        .AssetClaimPool(_) => 47, .AssetUpdateIssuer(_) => 48,
+        .HtlcCreate(_) => 49, .HtlcRedeem(_) => 50, .HtlcRedeemed(_) => 51,
+        .HtlcExtend(_) => 52, .HtlcRefund(_) => 53,
+        .CustomAuthorityCreate(_) => 54, .CustomAuthorityUpdate(_) => 55,
+        .CustomAuthorityDelete(_) => 56, .TicketCreate(_) => 57, .TicketUpdate(_) => 58,
+        .LiquidityPoolCreate(_) => 59, .LiquidityPoolDelete(_) => 60,
+        .LiquidityPoolDeposit(_) => 61, .LiquidityPoolWithdraw(_) => 62,
+        .LiquidityPoolExchange(_) => 63, .SametFundCreate(_) => 64,
+        .SametFundDelete(_) => 65, .SametFundUpdate(_) => 66,
+        .SametFundBorrow(_) => 67, .SametFundRepay(_) => 68,
+        .CreditOfferCreate(_) => 69, .CreditOfferDelete(_) => 70,
+        .CreditOfferUpdate(_) => 71, .CreditOfferAccept(_) => 72,
+        .CreditDealRepay(_) => 73, .CreditDealExpired(_) => 74,
+        .LiquidityPoolUpdate(_) => 75, .CreditDealUpdate(_) => 76,
+        .LimitOrderUpdate(_) => 77,
+    }
+}
+
+pub fn Operation.fee_payer(op: Operation) -> ObjectId {
+    match op {
+        .Transfer(o) => o.fee_payer(), .LimitOrderCreate(o) => o.fee_payer(),
+        .LimitOrderCancel(o) => o.fee_payer(), .CallOrderUpdate(o) => o.fee_payer(),
+        .FillOrder(o) => o.fee_payer(), .AccountCreate(o) => o.fee_payer(),
+        .AccountUpdate(o) => o.fee_payer(), .AccountWhitelist(o) => o.fee_payer(),
+        .AccountUpgrade(o) => o.fee_payer(), .AccountTransfer(o) => o.fee_payer(),
+        .AssetCreate(o) => o.fee_payer(), .AssetUpdate(o) => o.fee_payer(),
+        .AssetUpdateBitasset(o) => o.fee_payer(), .AssetUpdateFeedProducers(o) => o.fee_payer(),
+        .AssetIssue(o) => o.fee_payer(), .AssetReserve(o) => o.fee_payer(),
+        .AssetFundFeePool(o) => o.fee_payer(), .AssetSettle(o) => o.fee_payer(),
+        .AssetGlobalSettle(o) => o.fee_payer(), .AssetPublishFeed(o) => o.fee_payer(),
+        .WitnessCreate(o) => o.fee_payer(), .WitnessUpdate(o) => o.fee_payer(),
+        .ProposalCreate(o) => o.fee_payer(), .ProposalUpdate(o) => o.fee_payer(),
+        .ProposalDelete(o) => o.fee_payer(),
+        .WithdrawPermissionCreate(o) => o.fee_payer(),
+        .WithdrawPermissionUpdate(o) => o.fee_payer(),
+        .WithdrawPermissionClaim(o) => o.fee_payer(),
+        .WithdrawPermissionDelete(o) => o.fee_payer(),
+        .CommitteeMemberCreate(o) => o.fee_payer(),
+        .CommitteeMemberUpdate(o) => o.fee_payer(),
+        .CommitteeMemberUpdateGlobalParameters(o) => o.fee_payer(),
+        .VestingBalanceCreate(o) => o.fee_payer(),
+        .VestingBalanceWithdraw(o) => o.fee_payer(),
+        .WorkerCreate(o) => o.fee_payer(), .Custom(o) => o.fee_payer(),
+        .Assert(o) => o.fee_payer(), .BalanceClaim(o) => o.fee_payer(),
+        .OverrideTransfer(o) => o.fee_payer(), .TransferToBlind(o) => o.fee_payer(),
+        .BlindTransfer(o) => o.fee_payer(), .TransferFromBlind(o) => o.fee_payer(),
+        .AssetSettleCancel(o) => o.fee_payer(), .AssetClaimFees(o) => o.fee_payer(),
+        .FbaDistribute(o) => o.fee_payer(), .BidCollateral(o) => o.fee_payer(),
+        .ExecuteBid(o) => o.fee_payer(), .AssetClaimPool(o) => o.fee_payer(),
+        .AssetUpdateIssuer(o) => o.fee_payer(), .HtlcCreate(o) => o.fee_payer(),
+        .HtlcRedeem(o) => o.fee_payer(), .HtlcRedeemed(o) => o.fee_payer(),
+        .HtlcExtend(o) => o.fee_payer(), .HtlcRefund(o) => o.fee_payer(),
+        .CustomAuthorityCreate(o) => o.fee_payer(),
+        .CustomAuthorityUpdate(o) => o.fee_payer(),
+        .CustomAuthorityDelete(o) => o.fee_payer(),
+        .TicketCreate(o) => o.fee_payer(), .TicketUpdate(o) => o.fee_payer(),
+        .LiquidityPoolCreate(o) => o.fee_payer(),
+        .LiquidityPoolDelete(o) => o.fee_payer(),
+        .LiquidityPoolDeposit(o) => o.fee_payer(),
+        .LiquidityPoolWithdraw(o) => o.fee_payer(),
+        .LiquidityPoolExchange(o) => o.fee_payer(),
+        .SametFundCreate(o) => o.fee_payer(), .SametFundDelete(o) => o.fee_payer(),
+        .SametFundUpdate(o) => o.fee_payer(), .SametFundBorrow(o) => o.fee_payer(),
+        .SametFundRepay(o) => o.fee_payer(), .CreditOfferCreate(o) => o.fee_payer(),
+        .CreditOfferDelete(o) => o.fee_payer(), .CreditOfferUpdate(o) => o.fee_payer(),
+        .CreditOfferAccept(o) => o.fee_payer(), .CreditDealRepay(o) => o.fee_payer(),
+        .CreditDealExpired(o) => o.fee_payer(), .LiquidityPoolUpdate(o) => o.fee_payer(),
+        .CreditDealUpdate(o) => o.fee_payer(), .LimitOrderUpdate(o) => o.fee_payer(),
+    }
+}
+
+pub fn Operation.fee(op: Operation) -> Asset {
+    match op {
+        .Transfer(o) => o.fee, .LimitOrderCreate(o) => o.fee,
+        .LimitOrderCancel(o) => o.fee, .CallOrderUpdate(o) => o.fee,
+        .FillOrder(o) => o.fee, .AccountCreate(o) => o.fee,
+        .AccountUpdate(o) => o.fee, .AccountWhitelist(o) => o.fee,
+        .AccountUpgrade(o) => o.fee, .AccountTransfer(o) => o.fee,
+        .AssetCreate(o) => o.fee, .AssetUpdate(o) => o.fee,
+        .AssetUpdateBitasset(o) => o.fee, .AssetUpdateFeedProducers(o) => o.fee,
+        .AssetIssue(o) => o.fee, .AssetReserve(o) => o.fee,
+        .AssetFundFeePool(o) => o.fee, .AssetSettle(o) => o.fee,
+        .AssetGlobalSettle(o) => o.fee, .AssetPublishFeed(o) => o.fee,
+        .WitnessCreate(o) => o.fee, .WitnessUpdate(o) => o.fee,
+        .ProposalCreate(o) => o.fee, .ProposalUpdate(o) => o.fee,
+        .ProposalDelete(o) => o.fee,
+        .WithdrawPermissionCreate(o) => o.fee,
+        .WithdrawPermissionUpdate(o) => o.fee,
+        .WithdrawPermissionClaim(o) => o.fee,
+        .WithdrawPermissionDelete(o) => o.fee,
+        .CommitteeMemberCreate(o) => o.fee, .CommitteeMemberUpdate(o) => o.fee,
+        .CommitteeMemberUpdateGlobalParameters(o) => o.fee,
+        .VestingBalanceCreate(o) => o.fee, .VestingBalanceWithdraw(o) => o.fee,
+        .WorkerCreate(o) => o.fee, .Custom(o) => o.fee,
+        .Assert(o) => o.fee, .BalanceClaim(o) => o.fee,
+        .OverrideTransfer(o) => o.fee, .TransferToBlind(o) => o.fee,
+        .BlindTransfer(o) => o.fee, .TransferFromBlind(o) => o.fee,
+        .AssetSettleCancel(o) => o.fee, .AssetClaimFees(o) => o.fee,
+        .FbaDistribute(o) => o.fee, .BidCollateral(o) => o.fee,
+        .ExecuteBid(o) => o.fee, .AssetClaimPool(o) => o.fee,
+        .AssetUpdateIssuer(o) => o.fee, .HtlcCreate(o) => o.fee,
+        .HtlcRedeem(o) => o.fee, .HtlcRedeemed(o) => o.fee,
+        .HtlcExtend(o) => o.fee, .HtlcRefund(o) => o.fee,
+        .CustomAuthorityCreate(o) => o.fee, .CustomAuthorityUpdate(o) => o.fee,
+        .CustomAuthorityDelete(o) => o.fee, .TicketCreate(o) => o.fee,
+        .TicketUpdate(o) => o.fee, .LiquidityPoolCreate(o) => o.fee,
+        .LiquidityPoolDelete(o) => o.fee, .LiquidityPoolDeposit(o) => o.fee,
+        .LiquidityPoolWithdraw(o) => o.fee, .LiquidityPoolExchange(o) => o.fee,
+        .SametFundCreate(o) => o.fee, .SametFundDelete(o) => o.fee,
+        .SametFundUpdate(o) => o.fee, .SametFundBorrow(o) => o.fee,
+        .SametFundRepay(o) => o.fee, .CreditOfferCreate(o) => o.fee,
+        .CreditOfferDelete(o) => o.fee, .CreditOfferUpdate(o) => o.fee,
+        .CreditOfferAccept(o) => o.fee, .CreditDealRepay(o) => o.fee,
+        .CreditDealExpired(o) => o.fee, .LiquidityPoolUpdate(o) => o.fee,
+        .CreditDealUpdate(o) => o.fee, .LimitOrderUpdate(o) => o.fee,
+    }
+}
+
+pub fn operation_validate(op: Operation) -> () fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    match op {
+        .Transfer(o) => o.validate()?,
+        .LimitOrderCreate(o) => o.validate()?,
+        .LimitOrderUpdate(o) => o.validate()?,
+        .LimitOrderCancel(o) => o.validate()?,
+        .CallOrderUpdate(o) => o.validate()?,
+        .FillOrder(_) => fail AssertionFailed.new(ERR_VIRTUAL_OPERATION, "virtual operation"),
+        .AccountCreate(o) => o.validate()?,
+        .AccountUpdate(o) => o.validate()?,
+        .AccountWhitelist(o) => o.validate()?,
+        .AccountUpgrade(o) => o.validate()?,
+        .AccountTransfer(o) => o.validate()?,
+        .AssetCreate(o) => o.validate()?,
+        .AssetUpdate(o) => o.validate()?,
+        .AssetUpdateBitasset(o) => { if o.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") } },
+        .AssetUpdateFeedProducers(o) => { if o.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") } },
+        .AssetIssue(o) => o.validate()?,
+        .AssetReserve(o) => o.validate()?,
+        .AssetFundFeePool(o) => o.validate()?,
+        .AssetSettle(o) => o.validate()?,
+        .AssetGlobalSettle(o) => { if o.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") } },
+        .AssetPublishFeed(o) => o.validate()?,
+        .WitnessCreate(o) => o.validate()?,
+        .WitnessUpdate(o) => o.validate()?,
+        .ProposalCreate(o) => o.validate()?,
+        .ProposalUpdate(o) => o.validate()?,
+        .ProposalDelete(o) => o.validate()?,
+        .WithdrawPermissionCreate(o) => o.validate()?,
+        .WithdrawPermissionUpdate(o) => o.validate()?,
+        .WithdrawPermissionClaim(o) => o.validate()?,
+        .WithdrawPermissionDelete(o) => o.validate()?,
+        .CommitteeMemberCreate(o) => o.validate()?,
+        .CommitteeMemberUpdate(o) => o.validate()?,
+        .CommitteeMemberUpdateGlobalParameters(o) => o.validate()?,
+        .VestingBalanceCreate(o) => o.validate()?,
+        .VestingBalanceWithdraw(o) => o.validate()?,
+        .WorkerCreate(o) => o.validate()?,
+        .Custom(o) => o.validate()?,
+        .Assert(o) => { if o.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") } },
+        .BalanceClaim(o) => {
+            if o.fee.amount != 0 { fail AssertionFailed.new(ERR_FEE, "balance claim fee must be zero") }
+        },
+        .OverrideTransfer(o) => { if o.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") } },
+        .TransferToBlind(o) => o.validate()?,
+        .BlindTransfer(o) => o.validate()?,
+        .TransferFromBlind(o) => o.validate()?,
+        .AssetSettleCancel(_) => fail AssertionFailed.new(ERR_VIRTUAL_OPERATION, "virtual operation"),
+        .AssetClaimFees(o) => o.validate()?,
+        .FbaDistribute(_) => fail AssertionFailed.new(ERR_VIRTUAL_OPERATION, "virtual operation"),
+        .BidCollateral(o) => o.validate()?,
+        .ExecuteBid(_) => fail AssertionFailed.new(ERR_VIRTUAL_OPERATION, "virtual operation"),
+        .AssetClaimPool(o) => o.validate()?,
+        .AssetUpdateIssuer(o) => o.validate()?,
+        .HtlcCreate(o) => o.validate()?,
+        .HtlcRedeem(o) => o.validate()?,
+        .HtlcRedeemed(_) => fail AssertionFailed.new(ERR_VIRTUAL_OPERATION, "virtual operation"),
+        .HtlcExtend(o) => o.validate()?,
+        .HtlcRefund(_) => fail AssertionFailed.new(ERR_VIRTUAL_OPERATION, "virtual operation"),
+        .CustomAuthorityCreate(o) => o.validate()?,
+        .CustomAuthorityUpdate(o) => o.validate()?,
+        .CustomAuthorityDelete(o) => o.validate()?,
+        .TicketCreate(o) => o.validate()?,
+        .TicketUpdate(o) => o.validate()?,
+        .LiquidityPoolCreate(o) => o.validate()?,
+        .LiquidityPoolDelete(o) => o.validate()?,
+        .LiquidityPoolDeposit(o) => o.validate()?,
+        .LiquidityPoolWithdraw(o) => o.validate()?,
+        .LiquidityPoolExchange(o) => o.validate()?,
+        .SametFundCreate(o) => o.validate()?,
+        .SametFundDelete(o) => o.validate()?,
+        .SametFundUpdate(o) => o.validate()?,
+        .SametFundBorrow(o) => o.validate()?,
+        .SametFundRepay(o) => o.validate()?,
+        .CreditOfferCreate(o) => o.validate()?,
+        .CreditOfferDelete(o) => o.validate()?,
+        .CreditOfferUpdate(o) => o.validate()?,
+        .CreditOfferAccept(o) => o.validate()?,
+        .CreditDealRepay(o) => o.validate()?,
+        .CreditDealExpired(_) => fail AssertionFailed.new(ERR_VIRTUAL_OPERATION, "virtual operation"),
+        .LiquidityPoolUpdate(o) => o.validate()?,
+        .CreditDealUpdate(o) => o.validate()?,
+    }
+}
+
+pub struct RequiredAuthorities {
+    pub active: Vec<ObjectId> = []
+    pub owner: Vec<ObjectId> = []
+    pub other: Vec<Authority> = []
+}
+
+pub fn operation_get_required_authorities(op: Operation, ignore_custom_operation_required_auths: bool) -> RequiredAuthorities {
+    let r = RequiredAuthorities {}
+    let payer = op.fee_payer()
+    r.active.push(payer)
+    match op {
+        .Custom(o) => {
+            if !ignore_custom_operation_required_auths {
+                for a in o.required_auths { r.active.push(a) }
+            }
+        },
+        .BalanceClaim(o) => {
+            let a = Authority.new()
+            a.add_authority(o.balance_owner_key, 1)
+            a.weight_threshold = 1
+            r.other.push(a)
+        },
+        .AccountUpdate(o) => {
+            if o.is_owner_update() { r.owner.push(o.account) } else { r.active.push(o.account) }
+        },
+        .AssetUpdateIssuer(o) => { r.owner.push(o.issuer) },
+        .ProposalDelete(o) => {
+            if o.using_owner_authority { r.owner.push(o.fee_paying_account) } else { r.active.push(o.fee_paying_account) }
+        },
+        .TransferFromBlind(o) => { for i in o.inputs { r.other.push(i.owner.clone()) } },
+        .BlindTransfer(o) => { for i in o.inputs { r.other.push(i.owner.clone()) } },
+        .AccountCreate(o) => {
+            if o.buyback_options is .Some(bb) { r.active.push(bb.asset_to_buy_issuer) }
+        },
+        _ => (),
+    }
+    // Owner supersedes active for the same account; DEDUP simple linear scan.
+    let active2: Vec<ObjectId> = []
+    for a in r.active {
+        let found = false
+        for o in r.owner { if o == a { found = true } }
+        if !found { active2.push(a) }
+    }
+    r.active = active2
+    r
+}

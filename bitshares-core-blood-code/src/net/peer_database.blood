@@ -1,0 +1,18 @@
+// Additional helpers ported from graphene/net/peer_database.cpp
+namespace bitshares.net
+
+pub fn peer_address_is_valid(address: str) -> bool {
+    if address.len() == 0 { return false }
+    address.len() <= 255
+}
+
+pub fn merge_peer_lists(a: Vec<PeerInfo>, b: Vec<PeerInfo>) -> Vec<PeerInfo> {
+    let out: Vec<PeerInfo> = []
+    for p in a { out.push(p.clone()) }
+    for p in b {
+        let found = false
+        for q in out { if q.address == p.address { found = true } }
+        if !found { out.push(p.clone()) }
+    }
+    out
+}

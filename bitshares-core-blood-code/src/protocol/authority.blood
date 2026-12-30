@@ -1,0 +1,113 @@
+// Ported from graphene/protocol/authority.hpp and authority.cpp
+namespace bitshares.protocol
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Address {
+    pub bytes: [u8; 20] = [0; 20]
+}
+
+pub fn Address.null_address() -> Address { Address { bytes: [0; 20] } }
+
+pub const AUTH_CLASSIFICATION_OWNER: u8 = 0
+pub const AUTH_CLASSIFICATION_ACTIVE: u8 = 1
+pub const AUTH_CLASSIFICATION_KEY: u8 = 2
+
+/// Weighted set of accounts, keys and addresses required to approve an operation.
+pub struct Authority {
+    pub weight_threshold: u32 = 0
+    pub account_auths: Map<ObjectId, u16> = Map.new()
+    pub key_auths: Map<PublicKey, u16> = Map.new()
+    pub address_auths: Map<Address, u16> = Map.new()
+}
+
+pub fn Authority.new() -> Authority { Authority {} }
+
+pub fn Authority.add_authority(mut a: Authority, key: PublicKey, weight: u16) {
+    a.key_auths.insert(key, weight)
+}
+
+pub fn Authority.add_address_authority(mut a: Authority, addr: Address, weight: u16) {
+    a.address_auths.insert(addr, weight)
+}
+
+pub fn Authority.add_account_authority(mut a: Authority, account: ObjectId, weight: u16) {
+    a.account_auths.insert(account, weight)
+}
+
+pub fn Authority.is_impossible(a: Authority) -> bool {
+    let total: u64 = 0
+    for k in a.account_auths.keys() {
+        total += (a.account_auths.lookup(k) ?? 0).to_u64()
+    }
+    for k in a.key_auths.keys() {
+        total += (a.key_auths.lookup(k) ?? 0).to_u64()
+    }
+    for k in a.address_auths.keys() {
+        total += (a.address_auths.lookup(k) ?? 0).to_u64()
+    }
+    total < a.weight_threshold.to_u64()
+}
+
+pub fn Authority.num_auths(a: Authority) -> u32 {
+    (a.account_auths.len() + a.key_auths.len() + a.address_auths.len()).to_u32()
+}
+
+pub fn Authority.clear(mut a: Authority) {
+    a.account_auths.clear()
+    a.key_auths.clear()
+    a.address_auths.clear()
+    a.weight_threshold = 0
+}
+
+pub fn Authority.get_keys(a: Authority) -> Vec<PublicKey> {
+    let result: Vec<PublicKey> = []
+    a.key_auths.for_each { k, _ => result.push(k) }
+    result
+}
+
+pub fn Authority.get_addresses(a: Authority) -> Vec<Address> {
+    let result: Vec<Address> = []
+    a.address_auths.for_each { k, _ => result.push(k) }
+    result
+}
+
+pub fn Authority.null_authority() -> Authority {
+    let a = Authority.new()
+    a.add_account_authority(account_id(GRAPHENE_NULL_ACCOUNT), 1)
+    a.weight_threshold = 1
+    a
+}
+
+pub fn Authority.eq(a: Authority, b: Authority) -> bool {
+    if a.weight_threshold != b.weight_threshold { return false }
+    if a.account_auths.len() != b.account_auths.len() { return false }
+    if a.key_auths.len() != b.key_auths.len() { return false }
+    if a.address_auths.len() != b.address_auths.len() { return false }
+    let ok = true
+    for k in a.account_auths.keys() {
+        let v = a.account_auths.lookup(k) ?? 0
+        if (b.account_auths.lookup(k) ?? 0) != v { ok = false }
+    }
+    for k in a.key_auths.keys() {
+        let v = a.key_auths.lookup(k) ?? 0
+        if (b.key_auths.lookup(k) ?? 0) != v { ok = false }
+    }
+    for k in a.address_auths.keys() {
+        let v = a.address_auths.lookup(k) ?? 0
+        if (b.address_auths.lookup(k) ?? 0) != v { ok = false }
+    }
+    ok
+}
+
+/// Add all account members of the given authority to the result set.
+pub fn add_authority_accounts(mut result: Map<ObjectId, bool>, a: Authority) {
+    a.account_auths.for_each { k, _ => result.insert(k, true) }
+}
+
+test "authority impossible and null authority" {
+    let a = Authority.new()
+    assert !Authority.is_impossible(a)
+    let n = Authority.null_authority()
+    assert !Authority.is_impossible(n)
+    assert Authority.num_auths(n) == 1
+}

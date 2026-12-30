@@ -1,0 +1,124 @@
+// Ported from graphene/protocol/market.hpp and market.cpp
+namespace bitshares.protocol
+
+pub struct CreateTakeProfitOrderAction {
+    pub fee_asset_id: ObjectId = ObjectId { number: 0 }
+    pub spread_percent: u16 = 0
+    pub size_percent: u16 = 10000
+    pub expiration_seconds: u32 = 0
+    pub repeat: bool = false
+}
+pub fn CreateTakeProfitOrderAction.validate(op: CreateTakeProfitOrderAction) -> () fails { AssertionFailed } {
+    if op.spread_percent > GRAPHENE_100_PERCENT.to_u16() { fail AssertionFailed.new(ERR_VALIDATION, "spread too large") }
+    if op.size_percent == 0 || op.size_percent > GRAPHENE_100_PERCENT.to_u16() { fail AssertionFailed.new(ERR_VALIDATION, "size percent invalid") }
+}
+
+pub enum LimitOrderAutoAction {
+    CreateTakeProfit(CreateTakeProfitOrderAction)
+}
+
+pub struct LimitOrderCreateOperation {
+    pub fee: Asset = Asset {}
+    pub seller: ObjectId = ObjectId { number: 0 }
+    pub amount_to_sell: Asset = Asset {}
+    pub min_to_receive: Asset = Asset {}
+    pub expiration: TimePointSec = TimePointSec.maximum()
+    pub fill_or_kill: bool = false
+    pub on_fill: Option<Vec<LimitOrderAutoAction>> = .None
+}
+pub fn LimitOrderCreateOperation.fee_payer(op: LimitOrderCreateOperation) -> ObjectId { op.seller }
+pub fn LimitOrderCreateOperation.get_price(op: LimitOrderCreateOperation) -> Price fails { AssertionFailed } {
+    Price.from_assets(op.amount_to_sell, op.min_to_receive)?
+}
+pub fn LimitOrderCreateOperation.get_market(op: LimitOrderCreateOperation) -> (ObjectId, ObjectId) {
+    if op.amount_to_sell.asset_id < op.min_to_receive.asset_id {
+        (op.amount_to_sell.asset_id, op.min_to_receive.asset_id)
+    } else {
+        (op.min_to_receive.asset_id, op.amount_to_sell.asset_id)
+    }
+}
+pub fn LimitOrderCreateOperation.validate(op: LimitOrderCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount_to_sell.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount_to_sell must be positive") }
+    if op.min_to_receive.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "min_to_receive must be positive") }
+    if op.amount_to_sell.asset_id == op.min_to_receive.asset_id { fail AssertionFailed.new(ERR_VALIDATION, "assets must differ") }
+}
+
+pub struct LimitOrderUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub seller: ObjectId = ObjectId { number: 0 }
+    pub order: ObjectId = ObjectId { number: 0 }
+    pub new_price: Option<Price> = .None
+    pub delta_amount_to_sell: Option<Asset> = .None
+    pub new_expiration: Option<TimePointSec> = .None
+    pub on_fill: Option<Vec<LimitOrderAutoAction>> = .None
+}
+pub fn LimitOrderUpdateOperation.fee_payer(op: LimitOrderUpdateOperation) -> ObjectId { op.seller }
+pub fn LimitOrderUpdateOperation.validate(op: LimitOrderUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.new_price is .None && op.delta_amount_to_sell is .None && op.new_expiration is .None && op.on_fill is .None {
+        fail AssertionFailed.new(ERR_VALIDATION, "no order update fields")
+    }
+}
+
+pub struct LimitOrderCancelOperation {
+    pub fee: Asset = Asset {}
+    pub order: ObjectId = ObjectId { number: 0 }
+    pub fee_paying_account: ObjectId = ObjectId { number: 0 }
+}
+pub fn LimitOrderCancelOperation.fee_payer(op: LimitOrderCancelOperation) -> ObjectId { op.fee_paying_account }
+pub fn LimitOrderCancelOperation.validate(op: LimitOrderCancelOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}
+
+pub struct CallOrderUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub funding_account: ObjectId = ObjectId { number: 0 }
+    pub delta_collateral: Asset = Asset {}
+    pub delta_debt: Asset = Asset {}
+    pub target_collateral_ratio: Option<u16> = .None
+}
+pub fn CallOrderUpdateOperation.fee_payer(op: CallOrderUpdateOperation) -> ObjectId { op.funding_account }
+pub fn CallOrderUpdateOperation.validate(op: CallOrderUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.delta_collateral.amount == 0 && op.delta_debt.amount == 0 { fail AssertionFailed.new(ERR_VALIDATION, "no update") }
+}
+
+pub struct FillOrderOperation {
+    pub fee: Asset = Asset {}
+    pub order_id: ObjectId = ObjectId { number: 0 }
+    pub account_id: ObjectId = ObjectId { number: 0 }
+    pub pays: Asset = Asset {}
+    pub receives: Asset = Asset {}
+    pub fill_price: Price = Price {}
+    pub is_maker: bool = true
+}
+pub fn FillOrderOperation.fee_payer(op: FillOrderOperation) -> ObjectId { op.account_id }
+pub fn FillOrderOperation.get_market(op: FillOrderOperation) -> (ObjectId, ObjectId) {
+    if op.pays.asset_id < op.receives.asset_id {
+        (op.pays.asset_id, op.receives.asset_id)
+    } else {
+        (op.receives.asset_id, op.pays.asset_id)
+    }
+}
+
+pub struct BidCollateralOperation {
+    pub fee: Asset = Asset {}
+    pub bidder: ObjectId = ObjectId { number: 0 }
+    pub additional_collateral: Asset = Asset {}
+    pub debt_covered: Asset = Asset {}
+}
+pub fn BidCollateralOperation.fee_payer(op: BidCollateralOperation) -> ObjectId { op.bidder }
+pub fn BidCollateralOperation.validate(op: BidCollateralOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.additional_collateral.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "collateral must be positive") }
+    if op.debt_covered.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "debt must be positive") }
+}
+
+pub struct ExecuteBidOperation {
+    pub bidder: ObjectId = ObjectId { number: 0 }
+    pub debt: Asset = Asset {}
+    pub collateral: Asset = Asset {}
+    pub fee: Asset = Asset {}
+}
+pub fn ExecuteBidOperation.fee_payer(op: ExecuteBidOperation) -> ObjectId { op.bidder }

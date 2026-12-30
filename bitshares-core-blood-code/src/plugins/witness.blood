@@ -1,0 +1,20 @@
+// Ported from plugins/witness
+namespace bitshares.witness
+
+pub struct WitnessPlugin {
+    pub initialized: bool = false,
+    pub running: bool = false,
+    pub witness_pk: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub production_enabled: bool = false
+    pub blocks_produced: u64 = 0
+    pub last_block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub required_participation: u32 = 0
+}
+
+pub fn WitnessPlugin.plugin_name(_p: WitnessPlugin) -> str { "witness" }
+pub fn WitnessPlugin.plugin_description(_p: WitnessPlugin) -> str { "Witness plugin" }
+pub fn WitnessPlugin.plugin_initialize(mut p: WitnessPlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
+pub fn WitnessPlugin.plugin_startup(mut p: WitnessPlugin) { p.running = true }
+pub fn WitnessPlugin.plugin_shutdown(mut p: WitnessPlugin) { p.running = false; p.production_enabled = false }
+pub fn WitnessPlugin.enable_production(mut p: WitnessPlugin) { p.production_enabled = true }
+pub fn WitnessPlugin.disable_production(mut p: WitnessPlugin) { p.production_enabled = false }

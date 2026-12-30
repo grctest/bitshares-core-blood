@@ -1,0 +1,117 @@
+// Ported from graphene/app/api_objects.hpp and api_objects.cpp
+namespace bitshares.app
+
+pub struct MoreData {
+    pub balances: bool = false
+    pub vesting_balances: bool = false
+    pub limit_orders: bool = false
+    pub call_orders: bool = false
+    pub settle_orders: bool = false
+    pub proposals: bool = false
+    pub assets: bool = false
+    pub withdraws_from: bool = false
+    pub withdraws_to: bool = false
+    pub htlcs_from: bool = false
+    pub htlcs_to: bool = false
+}
+
+pub struct FullAccount {
+    pub account: bitshares.chain.AccountObject = bitshares.chain.AccountObject {}
+    pub statistics: bitshares.chain.AccountStatisticsObject = bitshares.chain.AccountStatisticsObject {}
+    pub registrar_name: str = ""
+    pub referrer_name: str = ""
+    pub lifetime_referrer_name: str = ""
+    pub votes: Vec<str> = []
+    pub cashback_balance: Option<bitshares.chain.VestingBalanceObject> = .None
+    pub balances: Vec<bitshares.chain.AccountBalanceObject> = []
+    pub vesting_balances: Vec<bitshares.chain.VestingBalanceObject> = []
+    pub limit_orders: Vec<bitshares.chain.LimitOrderObject> = []
+    pub call_orders: Vec<bitshares.chain.CallOrderObject> = []
+    pub settle_orders: Vec<bitshares.chain.ForceSettlementObject> = []
+    pub proposals: Vec<bitshares.chain.ProposalObject> = []
+    pub assets: Vec<bitshares.protocol.ObjectId> = []
+    pub withdraws_from: Vec<bitshares.chain.WithdrawPermissionObject> = []
+    pub withdraws_to: Vec<bitshares.chain.WithdrawPermissionObject> = []
+    pub htlcs_from: Vec<bitshares.chain.HtlcObject> = []
+    pub htlcs_to: Vec<bitshares.chain.HtlcObject> = []
+    pub more_data_available: MoreData = MoreData {}
+}
+
+pub struct Order {
+    pub price: str = ""
+    pub quote: str = ""
+    pub base: str = ""
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner_name: str = ""
+    pub expiration: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub struct OrderBook {
+    pub base: str = ""
+    pub quote: str = ""
+    pub bids: Vec<Order> = []
+    pub asks: Vec<Order> = []
+}
+
+pub struct MarketTicker {
+    pub time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub base: str = ""
+    pub quote: str = ""
+    pub latest: str = ""
+    pub lowest_ask: str = ""
+    pub lowest_ask_base_size: str = ""
+    pub lowest_ask_quote_size: str = ""
+    pub highest_bid: str = ""
+    pub highest_bid_base_size: str = ""
+    pub highest_bid_quote_size: str = ""
+    pub percent_change: str = ""
+    pub base_volume: str = ""
+    pub quote_volume: str = ""
+    pub mto_id: Option<bitshares.protocol.ObjectId> = .None
+}
+
+pub struct MarketVolume {
+    pub time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub base: str = ""
+    pub quote: str = ""
+    pub base_volume: str = ""
+    pub quote_volume: str = ""
+}
+
+pub struct MarketTrade {
+    pub sequence: i64 = 0
+    pub date: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub price: str = ""
+    pub amount: str = ""
+    pub value: str = ""
+    pub trade_type: str = ""
+    pub side1_account_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub side2_account_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct ExtendedAssetObject {
+    pub asset: bitshares.chain.AssetObject = bitshares.chain.AssetObject {}
+    pub total_in_collateral: Option<i64> = .None
+    pub total_backing_collateral: Option<i64> = .None
+}
+
+pub struct ExtendedLiquidityPoolObject {
+    pub pool: bitshares.chain.LiquidityPoolObject = bitshares.chain.LiquidityPoolObject {}
+    pub statistics: Option<bitshares.market_history.LiquidityPoolTickerObject> = .None
+}
+
+pub struct MaybeSignedBlockHeader {
+    pub header: bitshares.protocol.BlockHeader = bitshares.protocol.BlockHeader {}
+    pub witness_signature: Option<bitshares.protocol.Signature> = .None
+}
+
+pub struct BlindBalance {
+    pub amount: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+    pub from: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub to: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub one_time_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub blinding_factor: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub commitment: bitshares.protocol.Commitment = bitshares.protocol.Commitment {}
+    pub used: bool = false
+}

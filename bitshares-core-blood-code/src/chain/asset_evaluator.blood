@@ -1,0 +1,234 @@
+// Ported from graphene/chain/asset_evaluator.cpp
+namespace bitshares.chain
+
+pub fn apply_asset_create(mut db: Database, op: bitshares.protocol.AssetCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetCreateOperation.validate(op)?
+    let _issuer = db.require_account(op.issuer)?
+    if (asset_by_symbol(db, op.symbol)) is .Some(_) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset symbol already exists: ${op.symbol}")
+    }
+    let asset = AssetObject {}
+    asset.id = db.next_id(1, bitshares.protocol.ASSET_OBJECT_TYPE)
+    asset.symbol = op.symbol.clone()
+    asset.precision = op.precision
+    asset.issuer = op.issuer
+    asset.options = op.common_options.clone()
+    if asset.options.core_exchange_rate.quote.asset_id == bitshares.protocol.asset_id(1) {
+        asset.options.core_exchange_rate.quote.asset_id = asset.id
+    }
+    asset.creation_block_num = db.current_block_num
+    asset.creation_time = db.current_block_time
+    let dyn = AssetDynamicDataObject {}
+    dyn.id = db.next_id(2, IMPL_ASSET_DYNAMIC_DATA_TYPE)
+    asset.dynamic_asset_data_id = dyn.id
+    db.asset_dynamic.insert(dyn.id, dyn)
+    match op.bitasset_opts {
+        .Some(bo) => {
+            let bad = AssetBitassetDataObject {}
+            bad.id = db.next_id(2, IMPL_ASSET_BITASSET_DATA_TYPE)
+            bad.asset_id = asset.id
+            bad.options = bo
+            bad.is_prediction_market = op.is_prediction_market
+            asset.bitasset_data_id = .Some(bad.id)
+            db.asset_bitasset.insert(bad.id, bad)
+        },
+        .None => {
+            if op.is_prediction_market { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "prediction market requires bitasset opts") }
+        },
+    }
+    let asset_id = asset.id
+    db.assets.insert(asset.id, asset)
+    bitshares.protocol.OperationResult.ObjectId(asset_id)
+}
+
+pub fn apply_asset_update(mut db: Database, op: bitshares.protocol.AssetUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetUpdateOperation.validate(op)?
+    let asset = db.require_asset(op.asset_to_update)?
+    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    let old_options = asset.options.clone()
+    match op.skip_core_exchange_rate {
+        .Some(true) => {
+            let mut_opts = op.new_options.clone()
+            mut_opts.core_exchange_rate = old_options.core_exchange_rate
+            asset.options = mut_opts
+        },
+        _ => asset.options = op.new_options.clone(),
+    }
+    match op.new_precision {
+        .Some(p) => {
+            let dyn = db.require_dynamic(asset.id)?
+            if dyn.current_supply != 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "cannot change precision with supply") }
+            asset.precision = p
+        },
+        .None => (),
+    }
+    match op.new_issuer {
+        .Some(ni) => asset.issuer = ni,
+        .None => (),
+    }
+    db.assets.insert(asset.id, asset)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_update_bitasset(mut db: Database, op: bitshares.protocol.AssetUpdateBitassetOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.BitassetOptions.validate(op.new_options)?
+    let asset = db.require_asset(op.asset_to_update)?
+    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    let bid = match asset.bitasset_data_id {
+        .Some(id) => id,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset is not market issued"),
+    }
+    let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+    bad.options = op.new_options.clone()
+    db.asset_bitasset.insert(bid, bad)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_update_feed_producers(mut db: Database, op: bitshares.protocol.AssetUpdateFeedProducersOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset = db.require_asset(op.asset_to_update)?
+    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    if asset.bitasset_data_id is .None { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
+    for a in op.new_feed_producers { let _ = db.require_account(a)? }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_issue(mut db: Database, op: bitshares.protocol.AssetIssueOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetIssueOperation.validate(op)?
+    let asset = db.require_asset(op.asset_to_issue.asset_id)?
+    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    if asset.options.flags & bitshares.protocol.ASSET_FLAG_DISABLE_NEW_SUPPLY != 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "new supply is disabled")
+    }
+    let _to = db.require_account(op.issue_to_account)?
+    add_supply(mut db, asset, op.asset_to_issue.amount)?
+    db.adjust_balance(op.issue_to_account, op.asset_to_issue)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_reserve(mut db: Database, op: bitshares.protocol.AssetReserveOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetReserveOperation.validate(op)?
+    let _payer = db.require_account(op.payer)?
+    let asset = db.require_asset(op.amount_to_reserve.asset_id)?
+    if asset.is_market_issued() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "cannot reserve a market-issued asset") }
+    if db.get_balance(op.payer, op.amount_to_reserve.asset_id).amount < op.amount_to_reserve.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to reserve")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount_to_reserve)?
+    db.adjust_balance(op.payer, neg)?
+    add_supply(mut db, asset, -op.amount_to_reserve.amount)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_fund_fee_pool(mut db: Database, op: bitshares.protocol.AssetFundFeePoolOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetFundFeePoolOperation.validate(op)?
+    let _from = db.require_account(op.from_account)?
+    let asset = db.require_asset(op.asset_id)?
+    let core = bitshares.protocol.asset_id(0)
+    if db.get_balance(op.from_account, core).amount < op.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to fund fee pool")
+    }
+    db.adjust_balance(op.from_account, bitshares.protocol.Asset.new(-op.amount, core))?
+    let dyn = db.require_dynamic(op.asset_id)?
+    dyn.fee_pool += op.amount
+    db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_settle(mut db: Database, op: bitshares.protocol.AssetSettleOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetSettleOperation.validate(op)?
+    let _acct = db.require_account(op.account)?
+    let asset = db.require_asset(op.amount.asset_id)?
+    if !asset.is_market_issued() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "can only settle market-issued asset") }
+    if db.get_balance(op.account, op.amount.asset_id).amount < op.amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to settle")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount)?
+    db.adjust_balance(op.account, neg)?
+    let bad_id = match asset.bitasset_data_id { .Some(id) => id, .None => bitshares.protocol.ObjectId {} }
+    let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+    let fs = ForceSettlementObject {}
+    fs.id = db.next_id(1, bitshares.protocol.FORCE_SETTLEMENT_OBJECT_TYPE)
+    fs.owner = op.account
+    fs.balance = op.amount
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: db.head_block_time().sec_since_epoch + bad.options.force_settlement_delay_sec }
+    db.force_settlements.insert(fs.id, fs)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_global_settle(mut db: Database, op: bitshares.protocol.AssetGlobalSettleOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.Price.validate(op.settle_price, false)?
+    let asset = db.require_asset(op.asset_to_settle)?
+    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    if !asset.can_global_settle() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset may not be globally settled") }
+    let bid = match asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
+    let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+    bad.settlement_price = op.settle_price
+    db.asset_bitasset.insert(bid, bad)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_publish_feed(mut db: Database, op: bitshares.protocol.AssetPublishFeedOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetPublishFeedOperation.validate(op)?
+    let _publisher = db.require_account(op.publisher)?
+    let asset = db.require_asset(op.asset_id)?
+    let bid = match asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
+    let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+    let pf = PriceFeedWithIcr.new(op.feed, op.initial_collateral_ratio)
+    let updated = false
+    let feeds: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.TimePointSec, PriceFeedWithIcr)> = []
+    for f in bad.feeds {
+        if f.0 == op.publisher {
+            feeds.push((op.publisher, db.head_block_time(), pf.clone()))
+            updated = true
+        } else {
+            feeds.push(f.clone())
+        }
+    }
+    if !updated { feeds.push((op.publisher, db.head_block_time(), pf)) }
+    bad.feeds = feeds
+    bad.update_median_feeds(db.head_block_time(), db.dynamic_global_property.next_maintenance_time)
+    bad.current_feed = bad.median_feed.clone()
+    db.asset_bitasset.insert(bid, bad)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_claim_fees(mut db: Database, op: bitshares.protocol.AssetClaimFeesOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetClaimFeesOperation.validate(op)?
+    let _issuer = db.require_account(op.issuer)?
+    let asset = db.require_asset(op.amount_to_claim.asset_id)?
+    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    let dyn = db.require_dynamic(asset.id)?
+    if dyn.accumulated_fees < op.amount_to_claim.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not enough accumulated fees")
+    }
+    dyn.accumulated_fees -= op.amount_to_claim.amount
+    db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+    db.adjust_balance(op.issuer, op.amount_to_claim)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_claim_pool(mut db: Database, op: bitshares.protocol.AssetClaimPoolOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetClaimPoolOperation.validate(op)?
+    let _issuer = db.require_account(op.issuer)?
+    let asset = db.require_asset(op.asset_id)?
+    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    let dyn = db.require_dynamic(asset.id)?
+    if dyn.fee_pool < op.amount_to_claim.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not enough fee pool balance")
+    }
+    dyn.fee_pool -= op.amount_to_claim.amount
+    db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+    db.adjust_balance(op.issuer, op.amount_to_claim)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_update_issuer(mut db: Database, op: bitshares.protocol.AssetUpdateIssuerOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AssetUpdateIssuerOperation.validate(op)?
+    let _issuer = db.require_account(op.issuer)?
+    let _new_issuer = db.require_account(op.new_issuer)?
+    let asset = db.require_asset(op.asset_to_update)?
+    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
+    asset.issuer = op.new_issuer
+    db.assets.insert(asset.id, asset)
+    bitshares.protocol.OperationResult.VoidResult
+}

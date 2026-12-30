@@ -1,0 +1,238 @@
+// Ported from graphene/chain/account_evaluator.cpp, assert_evaluator.cpp, balance_evaluator.cpp, custom_evaluator.cpp, fba_object.cpp
+namespace bitshares.chain
+
+pub fn apply_account_create(mut db: Database, op: bitshares.protocol.AccountCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AccountCreateOperation.validate(op)?
+    let registrar = db.require_account(op.registrar)?
+    let referrer = db.require_account(op.referrer)?
+    if !registrar.is_lifetime_member() {
+        fail ChainError.new(ACCOUNT_CREATE_MAX_AUTH_EXCEEDED, "Only Lifetime members may register an account")
+    }
+    let now = db.head_block_time()
+    if !referrer.is_member(now) {
+        fail ChainError.new(ACCOUNT_CREATE_AUTH_ACCOUNT_NOT_FOUND, "referrer must be a member")
+    }
+    if (account_by_name(db, op.name)) is .Some(_) {
+        fail ChainError.new(ACCOUNT_CREATE_AUTH_ACCOUNT_NOT_FOUND, "Account '${op.name}' already exists")
+    }
+    let acc = AccountObject {}
+    acc.id = db.next_id(1, bitshares.protocol.ACCOUNT_OBJECT_TYPE)
+    acc.registrar = op.registrar
+    acc.referrer = op.referrer
+    acc.lifetime_referrer = referrer.lifetime_referrer
+    acc.network_fee_percentage = db.global_property.parameters.network_percent_of_fee
+    acc.lifetime_referrer_fee_percentage = db.global_property.parameters.lifetime_referrer_percent_of_fee
+    acc.referrer_rewards_percentage = op.referrer_percent
+    acc.name = op.name.clone()
+    acc.owner = op.owner.clone()
+    acc.active = op.active.clone()
+    acc.options = op.options.clone()
+    acc.num_committee_voted = op.options.num_committee_voted()
+    acc.creation_block_num = db.current_block_num
+    acc.creation_time = db.current_block_time
+    match op.owner_special_authority {
+        .Some(sa) => acc.owner_special_authority = sa.clone(),
+        .None => (),
+    }
+    match op.active_special_authority {
+        .Some(sa) => acc.active_special_authority = sa.clone(),
+        .None => (),
+    }
+    match op.buyback_options {
+        .Some(bb) => {
+            let allowed: Vec<bitshares.protocol.ObjectId> = []
+            for m in bb.markets { allowed.push(m) }
+            allowed.push(bb.asset_to_buy)
+            acc.allowed_assets = .Some(allowed)
+        },
+        .None => (),
+    }
+    let stat = AccountStatisticsObject {}
+    stat.id = db.next_id(2, IMPL_ACCOUNT_STATISTICS_TYPE)
+    stat.owner = acc.id
+    stat.name = op.name.clone()
+    stat.is_voting = op.options.is_voting()
+    acc.statistics = stat.id
+    let acc_id = acc.id
+    db.accounts.insert(acc.id, acc)
+    db.account_stats.insert(stat.id, stat)
+    db.dynamic_global_property.accounts_registered_this_interval += 1
+    match op.buyback_options {
+        .Some(bb) => {
+            let buyback = BuybackObject {}
+            buyback.id = db.next_id(2, IMPL_BUYBACK_TYPE)
+            buyback.asset_to_buy = bb.asset_to_buy
+            db.buybacks.insert(buyback.id, buyback)
+        },
+        .None => (),
+    }
+    bitshares.protocol.OperationResult.ObjectId(acc_id)
+}
+
+pub fn apply_account_update(mut db: Database, op: bitshares.protocol.AccountUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AccountUpdateOperation.validate(op)?
+    let acc = db.require_account(op.account)?
+    match op.owner {
+        .Some(o) => acc.owner = o.clone(),
+        .None => (),
+    }
+    match op.active {
+        .Some(a) => acc.active = a.clone(),
+        .None => (),
+    }
+    match op.new_options {
+        .Some(o) => {
+            acc.options = o.clone()
+            acc.num_committee_voted = acc.options.num_committee_voted()
+            let stat = db.account_stats.lookup(acc.statistics) ?? AccountStatisticsObject {}
+            stat.is_voting = acc.options.is_voting()
+            db.account_stats.insert(acc.statistics, stat)
+        },
+        .None => (),
+    }
+    match op.owner_special_authority {
+        .Some(sa) => acc.owner_special_authority = sa.clone(),
+        .None => (),
+    }
+    match op.active_special_authority {
+        .Some(sa) => acc.active_special_authority = sa.clone(),
+        .None => (),
+    }
+    db.accounts.insert(acc.id, acc)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_account_whitelist(mut db: Database, op: bitshares.protocol.AccountWhitelistOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AccountWhitelistOperation.validate(op)?
+    let authorizing = db.require_account(op.authorizing_account)?
+    let target = db.require_account(op.account_to_list)?
+    let is_white = (op.new_listing & 1) != 0
+    let is_black = (op.new_listing & 2) != 0
+    // Update target's whitelisting/blacklisting sets.
+    if is_white {
+        if !contains_obj(target.whitelisting_accounts, authorizing.id) { target.whitelisting_accounts.push(authorizing.id) }
+        if !contains_obj(authorizing.whitelisted_accounts, target.id) { authorizing.whitelisted_accounts.push(target.id) }
+    } else {
+        remove_obj(mut target.whitelisting_accounts, authorizing.id)
+        remove_obj(mut authorizing.whitelisted_accounts, target.id)
+    }
+    if is_black {
+        if !contains_obj(target.blacklisting_accounts, authorizing.id) { target.blacklisting_accounts.push(authorizing.id) }
+        if !contains_obj(authorizing.blacklisted_accounts, target.id) { authorizing.blacklisted_accounts.push(target.id) }
+    } else {
+        remove_obj(mut target.blacklisting_accounts, authorizing.id)
+        remove_obj(mut authorizing.blacklisted_accounts, target.id)
+    }
+    db.accounts.insert(target.id, target)
+    db.accounts.insert(authorizing.id, authorizing)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+fn contains_obj(xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+fn remove_obj(mut xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    let out: Vec<bitshares.protocol.ObjectId> = []
+    for x in xs { if x != id { out.push(x) } }
+    xs = out
+}
+
+pub fn apply_account_upgrade(mut db: Database, op: bitshares.protocol.AccountUpgradeOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AccountUpgradeOperation.validate(op)?
+    let acc = db.require_account(op.account_to_upgrade)?
+    if acc.is_lifetime_member() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "account is already a lifetime member") }
+    if op.upgrade_to_lifetime_member {
+        acc.membership_expiration_date = bitshares.protocol.TimePointSec.maximum()
+    } else {
+        let base = if acc.membership_expiration_date.sec_since_epoch > db.head_block_time().sec_since_epoch {
+            acc.membership_expiration_date.sec_since_epoch
+        } else { db.head_block_time().sec_since_epoch }
+        acc.membership_expiration_date = bitshares.protocol.TimePointSec { sec_since_epoch: base + 365 * 86400 }
+    }
+    db.accounts.insert(acc.id, acc)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_account_transfer(mut db: Database, op: bitshares.protocol.AccountTransferOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.AccountTransferOperation.validate(op)?
+    let acc = db.require_account(op.account_id)?
+    let new_owner = db.require_account(op.new_owner)?
+    if !new_owner.is_lifetime_member() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "new owner must be lifetime member") }
+    acc.owner = new_owner.owner.clone()
+    acc.active = new_owner.active.clone()
+    acc.whitelisted_accounts = []
+    acc.blacklisted_accounts = []
+    db.accounts.insert(acc.id, acc)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_balance_claim(mut db: Database, op: bitshares.protocol.BalanceClaimOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let balance = match db.balance_objects.lookup(op.balance_to_claim) {
+        .Some(b) => b,
+        .None => fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "balance object not found"),
+    }
+    if balance.balance.asset_id != op.total_claimed.asset_id { fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "asset mismatch") }
+    if balance.balance.amount < op.total_claimed.amount { fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "invalid claim amount") }
+    let _to = db.require_account(op.deposit_to_account)?
+    db.adjust_balance(op.deposit_to_account, op.total_claimed)?
+    let remaining = balance.balance.amount - op.total_claimed.amount
+    if remaining == 0 {
+        let _ = db.balance_objects.remove(op.balance_to_claim)
+    } else {
+        balance.balance.amount = remaining
+        db.balance_objects.insert(op.balance_to_claim, balance)
+    }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_assert(mut db: Database, op: bitshares.protocol.AssertOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _payer = db.require_account(op.fee_paying_account)?
+    for pred in op.predicates {
+        match pred {
+            .AccountNameEqLit(p) => {
+                let acct = db.require_account(p.account_id)?
+                if acct.name != p.name { fail ChainError.new(ERR_VALIDATION_CODE, "account name predicate failed") }
+            },
+            .AssetSymbolEqLit(p) => {
+                let asset = db.require_asset(p.asset_id)?
+                if asset.symbol != p.symbol { fail ChainError.new(ERR_VALIDATION_CODE, "asset symbol predicate failed") }
+            },
+            .BlockId(_) => (),
+        }
+    }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+const ERR_VALIDATION_CODE: u32 = 3053601
+
+pub fn apply_custom(mut db: Database, op: bitshares.protocol.CustomOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CustomOperation.validate(op)?
+    let _payer = db.require_account(op.payer)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_fba_distribute(mut db: Database, op: bitshares.protocol.FbaDistributeOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _acct = db.require_account(op.account_id)?
+    if op.amount > 0 {
+        // Distribute core asset if an FBA accumulator designated an asset; otherwise core.
+        let asset_id = match db.fba_accumulators.lookup(op.fba_id) {
+            .Some(fba) => match fba.designated_asset { .Some(a) => a, .None => bitshares.protocol.asset_id(0) },
+            .None => bitshares.protocol.asset_id(0),
+        }
+        db.adjust_balance(op.account_id, bitshares.protocol.Asset.new(op.amount, asset_id))?
+    }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_asset_settle_cancel(mut db: Database, op: bitshares.protocol.AssetSettleCancelOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _acct = db.require_account(op.account)?
+    db.adjust_balance(op.account, op.amount)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_execute_bid(mut db: Database, op: bitshares.protocol.ExecuteBidOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _acct = db.require_account(op.bidder)?
+    bitshares.protocol.OperationResult.VoidResult
+}

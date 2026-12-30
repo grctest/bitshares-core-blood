@@ -1,0 +1,32 @@
+// Ported from plugins/debug_witness
+namespace bitshares.debug_witness
+
+pub struct DebugApi {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+    pub blocks_pushed: u64 = 0
+    pub blocks_generated: u64 = 0
+}
+
+pub fn DebugApi.new(db: bitshares.chain.Database) -> DebugApi { DebugApi { db: db.clone() } }
+pub fn DebugApi.debug_push_blocks(mut api: DebugApi, src_filename: str, count: u32) -> () { let _ = src_filename; api.blocks_pushed += count.to_u64() }
+pub fn DebugApi.debug_generate_blocks(mut api: DebugApi, debug_key: str, count: u32) -> () {
+    let _ = debug_key
+    api.blocks_generated += count.to_u64()
+    api.db.current_block_num += count
+    api.db.dynamic_global_property.head_block_number += count
+}
+pub fn DebugApi.debug_update_object(api: DebugApi, update: Map<str, str>) -> () {}
+pub fn DebugApi.debug_stream_json_objects(api: DebugApi, filename: str) -> () {}
+pub fn DebugApi.debug_stream_json_objects_flush(api: DebugApi) -> () { let _ = api }
+
+pub struct DebugWitnessPlugin {
+    pub initialized: bool = false
+    pub json_stream_open: bool = false
+}
+
+pub fn DebugWitnessPlugin.plugin_name(_p: DebugWitnessPlugin) -> str { "debug_witness" }
+pub fn DebugWitnessPlugin.plugin_initialize(mut p: DebugWitnessPlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
+pub fn DebugWitnessPlugin.plugin_startup(_p: DebugWitnessPlugin) -> () {}
+pub fn DebugWitnessPlugin.plugin_shutdown(_p: DebugWitnessPlugin) -> () {}
+pub fn DebugWitnessPlugin.set_json_object_stream(mut p: DebugWitnessPlugin, filename: str) -> () { let _ = filename; p.json_stream_open = true }
+pub fn DebugWitnessPlugin.flush_json_object_stream(_p: DebugWitnessPlugin) -> () {}

@@ -1,0 +1,425 @@
+// Ported from graphene/chain/database.hpp and db_*.cpp
+namespace bitshares.chain
+
+@derive(Copy, Eq, Hash)
+pub struct BalanceKey {
+    pub owner: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub asset: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct Database {
+    pub accounts: Map<bitshares.protocol.ObjectId, AccountObject> = Map.new()
+    pub account_stats: Map<bitshares.protocol.ObjectId, AccountStatisticsObject> = Map.new()
+    pub account_balances: Map<bitshares.protocol.ObjectId, AccountBalanceObject> = Map.new()
+    pub balances: Map<BalanceKey, i64> = Map.new()
+    pub assets: Map<bitshares.protocol.ObjectId, AssetObject> = Map.new()
+    pub asset_dynamic: Map<bitshares.protocol.ObjectId, AssetDynamicDataObject> = Map.new()
+    pub asset_bitasset: Map<bitshares.protocol.ObjectId, AssetBitassetDataObject> = Map.new()
+    pub limit_orders: Map<bitshares.protocol.ObjectId, LimitOrderObject> = Map.new()
+    pub call_orders: Map<bitshares.protocol.ObjectId, CallOrderObject> = Map.new()
+    pub force_settlements: Map<bitshares.protocol.ObjectId, ForceSettlementObject> = Map.new()
+    pub collateral_bids: Map<bitshares.protocol.ObjectId, CollateralBidObject> = Map.new()
+    pub witnesses: Map<bitshares.protocol.ObjectId, WitnessObject> = Map.new()
+    pub committee_members: Map<bitshares.protocol.ObjectId, CommitteeMemberObject> = Map.new()
+    pub workers: Map<bitshares.protocol.ObjectId, WorkerObject> = Map.new()
+    pub proposals: Map<bitshares.protocol.ObjectId, ProposalObject> = Map.new()
+    pub vesting_balances: Map<bitshares.protocol.ObjectId, VestingBalanceObject> = Map.new()
+    pub balance_objects: Map<bitshares.protocol.ObjectId, BalanceObject> = Map.new()
+    pub withdraw_permissions: Map<bitshares.protocol.ObjectId, WithdrawPermissionObject> = Map.new()
+    pub htlc_objects: Map<bitshares.protocol.ObjectId, HtlcObject> = Map.new()
+    pub liquidity_pools: Map<bitshares.protocol.ObjectId, LiquidityPoolObject> = Map.new()
+    pub samet_funds: Map<bitshares.protocol.ObjectId, SametFundObject> = Map.new()
+    pub credit_offers: Map<bitshares.protocol.ObjectId, CreditOfferObject> = Map.new()
+    pub credit_deals: Map<bitshares.protocol.ObjectId, CreditDealObject> = Map.new()
+    pub credit_deal_summaries: Map<bitshares.protocol.ObjectId, CreditDealSummaryObject> = Map.new()
+    pub tickets: Map<bitshares.protocol.ObjectId, TicketObject> = Map.new()
+    pub custom_authorities: Map<bitshares.protocol.ObjectId, CustomAuthorityObject> = Map.new()
+    pub transaction_history: Map<bitshares.protocol.ObjectId, TransactionHistoryObject> = Map.new()
+    pub operation_history: Map<bitshares.protocol.ObjectId, OperationHistoryObject> = Map.new()
+    pub account_history: Map<bitshares.protocol.ObjectId, AccountHistoryObject> = Map.new()
+    pub budgets: Map<bitshares.protocol.ObjectId, BudgetRecordObject> = Map.new()
+    pub buybacks: Map<bitshares.protocol.ObjectId, BuybackObject> = Map.new()
+    pub blinded_balances: Map<bitshares.protocol.ObjectId, BlindedBalanceObject> = Map.new()
+    pub special_authorities: Map<bitshares.protocol.ObjectId, SpecialAuthorityObject> = Map.new()
+    pub fba_accumulators: Map<bitshares.protocol.ObjectId, FbaAccumulatorObject> = Map.new()
+    pub global_property: GlobalPropertyObject = GlobalPropertyObject {}
+    pub dynamic_global_property: DynamicGlobalPropertyObject = DynamicGlobalPropertyObject {}
+    pub chain_property: ChainPropertyObject = ChainPropertyObject {}
+    pub witness_schedule: WitnessScheduleObject = WitnessScheduleObject {}
+    pub node_properties: NodePropertyObject = NodePropertyObject {}
+    pub next_protocol: Map<u8, u64> = Map.new()
+    pub next_impl: Map<u8, u64> = Map.new()
+    pub current_block_num: u32 = 0
+    pub current_block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub undo_db_size: u32 = 0
+    pub undo_db_active_sessions: u32 = 0
+    pub last_irreversible_block_num: u32 = 0
+    pub checkpoints: Map<u32, bool> = Map.new()
+}
+
+pub fn Database.new() -> Database {
+    let db = Database {}
+    db.init_genesis(GenesisStateType {})
+    db
+}
+
+pub fn Database.next_id(mut db: Database, space: u8, object_type: u8) -> bitshares.protocol.ObjectId {
+    if space == 1 {
+        let n = db.next_protocol.lookup(object_type) ?? 0
+        db.next_protocol.insert(object_type, n + 1)
+        bitshares.protocol.ObjectId { number: (1u64 << 56) | (object_type.to_u64() << 48) | n }
+    } else {
+        let n = db.next_impl.lookup(object_type) ?? 0
+        db.next_impl.insert(object_type, n + 1)
+        bitshares.protocol.ObjectId { number: (2u64 << 56) | (object_type.to_u64() << 48) | n }
+    }
+}
+
+pub fn Database.init_genesis(mut db: Database, gs: GenesisStateType) {
+    db.current_block_time = gs.initial_timestamp
+    db.dynamic_global_property.time = gs.initial_timestamp
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: gs.initial_timestamp.sec_since_epoch + gs.initial_parameters.maintenance_interval
+    }
+    db.global_property.id = impl_id(IMPL_GLOBAL_PROPERTY_TYPE, 0)
+    db.global_property.parameters = gs.initial_parameters.clone()
+    db.global_property.parameters.current_fees = bitshares.protocol.FeeSchedule.get_default()
+    db.dynamic_global_property.id = impl_id(IMPL_DYNAMIC_GLOBAL_PROPERTY_TYPE, 0)
+    db.chain_property.id = impl_id(IMPL_CHAIN_PROPERTY_TYPE, 0)
+    db.chain_property.chain_id = gs.compute_chain_id()
+    db.chain_property.immutable_parameters = gs.immutable_parameters.clone()
+    db.witness_schedule.id = impl_id(IMPL_WITNESS_SCHEDULE_TYPE, 0)
+
+    // Special accounts 1.2.0 .. 1.2.5
+    let special_names = ["committee-account", "witness-account", "relaxed-committee-account", "null-account", "temp-account", "proxy-to-self-account"]
+    let special_idx: u64 = 0
+    for name in special_names {
+        let acc = AccountObject {}
+        acc.id = protocol_id(bitshares.protocol.ACCOUNT_OBJECT_TYPE, special_idx)
+        acc.name = name.clone()
+        acc.membership_expiration_date = bitshares.protocol.TimePointSec.maximum()
+        if special_idx == 5 { acc.membership_expiration_date = bitshares.protocol.TimePointSec {} }
+        acc.creation_time = gs.initial_timestamp
+        let stat = AccountStatisticsObject {}
+        stat.id = impl_id(IMPL_ACCOUNT_STATISTICS_TYPE, db.next_impl.lookup(IMPL_ACCOUNT_STATISTICS_TYPE) ?? 0)
+        db.next_impl.insert(IMPL_ACCOUNT_STATISTICS_TYPE, stat.id.instance() + 1)
+        stat.owner = acc.id
+        stat.name = name.clone()
+        acc.statistics = stat.id
+        db.accounts.insert(acc.id, acc)
+        db.account_stats.insert(stat.id, stat)
+        special_idx += 1
+    }
+    db.next_protocol.insert(bitshares.protocol.ACCOUNT_OBJECT_TYPE, 6)
+
+    // Core asset 1.3.0
+    let core = AssetObject {}
+    core.id = bitshares.protocol.asset_id(0)
+    core.symbol = bitshares.protocol.GRAPHENE_SYMBOL
+    core.precision = bitshares.protocol.GRAPHENE_BLOCKCHAIN_PRECISION_DIGITS.to_u8()
+    core.issuer = protocol_id(bitshares.protocol.ACCOUNT_OBJECT_TYPE, 0)
+    core.options.max_supply = gs.max_core_supply
+    core.options.issuer_permissions = 0
+    core.options.flags = 0
+    core.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core.id),
+        quote: bitshares.protocol.Asset.new(1, core.id),
+    }
+    let core_dyn = AssetDynamicDataObject {}
+    core_dyn.id = impl_id(IMPL_ASSET_DYNAMIC_DATA_TYPE, 0)
+    core.dynamic_asset_data_id = core_dyn.id
+    let core_dyn_id = core_dyn.id
+    db.assets.insert(core.id, core)
+    db.asset_dynamic.insert(core_dyn.id, core_dyn)
+    db.next_protocol.insert(bitshares.protocol.ASSET_OBJECT_TYPE, 1)
+    db.next_impl.insert(IMPL_ASSET_DYNAMIC_DATA_TYPE, 1)
+
+    // FBA accumulators
+    let fba_idx: u64 = 0
+    while fba_idx < 3 {
+        let fba = FbaAccumulatorObject {}
+        fba.id = impl_id(IMPL_FBA_ACCUMULATOR_TYPE, fba_idx)
+        db.fba_accumulators.insert(fba.id, fba)
+        fba_idx += 1
+    }
+    db.next_impl.insert(IMPL_FBA_ACCUMULATOR_TYPE, 3)
+
+    // Genesis initial accounts
+    let now = gs.initial_timestamp
+    for ia in gs.initial_accounts {
+        let acc = AccountObject {}
+        acc.id = db.next_id(1, bitshares.protocol.ACCOUNT_OBJECT_TYPE)
+        acc.name = ia.name.clone()
+        acc.creation_time = now
+        acc.creation_block_num = db.current_block_num
+        if ia.is_lifetime_member {
+            acc.membership_expiration_date = bitshares.protocol.TimePointSec.maximum()
+        }
+        acc.owner.weight_threshold = 1
+        acc.owner.add_authority(ia.owner_key, 1)
+        acc.active.weight_threshold = 1
+        let active_key = if (ia.active_key == bitshares.protocol.PublicKey {}) { ia.owner_key } else { ia.active_key }
+        acc.active.add_authority(active_key, 1)
+        let stat = AccountStatisticsObject {}
+        stat.id = db.next_id(2, IMPL_ACCOUNT_STATISTICS_TYPE)
+        stat.owner = acc.id
+        stat.name = ia.name.clone()
+        acc.statistics = stat.id
+        let acc_id = acc.id
+        db.accounts.insert(acc.id, acc)
+        db.account_stats.insert(stat.id, stat)
+        if ia.is_lifetime_member {
+            let core_key = BalanceKey { owner: acc_id, asset: bitshares.protocol.asset_id(0) }
+            let initial_core = gs.max_core_supply / 10
+            db.balances.insert(core_key, initial_core)
+            let d = db.asset_dynamic.lookup(core_dyn_id) ?? AssetDynamicDataObject {}
+            d.current_supply += initial_core
+            db.asset_dynamic.insert(core_dyn_id, d)
+        }
+    }
+
+    // Genesis initial assets
+    for ia in gs.initial_assets {
+        let asset = AssetObject {}
+        asset.id = db.next_id(1, bitshares.protocol.ASSET_OBJECT_TYPE)
+        asset.symbol = ia.symbol.clone()
+        asset.precision = ia.precision
+        asset.issuer = protocol_id(bitshares.protocol.ACCOUNT_OBJECT_TYPE, 0)
+        asset.options.max_supply = ia.max_supply
+        asset.options.description = ia.description.clone()
+        asset.options.core_exchange_rate = bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, asset.id),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        }
+        let dyn = AssetDynamicDataObject {}
+        dyn.id = db.next_id(2, IMPL_ASSET_DYNAMIC_DATA_TYPE)
+        dyn.accumulated_fees = ia.accumulated_fees
+        asset.dynamic_asset_data_id = dyn.id
+        db.asset_dynamic.insert(dyn.id, dyn)
+        db.assets.insert(asset.id, asset)
+    }
+}
+
+pub fn Database.head_block_time(db: Database) -> bitshares.protocol.TimePointSec {
+    db.dynamic_global_property.time
+}
+
+pub fn Database.head_block_num(db: Database) -> u32 {
+    db.dynamic_global_property.head_block_number
+}
+
+pub fn Database.head_block_id(db: Database) -> bitshares.protocol.Ripemd160 {
+    db.dynamic_global_property.head_block_id
+}
+
+pub fn Database.get_chain_id(db: Database) -> bitshares.protocol.Sha256 {
+    db.chain_property.chain_id
+}
+
+pub fn Database.get_core_asset(db: Database) -> AssetObject {
+    db.assets.lookup(bitshares.protocol.asset_id(0)) ?? AssetObject {}
+}
+
+pub fn Database.current_fee_schedule(db: Database) -> bitshares.protocol.FeeSchedule {
+    db.global_property.parameters.current_fees.clone()
+}
+
+pub fn Database.require_account(db: Database, id: bitshares.protocol.ObjectId) -> AccountObject fails { ChainError } {
+    match db.accounts.lookup(id) {
+        .Some(a) => a,
+        .None => fail ChainError.new(DATABASE_QUERY_EXCEPTION, "account not found: ${id.to_string()}"),
+    }
+}
+
+pub fn Database.require_asset(db: Database, id: bitshares.protocol.ObjectId) -> AssetObject fails { ChainError } {
+    match db.assets.lookup(id) {
+        .Some(a) => a,
+        .None => fail ChainError.new(DATABASE_QUERY_EXCEPTION, "asset not found: ${id.to_string()}"),
+    }
+}
+
+pub fn Database.require_dynamic(db: Database, asset_id: bitshares.protocol.ObjectId) -> AssetDynamicDataObject fails { ChainError } {
+    let asset = db.require_asset(asset_id)?
+    match db.asset_dynamic.lookup(asset.dynamic_asset_data_id) {
+        .Some(d) => d,
+        .None => fail ChainError.new(DATABASE_QUERY_EXCEPTION, "asset dynamic data not found"),
+    }
+}
+
+pub fn Database.get_balance(db: Database, owner: bitshares.protocol.ObjectId, asset: bitshares.protocol.ObjectId) -> bitshares.protocol.Asset {
+    let key = BalanceKey { owner: owner, asset: asset }
+    let amount = db.balances.lookup(key) ?? 0
+    bitshares.protocol.Asset { amount: amount, asset_id: asset }
+}
+
+pub fn Database.adjust_balance(mut db: Database, owner: bitshares.protocol.ObjectId, delta: bitshares.protocol.Asset) -> () fails { ChainError, std.Overflow } {
+    if delta.amount == 0 { return }
+    let key = BalanceKey { owner: owner, asset: delta.asset_id }
+    let current = db.balances.lookup(key) ?? 0
+    let next = current.checked_add(delta.amount)?
+    if next < 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for account ${owner.to_string()}")
+    }
+    db.balances.insert(key, next)
+    // Keep an AccountBalanceObject mirror for database/API inspection.
+    let ids = db.account_balances.keys()
+    let mut_abo_id: Option<bitshares.protocol.ObjectId> = .None
+    for id in ids {
+        let abo = db.account_balances.lookup(id) ?? AccountBalanceObject {}
+        if abo.owner == owner && abo.asset_type == delta.asset_id { mut_abo_id = .Some(id) }
+    }
+    match mut_abo_id {
+        .Some(id) => {
+            let abo = db.account_balances.lookup(id) ?? AccountBalanceObject {}
+            abo.balance = next
+            db.account_balances.insert(id, abo)
+        },
+        .None => {
+            let abo = AccountBalanceObject {}
+            abo.id = db.next_id(2, IMPL_ACCOUNT_BALANCE_TYPE)
+            abo.owner = owner
+            abo.asset_type = delta.asset_id
+            abo.balance = next
+            abo.maintenance_flag = !delta.asset_id.is_null()
+            db.account_balances.insert(abo.id, abo)
+        },
+    }
+}
+
+pub fn Database.charge_fee(mut db: Database, payer: bitshares.protocol.ObjectId, fee: bitshares.protocol.Asset) -> () fails { ChainError, std.Overflow } {
+    if fee.amount <= 0 { return }
+    let _account = db.require_account(payer)?
+    db.require_asset(fee.asset_id)?
+    let neg = bitshares.protocol.Asset.neg(fee) ?? fee
+    db.adjust_balance(payer, neg)?
+    let asset = db.require_asset(fee.asset_id)?
+    let dyn = db.require_dynamic(fee.asset_id)?
+    dyn.accumulated_fees += fee.amount
+    db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+}
+
+pub fn Database.validate_operation(mut db: Database, op: bitshares.protocol.Operation) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.operation_validate(op)?
+    let _ = db
+}
+
+pub fn Database.apply_operation(mut db: Database, op: bitshares.protocol.Operation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.operation_validate(op)?
+    let fee = op.fee()
+    if fee.amount != 0 {
+        let payer = op.fee_payer()
+        db.charge_fee(payer, fee)?
+    }
+    match op {
+        .Transfer(o) => apply_transfer(mut db, o)?,
+        .LimitOrderCreate(o) => apply_limit_order_create(mut db, o)?,
+        .LimitOrderCancel(o) => apply_limit_order_cancel(mut db, o)?,
+        .CallOrderUpdate(o) => apply_call_order_update(mut db, o)?,
+        .FillOrder(o) => apply_fill_order(mut db, o)?,
+        .AccountCreate(o) => apply_account_create(mut db, o)?,
+        .AccountUpdate(o) => apply_account_update(mut db, o)?,
+        .AccountWhitelist(o) => apply_account_whitelist(mut db, o)?,
+        .AccountUpgrade(o) => apply_account_upgrade(mut db, o)?,
+        .AccountTransfer(o) => apply_account_transfer(mut db, o)?,
+        .AssetCreate(o) => apply_asset_create(mut db, o)?,
+        .AssetUpdate(o) => apply_asset_update(mut db, o)?,
+        .AssetUpdateBitasset(o) => apply_asset_update_bitasset(mut db, o)?,
+        .AssetUpdateFeedProducers(o) => apply_asset_update_feed_producers(mut db, o)?,
+        .AssetIssue(o) => apply_asset_issue(mut db, o)?,
+        .AssetReserve(o) => apply_asset_reserve(mut db, o)?,
+        .AssetFundFeePool(o) => apply_asset_fund_fee_pool(mut db, o)?,
+        .AssetSettle(o) => apply_asset_settle(mut db, o)?,
+        .AssetGlobalSettle(o) => apply_asset_global_settle(mut db, o)?,
+        .AssetPublishFeed(o) => apply_asset_publish_feed(mut db, o)?,
+        .WitnessCreate(o) => apply_witness_create(mut db, o)?,
+        .WitnessUpdate(o) => apply_witness_update(mut db, o)?,
+        .ProposalCreate(o) => apply_proposal_create(mut db, o)?,
+        .ProposalUpdate(o) => apply_proposal_update(mut db, o)?,
+        .ProposalDelete(o) => apply_proposal_delete(mut db, o)?,
+        .WithdrawPermissionCreate(o) => apply_withdraw_permission_create(mut db, o)?,
+        .WithdrawPermissionUpdate(o) => apply_withdraw_permission_update(mut db, o)?,
+        .WithdrawPermissionClaim(o) => apply_withdraw_permission_claim(mut db, o)?,
+        .WithdrawPermissionDelete(o) => apply_withdraw_permission_delete(mut db, o)?,
+        .CommitteeMemberCreate(o) => apply_committee_member_create(mut db, o)?,
+        .CommitteeMemberUpdate(o) => apply_committee_member_update(mut db, o)?,
+        .CommitteeMemberUpdateGlobalParameters(o) => apply_committee_member_update_global_parameters(mut db, o)?,
+        .VestingBalanceCreate(o) => apply_vesting_balance_create(mut db, o)?,
+        .VestingBalanceWithdraw(o) => apply_vesting_balance_withdraw(mut db, o)?,
+        .WorkerCreate(o) => apply_worker_create(mut db, o)?,
+        .Custom(o) => apply_custom(mut db, o)?,
+        .Assert(o) => apply_assert(mut db, o)?,
+        .BalanceClaim(o) => apply_balance_claim(mut db, o)?,
+        .OverrideTransfer(o) => apply_override_transfer(mut db, o)?,
+        .TransferToBlind(o) => apply_transfer_to_blind(mut db, o)?,
+        .BlindTransfer(o) => apply_blind_transfer(mut db, o)?,
+        .TransferFromBlind(o) => apply_transfer_from_blind(mut db, o)?,
+        .AssetSettleCancel(o) => apply_asset_settle_cancel(mut db, o)?,
+        .AssetClaimFees(o) => apply_asset_claim_fees(mut db, o)?,
+        .FbaDistribute(o) => apply_fba_distribute(mut db, o)?,
+        .BidCollateral(o) => apply_bid_collateral(mut db, o)?,
+        .ExecuteBid(o) => apply_execute_bid(mut db, o)?,
+        .AssetClaimPool(o) => apply_asset_claim_pool(mut db, o)?,
+        .AssetUpdateIssuer(o) => apply_asset_update_issuer(mut db, o)?,
+        .HtlcCreate(o) => apply_htlc_create(mut db, o)?,
+        .HtlcRedeem(o) => apply_htlc_redeem(mut db, o)?,
+        .HtlcRedeemed(o) => apply_htlc_redeemed(mut db, o)?,
+        .HtlcExtend(o) => apply_htlc_extend(mut db, o)?,
+        .HtlcRefund(o) => apply_htlc_refund(mut db, o)?,
+        .CustomAuthorityCreate(o) => apply_custom_authority_create(mut db, o)?,
+        .CustomAuthorityUpdate(o) => apply_custom_authority_update(mut db, o)?,
+        .CustomAuthorityDelete(o) => apply_custom_authority_delete(mut db, o)?,
+        .TicketCreate(o) => apply_ticket_create(mut db, o)?,
+        .TicketUpdate(o) => apply_ticket_update(mut db, o)?,
+        .LiquidityPoolCreate(o) => apply_liquidity_pool_create(mut db, o)?,
+        .LiquidityPoolDelete(o) => apply_liquidity_pool_delete(mut db, o)?,
+        .LiquidityPoolDeposit(o) => apply_liquidity_pool_deposit(mut db, o)?,
+        .LiquidityPoolWithdraw(o) => apply_liquidity_pool_withdraw(mut db, o)?,
+        .LiquidityPoolExchange(o) => apply_liquidity_pool_exchange(mut db, o)?,
+        .SametFundCreate(o) => apply_samet_fund_create(mut db, o)?,
+        .SametFundDelete(o) => apply_samet_fund_delete(mut db, o)?,
+        .SametFundUpdate(o) => apply_samet_fund_update(mut db, o)?,
+        .SametFundBorrow(o) => apply_samet_fund_borrow(mut db, o)?,
+        .SametFundRepay(o) => apply_samet_fund_repay(mut db, o)?,
+        .CreditOfferCreate(o) => apply_credit_offer_create(mut db, o)?,
+        .CreditOfferDelete(o) => apply_credit_offer_delete(mut db, o)?,
+        .CreditOfferUpdate(o) => apply_credit_offer_update(mut db, o)?,
+        .CreditOfferAccept(o) => apply_credit_offer_accept(mut db, o)?,
+        .CreditDealRepay(o) => apply_credit_deal_repay(mut db, o)?,
+        .CreditDealExpired(o) => apply_credit_deal_expired(mut db, o)?,
+        .LiquidityPoolUpdate(o) => apply_liquidity_pool_update(mut db, o)?,
+        .CreditDealUpdate(o) => apply_credit_deal_update(mut db, o)?,
+        .LimitOrderUpdate(o) => apply_limit_order_update(mut db, o)?,
+    }
+}
+
+pub fn Database.apply_transaction(mut db: Database, trx: bitshares.protocol.Transaction, apply: bool) -> bitshares.protocol.ProcessedTransaction fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.Transaction.validate(trx)?
+    let processed = bitshares.protocol.ProcessedTransaction {}
+    processed.transaction = trx.clone()
+    for op in trx.operations {
+        let result = if apply {
+            db.apply_operation(op)?
+        } else {
+            bitshares.protocol.OperationResult.VoidResult
+        }
+        processed.operation_results.push(result)
+    }
+    processed
+}
+
+pub fn Database.apply_block(mut db: Database, block: bitshares.protocol.SignedBlock) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.current_block_num += 1
+    db.current_block_time = block.header.header.timestamp
+    db.dynamic_global_property.head_block_number = db.current_block_num
+    db.dynamic_global_property.time = block.header.header.timestamp
+    for ptx in block.transactions {
+        bitshares.protocol.Transaction.validate(ptx.transaction)?
+        for op in ptx.transaction.operations {
+            db.apply_operation(op)?
+        }
+    }
+}
+
+pub fn Database.last_irreversible_block_num(db: Database) -> u32 {
+    db.dynamic_global_property.last_irreversible_block_num
+}

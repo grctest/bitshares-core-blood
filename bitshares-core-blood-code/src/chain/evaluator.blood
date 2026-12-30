@@ -1,0 +1,64 @@
+// Ported from graphene/chain/evaluator.hpp, transaction_evaluation_state.hpp and evaluator.cpp
+namespace bitshares.chain
+
+pub struct TransactionEvaluationState {
+    pub operation_results: Vec<bitshares.protocol.OperationResult> = []
+    pub is_proposed_trx: bool = false
+    pub skip_fee_schedule_check: bool = false
+    pub skip_limit_order_price_check: bool = false
+    pub current_block_num: u32 = 0
+    pub current_block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub fn is_authorized_asset(db: Database, acct: AccountObject, asset_obj: AssetObject) -> bool {
+    if acct.id == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT) { return true }
+    match acct.allowed_assets {
+        .Some(allowed) => {
+            let found = false
+            for id in allowed { if id == asset_obj.id { found = true } }
+            if !found { return false }
+        },
+        .None => (),
+    }
+    for id in acct.blacklisting_accounts {
+        for auth_id in asset_obj.options.blacklist_authorities {
+            if id == auth_id { return false }
+        }
+    }
+    if asset_obj.options.whitelist_authorities.len() == 0 { return true }
+    for id in acct.whitelisting_accounts {
+        for auth_id in asset_obj.options.whitelist_authorities {
+            if id == auth_id { return true }
+        }
+    }
+    false
+}
+
+pub fn account_by_name(db: Database, name: str) -> Option<AccountObject> {
+    let ids = db.accounts.keys()
+    for id in ids {
+        let a = db.accounts.lookup(id) ?? AccountObject {}
+        if a.name == name { return .Some(a) }
+    }
+    .None
+}
+
+pub fn asset_by_symbol(db: Database, symbol: str) -> Option<AssetObject> {
+    let ids = db.assets.keys()
+    for id in ids {
+        let a = db.assets.lookup(id) ?? AssetObject {}
+        if a.symbol == symbol { return .Some(a) }
+    }
+    .None
+}
+
+pub fn add_supply(mut db: Database, asset: AssetObject, amount: i64) -> () fails { ChainError } {
+    let dyn = db.require_dynamic(asset.id)?
+    let next = dyn.current_supply + amount
+    if next < 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "negative supply") }
+    if next > asset.options.max_supply {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "supply would exceed max_supply")
+    }
+    dyn.current_supply = next
+    db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+}

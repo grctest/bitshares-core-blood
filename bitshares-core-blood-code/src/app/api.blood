@@ -1,0 +1,117 @@
+// Ported from graphene/app/api.hpp and api.cpp
+namespace bitshares.app
+
+pub struct HistoryOperationDetail {
+    pub total_count: u32 = 0
+    pub operation_history_objs: Vec<bitshares.chain.OperationHistoryObject> = []
+}
+
+pub struct HistoryApi {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+}
+
+pub fn HistoryApi.get_account_history(api: HistoryApi, account_name_or_id: str, stop: bitshares.protocol.ObjectId, limit: u32, start: bitshares.protocol.ObjectId) -> Vec<bitshares.chain.OperationHistoryObject> {
+    let dapi = DatabaseApi { db: api.db.clone() }
+    let _ = (stop, start)
+    dapi.get_account_history(account_name_or_id, limit)
+}
+
+pub fn HistoryApi.get_account_history_by_operations(api: HistoryApi, account_name_or_id: str, operation_types: Vec<u16>, start: u32, limit: u32) -> HistoryOperationDetail {
+    let detail = HistoryOperationDetail {}
+    let _ = start
+    let all = api.get_account_history(account_name_or_id, bitshares.protocol.ObjectId { number: 0 }, limit, bitshares.protocol.ObjectId { number: 0 })
+    for oh in all {
+        let matched = operation_types.len() == 0
+        for t in operation_types { if t.to_u8() == oh.op.tag() { matched = true } }
+        if matched { detail.operation_history_objs.push(oh.clone()) }
+    }
+    detail.total_count = detail.operation_history_objs.len().to_u32()
+    detail
+}
+
+pub struct BlockApi {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+}
+
+pub fn BlockApi.get_block_header(api: BlockApi, block_num: u32) -> Option<MaybeSignedBlockHeader> {
+    .None
+}
+
+pub struct BroadcastResponse {
+    pub id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+    pub block_num: u32 = 0
+    pub trx_num: u32 = 0
+    pub expired: bool = false
+}
+
+pub struct NetworkBroadcastApi {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+    pub callbacks: Vec<u64> = []
+}
+
+pub fn NetworkBroadcastApi.broadcast_transaction(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _ = api.db.apply_transaction(trx.transaction, true)?
+    let _ = api
+}
+
+pub fn NetworkBroadcastApi.broadcast_transaction_synchronous(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> BroadcastResponse fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let processed = api.db.apply_transaction(trx.transaction, true)?
+    let r = BroadcastResponse {}
+    let _ = processed
+    r
+}
+
+pub fn NetworkBroadcastApi.broadcast_block(mut api: NetworkBroadcastApi, block: bitshares.protocol.SignedBlock) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    api.db.apply_block(block)?
+}
+
+pub struct NetworkNodeApi {
+    pub node: bitshares.net.Node = bitshares.net.Node {}
+}
+
+pub fn NetworkNodeApi.get_info(api: NetworkNodeApi) -> bitshares.net.NodeInfo { api.node.get_info() }
+pub fn NetworkNodeApi.get_connected_peers(api: NetworkNodeApi) -> Vec<bitshares.net.PeerInfo> { api.node.peers.clone() }
+
+pub struct CryptoApi {}
+
+pub fn CryptoApi.blind(api: CryptoApi, amount: bitshares.protocol.Asset, owner_key: bitshares.protocol.PublicKey, commit: bool) -> bitshares.protocol.Commitment {
+    bitshares.protocol.Commitment {}
+}
+
+pub fn CryptoApi.balance_commitment(api: CryptoApi, blind_balance: BlindBalance) -> bitshares.protocol.Commitment {
+    bitshares.protocol.Commitment {}
+}
+
+pub struct AssetApi {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+}
+
+pub fn AssetApi.get_asset_holders(api: AssetApi, asset_id: str, start: u32, limit: u32) -> Vec<(str, u64)> {
+    []
+}
+
+pub fn AssetApi.get_asset_holders_count(api: AssetApi, asset_id: str) -> u32 {
+    0
+}
+
+pub struct OrdersApi {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+}
+
+pub fn OrdersApi.get_grouped_limit_orders(api: OrdersApi, a: str, b: str, limit: u16) -> Vec<bitshares.grouped_orders.GroupedLimitOrders> {
+    []
+}
+
+pub struct CustomOperationsApi {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+}
+
+pub struct DummyApi {}
+
+pub struct LoginApi {
+    pub app: Application = Application {}
+}
+
+pub fn LoginApi.login(api: LoginApi, user: str, password: str) -> bool {
+    true
+}

@@ -1,0 +1,356 @@
+// Ported from graphene/protocol/asset.hpp and asset.cpp
+namespace bitshares.protocol
+
+@derive(Copy, Eq)
+pub struct Asset {
+    pub amount: i64 = 0
+    pub asset_id: ObjectId = ObjectId { number: 0 }
+}
+
+pub fn Asset.new(amount: i64, asset_id: ObjectId) -> Asset {
+    Asset { amount: amount, asset_id: asset_id }
+}
+
+pub fn Asset.zero(asset_id: ObjectId) -> Asset { Asset { amount: 0, asset_id: asset_id } }
+
+pub fn Asset.add(a: Asset, b: Asset) -> Asset fails { AssertionFailed, std.Overflow } {
+    if a.asset_id != b.asset_id { fail AssertionFailed.new(ERR_ASSET_ID_MISMATCH, "asset id mismatch") }
+    let sum = a.amount.checked_add(b.amount)?
+    Asset { amount: sum, asset_id: a.asset_id }
+}
+
+pub fn Asset.sub(a: Asset, b: Asset) -> Asset fails { AssertionFailed, std.Overflow } {
+    if a.asset_id != b.asset_id { fail AssertionFailed.new(ERR_ASSET_ID_MISMATCH, "asset id mismatch") }
+    let diff = a.amount.checked_sub(b.amount)?
+    Asset { amount: diff, asset_id: a.asset_id }
+}
+
+pub fn Asset.neg(a: Asset) -> Asset fails { std.Overflow } {
+    Asset { amount: a.amount.checked_neg()?, asset_id: a.asset_id }
+}
+
+pub fn Asset.lt(a: Asset, b: Asset) -> bool fails { AssertionFailed } {
+    if a.asset_id != b.asset_id { fail AssertionFailed.new(ERR_ASSET_ID_MISMATCH, "asset id mismatch") }
+    a.amount < b.amount
+}
+
+pub fn Asset.le(a: Asset, b: Asset) -> bool fails { AssertionFailed } {
+    !(Asset.lt(b, a)?)
+}
+
+pub fn Asset.gt(a: Asset, b: Asset) -> bool fails { AssertionFailed } { Asset.lt(b, a)? }
+pub fn Asset.ge(a: Asset, b: Asset) -> bool fails { AssertionFailed } { !(Asset.lt(a, b)?) }
+
+pub fn Asset.scaled_precision(precision: u8) -> i64 fails { AssertionFailed, std.Overflow } {
+    if precision >= 19 { fail AssertionFailed.new(ERR_OVERFLOW, "precision too large") }
+    let v: i64 = 1
+    let i: u8 = 0
+    while i < precision {
+        v = v.checked_mul(10)?
+        i += 1
+    }
+    v
+}
+
+@derive(Copy, Eq)
+pub struct Price {
+    pub base: Asset = Asset { amount: 0, asset_id: ObjectId { number: 0 } }
+    pub quote: Asset = Asset { amount: 0, asset_id: ObjectId { number: 0 } }
+}
+
+pub fn Price.new(base: Asset, quote: Asset) -> Price { Price { base: base, quote: quote } }
+pub fn Price.unit_price(a: ObjectId) -> Price {
+    Price { base: Asset.new(1, a), quote: Asset.new(1, a) }
+}
+pub fn Price.invert(p: Price) -> Price { Price { base: p.quote, quote: p.base } }
+
+pub fn Price.is_null(p: Price) -> bool {
+    p.base.asset_id.is_null() && p.quote.asset_id.is_null()
+}
+
+pub fn Price.validate(p: Price, check_upper_bound: bool) -> () fails { AssertionFailed } {
+    if p.base.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_PRICE, "Base amount should be positive") }
+    if p.quote.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_PRICE, "Quote amount should be positive") }
+    if p.base.asset_id == p.quote.asset_id { fail AssertionFailed.new(ERR_INVALID_PRICE, "Base and quote assets should differ") }
+    if check_upper_bound {
+        if p.base.amount > GRAPHENE_MAX_SHARE_SUPPLY { fail AssertionFailed.new(ERR_INVALID_PRICE, "Base amount too large") }
+        if p.quote.amount > GRAPHENE_MAX_SHARE_SUPPLY { fail AssertionFailed.new(ERR_INVALID_PRICE, "Quote amount too large") }
+    }
+}
+
+pub fn Price.eq_price(a: Price, b: Price) -> bool {
+    if a.base.asset_id != b.base.asset_id || a.quote.asset_id != b.quote.asset_id { return false }
+    let amult = mul_u128(b.quote.amount.to_u64(), a.base.amount.to_u64())
+    let bmult = mul_u128(a.quote.amount.to_u64(), b.base.amount.to_u64())
+    U128.compare(amult, bmult) == .Equal
+}
+
+pub fn Price.cmp_price(a: Price, b: Price) -> std.Ordering {
+    if a.base.asset_id < b.base.asset_id { return .Less }
+    if a.base.asset_id > b.base.asset_id { return .Greater }
+    if a.quote.asset_id < b.quote.asset_id { return .Less }
+    if a.quote.asset_id > b.quote.asset_id { return .Greater }
+    let amult = mul_u128(b.quote.amount.to_u64(), a.base.amount.to_u64())
+    let bmult = mul_u128(a.quote.amount.to_u64(), b.base.amount.to_u64())
+    U128.compare(amult, bmult)
+}
+
+pub fn Price.lt_price(a: Price, b: Price) -> bool { Price.cmp_price(a, b) == .Less }
+pub fn Price.gt_price(a: Price, b: Price) -> bool { Price.cmp_price(a, b) == .Greater }
+pub fn Price.le_price(a: Price, b: Price) -> bool { Price.cmp_price(a, b) != .Greater }
+pub fn Price.ge_price(a: Price, b: Price) -> bool { Price.cmp_price(a, b) != .Less }
+
+pub fn Price.to_real(p: Price) -> f64 {
+    p.base.amount.to_f64() / p.quote.amount.to_f64()
+}
+
+/// asset / asset -> price
+pub fn Price.from_assets(base: Asset, quote: Asset) -> Price fails { AssertionFailed } {
+    if base.asset_id == quote.asset_id { fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "base and quote asset ids are equal") }
+    Price { base: base, quote: quote }
+}
+
+pub fn Price.max_price(base: ObjectId, quote: ObjectId) -> Price {
+    Price { base: Asset.new(GRAPHENE_MAX_SHARE_SUPPLY, base), quote: Asset.new(1, quote) }
+}
+
+pub fn Price.min_price(base: ObjectId, quote: ObjectId) -> Price {
+    Price { base: Asset.new(1, base), quote: Asset.new(GRAPHENE_MAX_SHARE_SUPPLY, quote) }
+}
+
+/// asset * price, rounding down.
+pub fn Price.mul_asset(p: Price, amount: Asset) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    if amount.asset_id == p.base.asset_id {
+        if p.base.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "base amount must be positive") }
+        let result = mul_div_floor(amount.amount.to_u64(), p.quote.amount.to_u64(), p.base.amount.to_u64())?
+        if result > GRAPHENE_MAX_SHARE_SUPPLY.to_u64() { fail AssertionFailed.new(ERR_OVERFLOW, "result exceeds max supply") }
+        Asset.new(result.to_i64(), p.quote.asset_id)
+    } else if amount.asset_id == p.quote.asset_id {
+        if p.quote.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "quote amount must be positive") }
+        let result = mul_div_floor(amount.amount.to_u64(), p.base.amount.to_u64(), p.quote.amount.to_u64())?
+        if result > GRAPHENE_MAX_SHARE_SUPPLY.to_u64() { fail AssertionFailed.new(ERR_OVERFLOW, "result exceeds max supply") }
+        Asset.new(result.to_i64(), p.base.asset_id)
+    } else {
+        fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "invalid asset * price")
+    }
+}
+
+/// asset.multiply_and_round_up(price)
+pub fn Asset.mul_price_round_up(amount: Asset, p: Price) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    if amount.asset_id == p.base.asset_id {
+        if p.base.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "base amount must be positive") }
+        let result = mul_div_ceil(amount.amount.to_u64(), p.quote.amount.to_u64(), p.base.amount.to_u64())?
+        if result > GRAPHENE_MAX_SHARE_SUPPLY.to_u64() { fail AssertionFailed.new(ERR_OVERFLOW, "result exceeds max supply") }
+        Asset.new(result.to_i64(), p.quote.asset_id)
+    } else if amount.asset_id == p.quote.asset_id {
+        if p.quote.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "quote amount must be positive") }
+        let result = mul_div_ceil(amount.amount.to_u64(), p.base.amount.to_u64(), p.quote.amount.to_u64())?
+        if result > GRAPHENE_MAX_SHARE_SUPPLY.to_u64() { fail AssertionFailed.new(ERR_OVERFLOW, "result exceeds max supply") }
+        Asset.new(result.to_i64(), p.base.asset_id)
+    } else {
+        fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "invalid asset::multiply_and_round_up(price)")
+    }
+}
+
+fn shrink_u128_pair(num: U128, den: U128) -> (U128, U128) {
+    let n = num
+    let d = den
+    let max = U128.from_u64(GRAPHENE_MAX_SHARE_SUPPLY.to_u64())
+    let shrunk = false
+    while U128.compare(n, max) == .Greater || U128.compare(d, max) == .Greater {
+        if n.hi == 0 && n.lo == 1 {
+            return (U128.from_u64(1), max)
+        } else if d.hi == 0 && d.lo == 1 {
+            return (max, U128.from_u64(1))
+        } else {
+            n = U128.shr1(n)
+            d = U128.shr1(d)
+            shrunk = true
+        }
+    }
+    (n, d)
+}
+
+/// price * rational; matches operator*(price, ratio_type) with shrinking to max share supply.
+pub fn Price.mul_ratio(p: Price, r_num: i64, r_den: i64) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
+    Price.validate(p, false)?
+    if r_num <= 0 || r_den <= 0 { fail AssertionFailed.new(ERR_INVALID_PRICE, "ratio must be positive") }
+    if r_num == r_den { return p }
+    let g = gcd_u64(r_num.to_u64(), r_den.to_u64())
+    let rn0 = (r_num.to_u64() / g)
+    let rd0 = (r_den.to_u64() / g)
+    let gbase = gcd_u64(p.base.amount.to_u64(), p.quote.amount.to_u64())
+    let b0 = p.base.amount.to_u64() / gbase
+    let q0 = p.quote.amount.to_u64() / gbase
+    let gc1 = gcd_u64(b0, rd0)
+    let b1 = b0 / gc1
+    let rd1 = rd0 / gc1
+    let gc2 = gcd_u64(q0, rn0)
+    let q1 = q0 / gc2
+    let rn1 = rn0 / gc2
+    let num = mul_u128(b1, rn1)
+    let den = mul_u128(q1, rd1)
+    let (sn, sd) = shrink_u128_pair(num, den)
+    let n = match sn.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
+    let d = match sd.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
+    let np = Price.from_assets(Asset.new(n.to_i64(), p.base.asset_id), Asset.new(d.to_i64(), p.quote.asset_id))?
+    Price.validate(np, false)?
+    np
+}
+
+/// price / rational
+pub fn Price.div_ratio(p: Price, r_num: i64, r_den: i64) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
+    if r_num == 0 { fail std.DivByZero {} }
+    Price.mul_ratio(p, r_den, r_num)?
+}
+
+/// Legacy pre-HF-1270 call price calculation.
+pub fn Price.call_price(debt: Asset, collateral: Asset, collateral_ratio: u16) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
+    if collateral.amount <= 0 || debt.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_PRICE, "amounts must be positive") }
+    let num = mul_u128(debt.amount.to_u64(), collateral_ratio.to_u64())
+    let den = mul_u128(collateral.amount.to_u64(), GRAPHENE_COLLATERAL_RATIO_DENOM)
+    // reduce if both even by gcd on low values (approximate boost rational normalization)
+    let mut_n = num
+    let mut_d = den
+    while mut_n.hi == 0 && mut_d.hi == 0 {
+        let g = gcd_u64(mut_n.lo, mut_d.lo)
+        if g <= 1 { break }
+        mut_n = U128.from_u64(mut_n.lo / g)
+        mut_d = U128.from_u64(mut_d.lo / g)
+    }
+    let (pn, pd) = shrink_u128_pair(mut_n, mut_d)
+    let n = match pn.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
+    let d = match pd.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
+    Price.from_assets(Asset.new(d.to_i64(), collateral.asset_id), Asset.new(n.to_i64(), debt.asset_id))? 
+}
+
+@derive(Copy, Eq)
+pub struct PriceFeed {
+    pub settlement_price: Price = Price { base: Asset { amount: 0, asset_id: ObjectId { number: 0 } }, quote: Asset { amount: 0, asset_id: ObjectId { number: 0 } } }
+    pub core_exchange_rate: Price = Price { base: Asset { amount: 0, asset_id: ObjectId { number: 0 } }, quote: Asset { amount: 0, asset_id: ObjectId { number: 0 } } }
+    pub maintenance_collateral_ratio: u16 = GRAPHENE_DEFAULT_MAINTENANCE_COLLATERAL_RATIO
+    pub maximum_short_squeeze_ratio: u16 = GRAPHENE_DEFAULT_MAX_SHORT_SQUEEZE_RATIO
+}
+
+pub fn PriceFeed.validate(pf: PriceFeed) -> () fails { AssertionFailed } {
+    if !Price.is_null(pf.settlement_price) { Price.validate(pf.settlement_price, false)? }
+    if pf.maximum_short_squeeze_ratio < GRAPHENE_MIN_COLLATERAL_RATIO.to_u16() { fail AssertionFailed.new(ERR_INVALID_PRICE, "mssr too low") }
+    if pf.maximum_short_squeeze_ratio > GRAPHENE_MAX_COLLATERAL_RATIO.to_u16() { fail AssertionFailed.new(ERR_INVALID_PRICE, "mssr too high") }
+    if pf.maintenance_collateral_ratio < GRAPHENE_MIN_COLLATERAL_RATIO.to_u16() { fail AssertionFailed.new(ERR_INVALID_PRICE, "mcr too low") }
+    if pf.maintenance_collateral_ratio > GRAPHENE_MAX_COLLATERAL_RATIO.to_u16() { fail AssertionFailed.new(ERR_INVALID_PRICE, "mcr too high") }
+}
+
+pub fn PriceFeed.is_for(pf: PriceFeed, asset: ObjectId) -> bool {
+    if !Price.is_null(pf.settlement_price) { return pf.settlement_price.base.asset_id == asset }
+    if !Price.is_null(pf.core_exchange_rate) { return pf.core_exchange_rate.base.asset_id == asset }
+    true
+}
+
+pub fn PriceFeed.max_short_squeeze_price_before_hf_1270(pf: PriceFeed) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
+    let sp = pf.settlement_price
+    let num = mul_u128(sp.base.amount.to_u64(), GRAPHENE_COLLATERAL_RATIO_DENOM)
+    let den = mul_u128(sp.quote.amount.to_u64(), pf.maximum_short_squeeze_ratio.to_u64())
+    let mut_n = num
+    let mut_d = den
+    while mut_n.hi == 0 && mut_d.hi == 0 {
+        let g = gcd_u64(mut_n.lo, mut_d.lo)
+        if g <= 1 { break }
+        mut_n = U128.from_u64(mut_n.lo / g)
+        mut_d = U128.from_u64(mut_d.lo / g)
+    }
+    let (pn, pd) = shrink_u128_pair(mut_n, mut_d)
+    let n = match pn.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
+    let d = match pd.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
+    Price.from_assets(Asset.new(n.to_i64(), sp.base.asset_id), Asset.new(d.to_i64(), sp.quote.asset_id))?
+}
+
+pub fn PriceFeed.max_short_squeeze_price(pf: PriceFeed) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
+    Price.mul_ratio(pf.settlement_price, GRAPHENE_COLLATERAL_RATIO_DENOM.to_i64(), pf.maximum_short_squeeze_ratio.to_i64())?
+}
+
+fn margin_call_numerator(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> u16 {
+    let mcfr: u16 = margin_call_fee_ratio ?? 0
+    let numerator: u16 = if mcfr < pf.maximum_short_squeeze_ratio {
+        pf.maximum_short_squeeze_ratio - mcfr
+    } else {
+        GRAPHENE_COLLATERAL_RATIO_DENOM.to_u16()
+    }
+    if numerator < GRAPHENE_COLLATERAL_RATIO_DENOM.to_u16() {
+        GRAPHENE_COLLATERAL_RATIO_DENOM.to_u16()
+    } else {
+        numerator
+    }
+}
+
+pub fn PriceFeed.margin_call_order_ratio(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> Ratio {
+    let n = margin_call_numerator(pf, margin_call_fee_ratio)
+    Ratio { numerator: n.to_i64(), denominator: GRAPHENE_COLLATERAL_RATIO_DENOM.to_i64() }
+}
+
+pub fn PriceFeed.margin_call_order_price(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
+    let r = pf.margin_call_order_ratio(margin_call_fee_ratio)
+    Price.div_ratio(pf.settlement_price, r.numerator, r.denominator)?
+}
+
+pub fn PriceFeed.margin_call_pays_ratio(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> Ratio {
+    let n = margin_call_numerator(pf, margin_call_fee_ratio)
+    Ratio { numerator: n.to_i64(), denominator: pf.maximum_short_squeeze_ratio.to_i64() }
+}
+
+pub fn PriceFeed.maintenance_collateralization(pf: PriceFeed) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
+    if Price.is_null(pf.settlement_price) { return Price { base: Asset { amount: 0, asset_id: ObjectId { number: 0 } }, quote: Asset { amount: 0, asset_id: ObjectId { number: 0 } } } }
+    Price.mul_ratio(Price.invert(pf.settlement_price), pf.maintenance_collateral_ratio.to_i64(), GRAPHENE_COLLATERAL_RATIO_DENOM.to_i64())?
+}
+
+test "asset arithmetic and equality" {
+    let id = asset_id(1)
+    let a = Asset.new(100, id)
+    let b = Asset.new(50, id)
+    assert Asset.add(a, b)?.amount == 150
+    assert Asset.sub(a, b)?.amount == 50
+    assert a == Asset.new(100, id)
+    assert Asset.lt(b, a)?
+    assert Asset.neg(b)?.amount == -50
+}
+
+test "price equality compares rational values" {
+    let core = asset_id(1)
+    let usd = asset_id(2)
+    let p1 = Price.from_assets(Asset.new(1000, core), Asset.new(20, usd))?
+    let p2 = Price.from_assets(Asset.new(50, core), Asset.new(1, usd))?
+    assert Price.eq_price(p1, p2)
+    let p3 = Price.from_assets(Asset.new(3, core), Asset.new(1, usd))?
+    let p4 = Price.from_assets(Asset.new(2, core), Asset.new(1, usd))?
+    assert Price.gt_price(p3, p4)
+}
+
+test "asset * price rounds down and up" {
+    let core = asset_id(1)
+    let usd = asset_id(2)
+    let p = Price.from_assets(Asset.new(3, core), Asset.new(2, usd))?
+    let a = Asset.new(10, core)
+    assert Price.mul_asset(p, a)?.amount == 6
+    assert Asset.mul_price_round_up(a, p)?.amount == 7
+    assert Price.mul_asset(Price.invert(p), Asset.new(10, usd))?.amount == 15
+}
+
+test "price feed ratios match graphene formulas" {
+    let core = asset_id(1)
+    let usd = asset_id(2)
+    let pf = PriceFeed {
+        settlement_price: Price.from_assets(Asset.new(100, usd), Asset.new(200, core))?,
+        core_exchange_rate: Price.from_assets(Asset.new(1, usd), Asset.new(1, core))?,
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1500,
+    }
+    PriceFeed.validate(pf)?
+    let mssp = PriceFeed.max_short_squeeze_price(pf)?
+    // settlement (1/2) * (1000/1500) = 1/3
+    assert mssp.base.amount == 1 && mssp.quote.amount == 3
+    let r = PriceFeed.margin_call_order_ratio(pf, .None)
+    assert r.numerator == 1500 && r.denominator == 1000
+    let mcor = PriceFeed.margin_call_order_ratio(pf, .Some(100))
+    assert mcor.numerator == 1400 && mcor.denominator == 1000
+    let mpays = PriceFeed.margin_call_pays_ratio(pf, .Some(100))
+    assert mpays.numerator == 1400 && mpays.denominator == 1500
+}

@@ -1,0 +1,42 @@
+// Ported from plugins/api_helper_indexes
+namespace bitshares.api_helper_indexes
+
+pub struct AmountInCollateralIndex {
+    pub in_collateral: Map<bitshares.protocol.ObjectId, i64> = Map.new()
+    pub backing_collateral: Map<bitshares.protocol.ObjectId, i64> = Map.new()
+}
+
+pub fn AmountInCollateralIndex.get_amount_in_collateral(idx: AmountInCollateralIndex, asset: bitshares.protocol.ObjectId) -> i64 {
+    idx.in_collateral.lookup(asset) ?? 0
+}
+pub fn AmountInCollateralIndex.get_backing_collateral(idx: AmountInCollateralIndex, asset: bitshares.protocol.ObjectId) -> i64 {
+    idx.backing_collateral.lookup(asset) ?? 0
+}
+
+pub struct AssetInLiquidityPoolsIndex {
+    pub asset_in_pools_map: Map<bitshares.protocol.ObjectId, Vec<bitshares.protocol.ObjectId>> = Map.new()
+}
+
+pub fn AssetInLiquidityPoolsIndex.get_liquidity_pools_by_asset(idx: AssetInLiquidityPoolsIndex, a: bitshares.protocol.ObjectId) -> Vec<bitshares.protocol.ObjectId> {
+    idx.asset_in_pools_map.lookup(a) ?? []
+}
+
+pub struct NextObjectIdsIndex {
+    pub next_ids: Map<u64, bitshares.protocol.ObjectId> = Map.new()
+}
+
+pub fn NextObjectIdsIndex.get_next_id(idx: NextObjectIdsIndex, space_id: u8, type_id: u8) -> bitshares.protocol.ObjectId {
+    let key = (space_id.to_u64() << 8) | type_id.to_u64()
+    idx.next_ids.lookup(key) ?? bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct ApiHelperIndexesPlugin {
+    pub initialized: bool = false
+    pub next_ids_initialized: bool = false
+}
+
+pub fn ApiHelperIndexesPlugin.plugin_name(_p: ApiHelperIndexesPlugin) -> str { "api_helper_indexes" }
+pub fn ApiHelperIndexesPlugin.plugin_description(_p: ApiHelperIndexesPlugin) -> str { "API helper indexes plugin" }
+pub fn ApiHelperIndexesPlugin.plugin_initialize(mut p: ApiHelperIndexesPlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
+pub fn ApiHelperIndexesPlugin.plugin_startup(mut p: ApiHelperIndexesPlugin) { p.next_ids_initialized = true }
+pub fn ApiHelperIndexesPlugin.plugin_shutdown(_p: ApiHelperIndexesPlugin) -> () {}

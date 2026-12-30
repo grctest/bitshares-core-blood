@@ -1,0 +1,17 @@
+// Ported from graphene/protocol/custom.hpp
+namespace bitshares.protocol
+
+pub struct CustomOperation {
+    pub fee: Asset = Asset {}
+    pub payer: ObjectId = ObjectId { number: 0 }
+    pub required_auths: Vec<ObjectId> = []
+    pub id: u16 = 0
+    pub data: Vec<u8> = []
+}
+pub fn CustomOperation.fee_payer(op: CustomOperation) -> ObjectId { op.payer }
+pub fn CustomOperation.calculate_fee(op: CustomOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    fee + calculate_data_fee(op.data.len(), price_per_kbyte.to_u64())
+}
+pub fn CustomOperation.validate(op: CustomOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}

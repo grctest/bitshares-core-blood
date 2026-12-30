@@ -1,0 +1,22 @@
+// Ported from plugins/snapshot
+namespace bitshares.snapshot
+
+pub struct SnapshotPlugin {
+    pub initialized: bool = false
+    pub snapshot_dir: str = ""
+    pub max_snapshot_files: u32 = 0
+}
+
+pub fn SnapshotPlugin.plugin_name(_p: SnapshotPlugin) -> str { "snapshot" }
+pub fn SnapshotPlugin.plugin_description(_p: SnapshotPlugin) -> str { "Snapshot plugin" }
+pub fn SnapshotPlugin.plugin_initialize(mut p: SnapshotPlugin, options: Map<str, str>) {
+    if options.lookup_str("snapshot-dir") is .Some(v) { p.snapshot_dir = v.clone() }
+    p.initialized = true
+}
+pub fn SnapshotPlugin.plugin_startup(_p: SnapshotPlugin) -> () {}
+pub fn SnapshotPlugin.plugin_shutdown(_p: SnapshotPlugin) -> () {}
+pub fn SnapshotPlugin.take_snapshot(p: SnapshotPlugin, db: bitshares.chain.Database) -> str {
+    let _ = p
+    let _ = db
+    "snapshot.json"
+}

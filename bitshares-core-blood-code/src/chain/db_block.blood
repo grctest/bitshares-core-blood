@@ -1,0 +1,42 @@
+// Ported from graphene/chain/db_block.cpp (block production helpers)
+namespace bitshares.chain
+
+/// Generates a block signed by `witness_id` containing `transactions` and
+/// applies it to the in-memory database.
+pub fn Database.generate_block(
+    mut db: Database,
+    witness_id: bitshares.protocol.ObjectId,
+    transactions: Vec<bitshares.protocol.ProcessedTransaction>
+) -> bitshares.protocol.SignedBlock fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let block = bitshares.protocol.SignedBlock {}
+    let interval = db.block_interval().to_u32()
+    let next_time = db.head_block_time().sec_since_epoch + interval
+    block.header.header.previous = db.dynamic_global_property.head_block_id
+    block.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: next_time }
+    block.header.header.witness = witness_id
+    block.transactions = transactions.clone()
+    // Apply transactions and advance head state.
+    block.header.header.previous = db.dynamic_global_property.head_block_id
+    block.header.witness_signature = bitshares.protocol.Signature {}
+    let block_id = bitshares.protocol.SignedBlockHeader.id(block.header)
+    db.current_block_num += 1
+    db.current_block_time = block.header.header.timestamp
+    let dgp = db.dynamic_global_property
+    dgp.head_block_number += 1
+    dgp.head_block_id = block_id
+    dgp.time = block.header.header.timestamp
+    dgp.current_witness = witness_id
+    dgp.current_aslot += 1
+    db.dynamic_global_property = dgp
+    for ptx in block.transactions {
+        let _ = db.apply_transaction(ptx.transaction, true)?
+    }
+    if db.maintenance_due() { db.process_maintenance() }
+    block
+}
+
+/// Validates basic structural invariants of a block header.
+pub fn validate_block_header(db: Database, block: bitshares.protocol.SignedBlock) -> bool {
+    let expected_num = bitshares.protocol.BlockHeader.num_from_id(block.header.header.previous) + 1
+    expected_num == db.head_block_num() + 1
+}

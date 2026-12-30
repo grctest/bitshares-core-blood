@@ -1,0 +1,368 @@
+// Ported from graphene/protocol/asset_ops.hpp and asset_ops.cpp
+namespace bitshares.protocol
+
+pub fn is_valid_symbol(symbol: str) -> bool {
+    let n = symbol.len()
+    if n < GRAPHENE_MIN_ASSET_SYMBOL_LENGTH || n > GRAPHENE_MAX_ASSET_SYMBOL_LENGTH { return false }
+    if n >= 3 && symbol[0..3] == "BIT" { return false }
+    let b = std.bytes.of_str(symbol)
+    let first = b[0]
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) { return false }
+    let last = b[n - 1]
+    if !((last >= 'A' && last <= 'Z') || (last >= 'a' && last <= 'z') || (last >= '0' && last <= '9')) { return false }
+    let dot_seen = false
+    for c in b {
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c == '.' {
+            if dot_seen { return false }
+            dot_seen = true
+            continue
+        }
+        return false
+    }
+    true
+}
+
+pub struct AdditionalAssetOptions {
+    pub reward_percent: Option<u16> = .None
+    pub whitelist_market_fee_sharing: Option<Vec<ObjectId>> = .None
+    pub taker_fee_percent: Option<u16> = .None
+}
+
+pub struct AssetOptions {
+    pub max_supply: i64 = GRAPHENE_MAX_SHARE_SUPPLY
+    pub market_fee_percent: u16 = 0
+    pub max_market_fee: i64 = GRAPHENE_MAX_SHARE_SUPPLY
+    pub issuer_permissions: u16 = DEFAULT_UIA_ASSET_ISSUER_PERMISSION
+    pub flags: u16 = 0
+    pub core_exchange_rate: Price = Price { base: Asset { amount: 0, asset_id: ObjectId { number: 0 } }, quote: Asset { amount: 0, asset_id: ObjectId { number: 0 } } }
+    pub whitelist_authorities: Vec<ObjectId> = []
+    pub blacklist_authorities: Vec<ObjectId> = []
+    pub whitelist_markets: Vec<ObjectId> = []
+    pub blacklist_markets: Vec<ObjectId> = []
+    pub description: str = ""
+    pub extensions: AdditionalAssetOptions = AdditionalAssetOptions {}
+}
+
+pub fn AssetOptions.get_enabled_issuer_permissions_mask(o: AssetOptions) -> u16 {
+    (o.flags | o.issuer_permissions) & ASSET_ISSUER_PERMISSION_MASK
+}
+
+pub fn AssetOptions.validate(o: AssetOptions) -> () fails { AssertionFailed } {
+    if o.max_supply <= 0 || o.max_supply > GRAPHENE_MAX_SHARE_SUPPLY { fail AssertionFailed.new(ERR_VALIDATION, "invalid max supply") }
+    if o.max_market_fee < 0 { fail AssertionFailed.new(ERR_VALIDATION, "negative max market fee") }
+    if o.market_fee_percent > GRAPHENE_100_PERCENT.to_u16() { fail AssertionFailed.new(ERR_VALIDATION, "market fee too high") }
+    if (o.flags & ~ASSET_ISSUER_PERMISSION_MASK) != 0 { fail AssertionFailed.new(ERR_VALIDATION, "unknown flags") }
+    if (o.issuer_permissions & ~ASSET_ISSUER_PERMISSION_MASK) != 0 { fail AssertionFailed.new(ERR_VALIDATION, "unknown permissions") }
+    if (o.flags & ~o.get_enabled_issuer_permissions_mask()) != 0 { fail AssertionFailed.new(ERR_VALIDATION, "flag not enabled") }
+    for a in o.whitelist_markets {
+        for b in o.blacklist_markets {
+            if a == b { fail AssertionFailed.new(ERR_VALIDATION, "overlapping whitelist and blacklist markets") }
+        }
+    }
+}
+
+pub fn AssetOptions.validate_flags(o: AssetOptions, is_market_issued: bool, allow_disable_collateral_bid: bool) -> () fails { AssertionFailed } {
+    let permission_mask: u16 = if is_market_issued { ASSET_ISSUER_PERMISSION_MASK } else { UIA_ASSET_ISSUER_PERMISSION_MASK }
+    if (o.issuer_permissions & ~permission_mask) != 0 { fail AssertionFailed.new(ERR_VALIDATION, "invalid issuer permissions") }
+    let flags_mask = if is_market_issued { VALID_FLAGS_MASK } else { UIA_VALID_FLAGS_MASK }
+    if (o.flags & ~flags_mask) != 0 { fail AssertionFailed.new(ERR_VALIDATION, "invalid flags") }
+    if !allow_disable_collateral_bid && (o.flags & ASSET_FLAG_DISABLE_COLLATERAL_BIDDING) != 0 {
+        fail AssertionFailed.new(ERR_VALIDATION, "collateral bidding cannot be disabled")
+    }
+}
+
+pub const BSRM_GLOBAL_SETTLEMENT: u8 = 0
+pub const BSRM_NO_SETTLEMENT: u8 = 1
+pub const BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND: u8 = 2
+pub const BSRM_INDIVIDUAL_SETTLEMENT_TO_ORDER: u8 = 3
+pub const BSRM_TYPE_COUNT: u8 = 4
+
+pub struct BitassetOptionsExt {
+    pub initial_collateral_ratio: Option<u16> = .None
+    pub maintenance_collateral_ratio: Option<u16> = .None
+    pub maximum_short_squeeze_ratio: Option<u16> = .None
+    pub margin_call_fee_ratio: Option<u16> = .None
+    pub force_settle_fee_percent: Option<u16> = .None
+    pub black_swan_response_method: Option<u8> = .None
+}
+
+pub struct BitassetOptions {
+    pub feed_lifetime_sec: u32 = GRAPHENE_DEFAULT_PRICE_FEED_LIFETIME
+    pub minimum_feeds: u8 = 1
+    pub force_settlement_delay_sec: u32 = GRAPHENE_DEFAULT_FORCE_SETTLEMENT_DELAY
+    pub force_settlement_offset_percent: u16 = GRAPHENE_DEFAULT_FORCE_SETTLEMENT_OFFSET
+    pub maximum_force_settlement_volume: u16 = GRAPHENE_DEFAULT_FORCE_SETTLEMENT_MAX_VOLUME
+    pub short_backing_asset: ObjectId = ObjectId { number: 0 }
+    pub extensions: BitassetOptionsExt = BitassetOptionsExt {}
+}
+
+pub fn BitassetOptions.validate(o: BitassetOptions) -> () fails { AssertionFailed } {
+    if o.maximum_force_settlement_volume > GRAPHENE_100_PERCENT.to_u16() { fail AssertionFailed.new(ERR_VALIDATION, "force settlement volume too high") }
+    if o.force_settlement_offset_percent > GRAPHENE_100_PERCENT.to_u16() { fail AssertionFailed.new(ERR_VALIDATION, "force settlement offset too high") }
+    if o.minimum_feeds == 0 { fail AssertionFailed.new(ERR_VALIDATION, "minimum feeds must be positive") }
+    if o.short_backing_asset.is_null() { fail AssertionFailed.new(ERR_VALIDATION, "short backing asset required") }
+    if o.extensions.initial_collateral_ratio is .Some(r) {
+        if r < GRAPHENE_MIN_COLLATERAL_RATIO.to_u16() || r > GRAPHENE_MAX_COLLATERAL_RATIO.to_u16() {
+            fail AssertionFailed.new(ERR_VALIDATION, "ICR out of range")
+        }
+    }
+    if o.extensions.maintenance_collateral_ratio is .Some(r) {
+        if r < GRAPHENE_MIN_COLLATERAL_RATIO.to_u16() || r > GRAPHENE_MAX_COLLATERAL_RATIO.to_u16() {
+            fail AssertionFailed.new(ERR_VALIDATION, "MCR out of range")
+        }
+    }
+    if o.extensions.maximum_short_squeeze_ratio is .Some(r) {
+        if r < GRAPHENE_MIN_COLLATERAL_RATIO.to_u16() || r > GRAPHENE_MAX_COLLATERAL_RATIO.to_u16() {
+            fail AssertionFailed.new(ERR_VALIDATION, "MSSR out of range")
+        }
+    }
+    if o.extensions.margin_call_fee_ratio is .Some(r) {
+        if r > GRAPHENE_100_PERCENT.to_u16() { fail AssertionFailed.new(ERR_VALIDATION, "MCFR out of range") }
+    }
+    if o.extensions.black_swan_response_method is .Some(m) {
+        if m >= BSRM_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid BSRM") }
+    }
+}
+
+pub fn BitassetOptions.get_black_swan_response_method(o: BitassetOptions) -> u8 {
+    match o.extensions.black_swan_response_method {
+        .Some(m) => m,
+        .None => BSRM_GLOBAL_SETTLEMENT,
+    }
+}
+
+pub struct AssetCreateOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub symbol: str = ""
+    pub precision: u8 = 0
+    pub common_options: AssetOptions = AssetOptions {}
+    pub bitasset_opts: Option<BitassetOptions> = .None
+    pub is_prediction_market: bool = false
+}
+
+pub fn AssetCreateOperation.fee_payer(op: AssetCreateOperation) -> ObjectId { op.issuer }
+
+pub fn AssetCreateOperation.calculate_fee(op: AssetCreateOperation, symbol3: u64, symbol4: u64, long_symbol: u64, price_per_kbyte: u32, sub_asset_creation_fee: Option<u64>) -> u64 {
+    let core_fee_required = long_symbol
+    let has_dot = false
+    for c in std.bytes.of_str(op.symbol) { if c == '.' { has_dot = true } }
+    if sub_asset_creation_fee is .Some(sf) && has_dot {
+        core_fee_required = sf
+    } else if op.symbol.len() == 3 {
+        core_fee_required = symbol3
+    } else if op.symbol.len() == 4 {
+        core_fee_required = symbol4
+    }
+    core_fee_required + calculate_data_fee(256 + op.common_options.description.len(), price_per_kbyte.to_u64())
+}
+
+pub fn AssetCreateOperation.validate(op: AssetCreateOperation) -> () fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if !is_valid_symbol(op.symbol) { fail AssertionFailed.new(ERR_VALIDATION, "invalid asset symbol") }
+    AssetOptions.validate(op.common_options)?
+    if (op.common_options.issuer_permissions & NON_UIA_ONLY_ISSUER_PERMISSION_MASK
+        & ~(ASSET_FLAG_WITNESS_FED_ASSET | ASSET_FLAG_COMMITTEE_FED_ASSET)) != 0 {
+        if op.bitasset_opts is .None { fail AssertionFailed.new(ERR_VALIDATION, "bitasset options required") }
+    }
+    if op.is_prediction_market {
+        if op.bitasset_opts is .None { fail AssertionFailed.new(ERR_VALIDATION, "prediction market requires bitasset opts") }
+        if (op.common_options.issuer_permissions & ASSET_FLAG_GLOBAL_SETTLE) == 0 {
+            fail AssertionFailed.new(ERR_VALIDATION, "prediction market requires global_settle permission")
+        }
+        if (op.common_options.issuer_permissions & ASSET_FLAG_DISABLE_BSRM_UPDATE) != 0 {
+            fail AssertionFailed.new(ERR_VALIDATION, "prediction market cannot disable bsrm update")
+        }
+    }
+    if op.bitasset_opts is .Some(bo) { BitassetOptions.validate(bo)? }
+    if op.precision > 12 { fail AssertionFailed.new(ERR_VALIDATION, "precision must be <= 12") }
+    let dummy = Price.mul_asset(op.common_options.core_exchange_rate, Asset.new(1, asset_id(0)))?
+    if dummy.asset_id != asset_id(1) { fail AssertionFailed.new(ERR_VALIDATION, "core_exchange_rate must convert to asset 1") }
+}
+
+pub struct AssetGlobalSettleOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub asset_to_settle: ObjectId = ObjectId { number: 0 }
+    pub settle_price: Price = Price {}
+}
+pub fn AssetGlobalSettleOperation.fee_payer(op: AssetGlobalSettleOperation) -> ObjectId { op.issuer }
+
+pub struct AssetSettleOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub amount: Asset = Asset {}
+}
+pub fn AssetSettleOperation.fee_payer(op: AssetSettleOperation) -> ObjectId { op.account }
+pub fn AssetSettleOperation.validate(op: AssetSettleOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount.amount < 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be nonnegative") }
+}
+
+pub struct AssetSettleCancelOperation {
+    pub fee: Asset = Asset {}
+    pub settlement: ObjectId = ObjectId { number: 0 }
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub amount: Asset = Asset {}
+}
+pub fn AssetSettleCancelOperation.fee_payer(op: AssetSettleCancelOperation) -> ObjectId { op.account }
+
+pub struct AssetFundFeePoolOperation {
+    pub fee: Asset = Asset {}
+    pub from_account: ObjectId = ObjectId { number: 0 }
+    pub asset_id: ObjectId = ObjectId { number: 0 }
+    pub amount: i64 = 0
+}
+pub fn AssetFundFeePoolOperation.fee_payer(op: AssetFundFeePoolOperation) -> ObjectId { op.from_account }
+pub fn AssetFundFeePoolOperation.validate(op: AssetFundFeePoolOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if !op.fee.asset_id.is_null() { fail AssertionFailed.new(ERR_VALIDATION, "fee must be in core asset") }
+    if op.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+}
+
+pub struct AssetUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub asset_to_update: ObjectId = ObjectId { number: 0 }
+    pub new_issuer: Option<ObjectId> = .None
+    pub new_options: AssetOptions = AssetOptions {}
+    pub new_precision: Option<u8> = .None
+    pub skip_core_exchange_rate: Option<bool> = .None
+}
+pub fn AssetUpdateOperation.fee_payer(op: AssetUpdateOperation) -> ObjectId { op.issuer }
+pub fn AssetUpdateOperation.calculate_fee(op: AssetUpdateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    fee + calculate_data_fee(256 + op.new_options.description.len(), price_per_kbyte.to_u64())
+}
+pub fn AssetUpdateOperation.validate(op: AssetUpdateOperation) -> () fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.new_issuer is .Some(ni) && op.issuer == ni { fail AssertionFailed.new(ERR_VALIDATION, "new issuer equals current issuer") }
+    AssetOptions.validate(op.new_options)?
+    if op.new_precision is .Some(p) && p > 12 { fail AssertionFailed.new(ERR_VALIDATION, "precision too high") }
+    if op.skip_core_exchange_rate is .Some(s) && !s { fail AssertionFailed.new(ERR_VALIDATION, "skip_core_exchange_rate can only be true") }
+    let dummy = Price.mul_asset(op.new_options.core_exchange_rate, Asset.new(1, op.asset_to_update))?
+    if !dummy.asset_id.is_null() { fail AssertionFailed.new(ERR_VALIDATION, "core exchange rate must convert to core asset") }
+}
+
+pub struct AssetUpdateBitassetOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub asset_to_update: ObjectId = ObjectId { number: 0 }
+    pub new_options: BitassetOptions = BitassetOptions {}
+}
+pub fn AssetUpdateBitassetOperation.fee_payer(op: AssetUpdateBitassetOperation) -> ObjectId { op.issuer }
+
+pub struct AssetUpdateFeedProducersOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub asset_to_update: ObjectId = ObjectId { number: 0 }
+    pub new_feed_producers: Vec<ObjectId> = []
+}
+pub fn AssetUpdateFeedProducersOperation.fee_payer(op: AssetUpdateFeedProducersOperation) -> ObjectId { op.issuer }
+
+pub struct AssetPublishFeedOperation {
+    pub fee: Asset = Asset {}
+    pub publisher: ObjectId = ObjectId { number: 0 }
+    pub asset_id: ObjectId = ObjectId { number: 0 }
+    pub feed: PriceFeed = PriceFeed {}
+    pub initial_collateral_ratio: Option<u16> = .None
+}
+pub fn AssetPublishFeedOperation.fee_payer(op: AssetPublishFeedOperation) -> ObjectId { op.publisher }
+pub fn AssetPublishFeedOperation.validate(op: AssetPublishFeedOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    PriceFeed.validate(op.feed)?
+    if Price.is_null(op.feed.core_exchange_rate) { fail AssertionFailed.new(ERR_VALIDATION, "core exchange rate is null") }
+    if Price.is_null(op.feed.settlement_price) { fail AssertionFailed.new(ERR_VALIDATION, "settlement price is null") }
+    if !PriceFeed.is_for(op.feed, op.asset_id) { fail AssertionFailed.new(ERR_VALIDATION, "feed is for a different asset") }
+    if op.feed.settlement_price.base.asset_id != op.feed.core_exchange_rate.base.asset_id {
+        fail AssertionFailed.new(ERR_VALIDATION, "sp and cer asset mismatch")
+    }
+    if op.initial_collateral_ratio is .Some(r) {
+        if r < GRAPHENE_MIN_COLLATERAL_RATIO.to_u16() || r > GRAPHENE_MAX_COLLATERAL_RATIO.to_u16() {
+            fail AssertionFailed.new(ERR_VALIDATION, "ICR out of range")
+        }
+    }
+}
+
+pub struct AssetIssueOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub asset_to_issue: Asset = Asset {}
+    pub issue_to_account: ObjectId = ObjectId { number: 0 }
+    pub memo: Option<MemoData> = .None
+}
+pub fn AssetIssueOperation.fee_payer(op: AssetIssueOperation) -> ObjectId { op.issuer }
+pub fn AssetIssueOperation.calculate_fee(op: AssetIssueOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    let memo_len: u64 = match op.memo { .Some(m) => m.message.len(), .None => 0 }
+    fee + calculate_data_fee(memo_len, price_per_kbyte.to_u64())
+}
+pub fn AssetIssueOperation.validate(op: AssetIssueOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.asset_to_issue.amount <= 0 || op.asset_to_issue.amount > GRAPHENE_MAX_SHARE_SUPPLY {
+        fail AssertionFailed.new(ERR_VALIDATION, "invalid issue amount")
+    }
+    if op.asset_to_issue.asset_id.is_null() { fail AssertionFailed.new(ERR_VALIDATION, "cannot issue asset 0") }
+}
+
+pub struct AssetReserveOperation {
+    pub fee: Asset = Asset {}
+    pub payer: ObjectId = ObjectId { number: 0 }
+    pub amount_to_reserve: Asset = Asset {}
+}
+pub fn AssetReserveOperation.fee_payer(op: AssetReserveOperation) -> ObjectId { op.payer }
+pub fn AssetReserveOperation.validate(op: AssetReserveOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount_to_reserve.amount <= 0 || op.amount_to_reserve.amount > GRAPHENE_MAX_SHARE_SUPPLY {
+        fail AssertionFailed.new(ERR_VALIDATION, "invalid reserve amount")
+    }
+}
+
+pub struct AssetClaimFeesOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub amount_to_claim: Asset = Asset {}
+    pub claim_from_asset_id: Option<ObjectId> = .None
+}
+pub fn AssetClaimFeesOperation.fee_payer(op: AssetClaimFeesOperation) -> ObjectId { op.issuer }
+pub fn AssetClaimFeesOperation.validate(op: AssetClaimFeesOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount_to_claim.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "claim amount must be positive") }
+    if op.claim_from_asset_id is .Some(id) && id == op.amount_to_claim.asset_id {
+        fail AssertionFailed.new(ERR_VALIDATION, "claim_from_asset_id must differ from amount asset")
+    }
+}
+
+pub struct AssetUpdateIssuerOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub asset_to_update: ObjectId = ObjectId { number: 0 }
+    pub new_issuer: ObjectId = ObjectId { number: 0 }
+}
+pub fn AssetUpdateIssuerOperation.fee_payer(op: AssetUpdateIssuerOperation) -> ObjectId { op.issuer }
+pub fn AssetUpdateIssuerOperation.validate(op: AssetUpdateIssuerOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.issuer == op.new_issuer { fail AssertionFailed.new(ERR_VALIDATION, "issuer unchanged") }
+}
+
+pub struct AssetClaimPoolOperation {
+    pub fee: Asset = Asset {}
+    pub issuer: ObjectId = ObjectId { number: 0 }
+    pub asset_id: ObjectId = ObjectId { number: 0 }
+    pub amount_to_claim: Asset = Asset {}
+}
+pub fn AssetClaimPoolOperation.fee_payer(op: AssetClaimPoolOperation) -> ObjectId { op.issuer }
+pub fn AssetClaimPoolOperation.validate(op: AssetClaimPoolOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.fee.asset_id == op.asset_id { fail AssertionFailed.new(ERR_VALIDATION, "fee asset must differ from pool asset") }
+    if !op.amount_to_claim.asset_id.is_null() { fail AssertionFailed.new(ERR_VALIDATION, "claim must be in core asset") }
+}
+
+test "asset symbol validation" {
+    assert is_valid_symbol("USD")
+    assert is_valid_symbol("BTS")
+    assert is_valid_symbol("GOLD.1")
+    assert !is_valid_symbol("BITUSD")
+    assert !is_valid_symbol("usd")
+    assert !is_valid_symbol("US")
+    assert !is_valid_symbol("USD.")
+}

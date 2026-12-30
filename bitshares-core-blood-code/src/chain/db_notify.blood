@@ -1,0 +1,94 @@
+// Ported from graphene/chain/db_notify.cpp (impacted account notification helper)
+namespace bitshares.chain
+
+fn notify_add(mut xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    for x in xs { if x == id { return } }
+    xs.push(id)
+}
+
+/// Returns all accounts whose history is affected by `op`.
+pub fn operation_impacted_accounts(op: bitshares.protocol.Operation) -> Vec<bitshares.protocol.ObjectId> {
+    let out: Vec<bitshares.protocol.ObjectId> = []
+    let payer = op.fee_payer()
+    notify_add(mut out, payer)
+    match op {
+        .Transfer(o) => { notify_add(mut out, o.from); notify_add(mut out, o.to) },
+        .OverrideTransfer(o) => { notify_add(mut out, o.issuer); notify_add(mut out, o.from); notify_add(mut out, o.to) },
+        .AccountCreate(o) => { notify_add(mut out, o.registrar); notify_add(mut out, o.referrer) },
+        .AccountUpdate(o) => notify_add(mut out, o.account),
+        .AccountWhitelist(o) => { notify_add(mut out, o.authorizing_account); notify_add(mut out, o.account_to_list) },
+        .AccountUpgrade(o) => notify_add(mut out, o.account_to_upgrade),
+        .AccountTransfer(o) => { notify_add(mut out, o.account_id); notify_add(mut out, o.new_owner) },
+        .AssetCreate(o) => notify_add(mut out, o.issuer),
+        .AssetUpdate(o) => notify_add(mut out, o.issuer),
+        .AssetUpdateBitasset(o) => notify_add(mut out, o.issuer),
+        .AssetUpdateFeedProducers(o) => notify_add(mut out, o.issuer),
+        .AssetIssue(o) => { notify_add(mut out, o.issuer); notify_add(mut out, o.issue_to_account) },
+        .AssetReserve(o) => notify_add(mut out, o.payer),
+        .AssetFundFeePool(o) => notify_add(mut out, o.from_account),
+        .AssetSettle(o) => notify_add(mut out, o.account),
+        .AssetGlobalSettle(o) => notify_add(mut out, o.issuer),
+        .AssetPublishFeed(o) => notify_add(mut out, o.publisher),
+        .AssetClaimFees(o) => notify_add(mut out, o.issuer),
+        .AssetClaimPool(o) => notify_add(mut out, o.issuer),
+        .AssetUpdateIssuer(o) => { notify_add(mut out, o.issuer); notify_add(mut out, o.new_issuer) },
+        .LimitOrderCreate(o) => notify_add(mut out, o.seller),
+        .LimitOrderCancel(o) => notify_add(mut out, o.fee_paying_account),
+        .LimitOrderUpdate(o) => notify_add(mut out, o.seller),
+        .CallOrderUpdate(o) => notify_add(mut out, o.funding_account),
+        .BidCollateral(o) => notify_add(mut out, o.bidder),
+        .ProposalCreate(o) => notify_add(mut out, o.fee_paying_account),
+        .ProposalUpdate(o) => notify_add(mut out, o.fee_paying_account),
+        .ProposalDelete(o) => notify_add(mut out, o.fee_paying_account),
+        .WitnessCreate(o) => notify_add(mut out, o.witness_account),
+        .WitnessUpdate(o) => notify_add(mut out, o.witness_account),
+        .CommitteeMemberCreate(o) => notify_add(mut out, o.committee_member_account),
+        .CommitteeMemberUpdate(o) => notify_add(mut out, o.committee_member_account),
+        .VestingBalanceCreate(o) => { notify_add(mut out, o.creator); notify_add(mut out, o.owner) },
+        .VestingBalanceWithdraw(o) => notify_add(mut out, o.owner),
+        .WorkerCreate(o) => notify_add(mut out, o.owner),
+        .WithdrawPermissionCreate(o) => { notify_add(mut out, o.withdraw_from_account); notify_add(mut out, o.authorized_account) },
+        .WithdrawPermissionUpdate(o) => { notify_add(mut out, o.withdraw_from_account); notify_add(mut out, o.authorized_account) },
+        .WithdrawPermissionClaim(o) => { notify_add(mut out, o.withdraw_from_account); notify_add(mut out, o.withdraw_to_account) },
+        .WithdrawPermissionDelete(o) => { notify_add(mut out, o.withdraw_from_account); notify_add(mut out, o.authorized_account) },
+        .HtlcCreate(o) => { notify_add(mut out, o.from); notify_add(mut out, o.to) },
+        .HtlcRedeem(o) => notify_add(mut out, o.redeemer),
+        .HtlcExtend(o) => notify_add(mut out, o.update_issuer),
+        .LiquidityPoolCreate(o) => notify_add(mut out, o.account),
+        .LiquidityPoolDeposit(o) => notify_add(mut out, o.account),
+        .LiquidityPoolWithdraw(o) => notify_add(mut out, o.account),
+        .LiquidityPoolExchange(o) => notify_add(mut out, o.account),
+        .LiquidityPoolDelete(o) => notify_add(mut out, o.account),
+        .LiquidityPoolUpdate(o) => notify_add(mut out, o.account),
+        .SametFundCreate(o) => notify_add(mut out, o.owner_account),
+        .SametFundDelete(o) => notify_add(mut out, o.owner_account),
+        .SametFundUpdate(o) => notify_add(mut out, o.owner_account),
+        .SametFundBorrow(o) => notify_add(mut out, o.borrower),
+        .SametFundRepay(o) => notify_add(mut out, o.account),
+        .CreditOfferCreate(o) => notify_add(mut out, o.owner_account),
+        .CreditOfferDelete(o) => notify_add(mut out, o.owner_account),
+        .CreditOfferUpdate(o) => notify_add(mut out, o.owner_account),
+        .CreditOfferAccept(o) => notify_add(mut out, o.borrower),
+        .CreditDealRepay(o) => notify_add(mut out, o.account),
+        .CreditDealExpired(o) => notify_add(mut out, o.borrower),
+        .CreditDealUpdate(o) => notify_add(mut out, o.account),
+        .TicketCreate(o) => notify_add(mut out, o.account),
+        .TicketUpdate(o) => notify_add(mut out, o.account),
+        .CustomAuthorityCreate(o) => notify_add(mut out, o.account),
+        .CustomAuthorityUpdate(o) => notify_add(mut out, o.account),
+        .CustomAuthorityDelete(o) => notify_add(mut out, o.account),
+        .BalanceClaim(o) => notify_add(mut out, o.deposit_to_account),
+        .Assert(o) => notify_add(mut out, o.fee_paying_account),
+        .Custom(o) => notify_add(mut out, o.payer),
+        _ => (),
+    }
+    out
+}
+
+test "impacted accounts includes payer and counterparties" {
+    let op = bitshares.protocol.TransferOperation {}
+    op.from = bitshares.protocol.account_id(1)
+    op.to = bitshares.protocol.account_id(2)
+    let impacted = operation_impacted_accounts(.Transfer(op))
+    assert impacted.len() == 2
+}

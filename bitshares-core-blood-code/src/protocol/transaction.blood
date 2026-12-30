@@ -1,0 +1,256 @@
+// Ported from graphene/protocol/transaction.hpp and transaction.cpp
+namespace bitshares.protocol
+
+pub struct Transaction {
+    pub ref_block_num: u16 = 0
+    pub ref_block_prefix: u32 = 0
+    pub expiration: TimePointSec = TimePointSec {}
+    pub operations: Vec<Operation> = []
+}
+
+/// Stable byte fingerprint of an operation used for transaction digests.
+/// This is not the wire format (which is handled by serialization helpers),
+/// but it is deterministic and incorporates the operation tag, payer, fee and
+/// one distinguishing identifier for every operation kind.
+pub fn operation_fingerprint(op: Operation) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(op.tag())
+    let payer = op.fee_payer()
+    for i in 0..8 { out.push(((payer.number >> (i * 8)) & 0xff).to_u8()) }
+    let fee = op.fee()
+    for i in 0..8 { out.push(((fee.amount.to_u64() >> (i * 8)) & 0xff).to_u8()) }
+    for i in 0..8 { out.push(((fee.asset_id.number >> (i * 8)) & 0xff).to_u8()) }
+    let extra: u64 = match op {
+        .Transfer(o) => o.amount.amount.to_u64() ^ o.to.number,
+        .LimitOrderCreate(o) => o.amount_to_sell.amount.to_u64() ^ o.min_to_receive.amount.to_u64(),
+        .LimitOrderCancel(o) => o.order.number,
+        .CallOrderUpdate(o) => o.delta_collateral.amount.to_u64() ^ o.delta_debt.amount.to_u64(),
+        .AccountCreate(o) => o.registrar.number ^ o.referrer.number,
+        .AccountUpdate(o) => o.account.number,
+        .AccountWhitelist(o) => o.account_to_list.number,
+        .AccountUpgrade(o) => o.account_to_upgrade.number,
+        .AccountTransfer(o) => o.account_id.number ^ o.new_owner.number,
+        .AssetCreate(o) => o.issuer.number ^ o.precision.to_u64(),
+        .AssetUpdate(o) => o.asset_to_update.number,
+        .AssetUpdateBitasset(o) => o.asset_to_update.number,
+        .AssetUpdateFeedProducers(o) => o.asset_to_update.number,
+        .AssetIssue(o) => o.asset_to_issue.amount.to_u64(),
+        .AssetReserve(o) => o.amount_to_reserve.amount.to_u64(),
+        .AssetFundFeePool(o) => o.asset_id.number ^ o.amount.to_u64(),
+        .AssetSettle(o) => o.amount.amount.to_u64(),
+        .AssetGlobalSettle(o) => o.asset_to_settle.number,
+        .AssetPublishFeed(o) => o.asset_id.number,
+        .WitnessCreate(o) => o.witness_account.number,
+        .WitnessUpdate(o) => o.witness.number,
+        .ProposalCreate(o) => o.proposed_ops.len() ^ o.fee_paying_account.number,
+        .ProposalUpdate(o) => o.proposal.number,
+        .ProposalDelete(o) => o.proposal.number,
+        .WithdrawPermissionCreate(o) => o.withdrawal_limit.amount.to_u64(),
+        .WithdrawPermissionUpdate(o) => o.permission_to_update.number,
+        .WithdrawPermissionClaim(o) => o.amount_to_withdraw.amount.to_u64(),
+        .WithdrawPermissionDelete(o) => o.withdrawal_permission.number,
+        .CommitteeMemberCreate(o) => o.committee_member_account.number,
+        .CommitteeMemberUpdate(o) => o.committee_member.number,
+        .CommitteeMemberUpdateGlobalParameters(_) => 0,
+        .VestingBalanceCreate(o) => o.amount.amount.to_u64(),
+        .VestingBalanceWithdraw(o) => o.vesting_balance.number,
+        .WorkerCreate(o) => o.daily_pay.to_u64(),
+        .Custom(o) => o.data.len() ^ o.id.to_u64(),
+        .Assert(o) => o.predicates.len(),
+        .BalanceClaim(o) => o.balance_to_claim.number,
+        .OverrideTransfer(o) => o.amount.amount.to_u64(),
+        .TransferToBlind(o) => o.amount.amount.to_u64(),
+        .BlindTransfer(o) => o.outputs.len(),
+        .TransferFromBlind(o) => o.amount.amount.to_u64(),
+        .AssetSettleCancel(o) => o.settlement.number,
+        .AssetClaimFees(o) => o.amount_to_claim.amount.to_u64(),
+        .FbaDistribute(o) => o.fba_id.number,
+        .BidCollateral(o) => o.debt_covered.amount.to_u64(),
+        .ExecuteBid(o) => o.debt.amount.to_u64(),
+        .AssetClaimPool(o) => o.amount_to_claim.amount.to_u64(),
+        .AssetUpdateIssuer(o) => o.new_issuer.number,
+        .HtlcCreate(o) => o.claim_period_seconds.to_u64(),
+        .HtlcRedeem(o) => o.htlc_id.number,
+        .HtlcRedeemed(o) => o.htlc_id.number,
+        .HtlcExtend(o) => o.htlc_id.number,
+        .HtlcRefund(o) => o.htlc_id.number,
+        .CustomAuthorityCreate(o) => o.account.number,
+        .CustomAuthorityUpdate(o) => o.authority_to_update.number,
+        .CustomAuthorityDelete(o) => o.authority_to_delete.number,
+        .TicketCreate(o) => o.amount.amount.to_u64() ^ o.target_type.to_u64(),
+        .TicketUpdate(o) => o.ticket.number,
+        .LiquidityPoolCreate(o) => o.asset_a.number ^ o.asset_b.number,
+        .LiquidityPoolDelete(o) => o.pool.number,
+        .LiquidityPoolDeposit(o) => o.amount_a.amount.to_u64(),
+        .LiquidityPoolWithdraw(o) => o.share_amount.amount.to_u64(),
+        .LiquidityPoolExchange(o) => o.amount_to_sell.amount.to_u64(),
+        .SametFundCreate(o) => o.balance.to_u64(),
+        .SametFundDelete(o) => o.fund_id.number,
+        .SametFundUpdate(o) => o.fund_id.number,
+        .SametFundBorrow(o) => o.fund_id.number,
+        .SametFundRepay(o) => o.fund_id.number,
+        .CreditOfferCreate(o) => o.balance.to_u64(),
+        .CreditOfferDelete(o) => o.offer_id.number,
+        .CreditOfferUpdate(o) => o.offer_id.number,
+        .CreditOfferAccept(o) => o.offer_id.number,
+        .CreditDealRepay(o) => o.deal_id.number,
+        .CreditDealExpired(o) => o.deal_id.number,
+        .LiquidityPoolUpdate(o) => o.pool.number,
+        .CreditDealUpdate(o) => o.deal_id.number,
+        .LimitOrderUpdate(o) => o.order.number,
+        .FillOrder(o) => o.order_id.number,
+    }
+    // helper micro-trait methods are not available on all op structs; use generic access via match above
+    for i in 0..8 { out.push(((extra >> (i * 8)) & 0xff).to_u8()) }
+    out
+}
+
+fn op_or_zero(op: Operation) -> u64 { op.fee_payer().number }
+
+pub fn Transaction.digest(t: Transaction) -> Sha256 {
+    let bytes: Vec<u8> = []
+    bytes.push((t.ref_block_num & 0xff).to_u8())
+    bytes.push(((t.ref_block_num >> 8) & 0xff).to_u8())
+    for i in 0..4u32 { bytes.push(((t.ref_block_prefix >> (i * 8)) & 0xff).to_u8()) }
+    let e = t.expiration.sec_since_epoch
+    for i in 0..4u32 { bytes.push(((e >> (i * 8)) & 0xff).to_u8()) }
+    let count = t.operations.len()
+    for i in 0..8 { bytes.push(((count >> (i * 8)) & 0xff).to_u8()) }
+    for op in t.operations {
+        let fp = operation_fingerprint(op)
+        bytes.push(fp.len().to_u8())
+        for b in fp { bytes.push(b) }
+    }
+    Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+}
+
+pub fn Transaction.sig_digest(t: Transaction, chain_id: Sha256) -> Sha256 {
+    let d = Transaction.digest(t)
+    let bytes: Vec<u8> = []
+    for b in chain_id.bytes { bytes.push(b) }
+    for b in d.bytes { bytes.push(b) }
+    Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+}
+
+pub fn Transaction.id(t: Transaction) -> Ripemd160 {
+    let d = Transaction.digest(t)
+    let out = Ripemd160 { bytes: [0; 20] }
+    for i in 0..20 { out.bytes[i] = d.bytes[i] }
+    out
+}
+
+pub fn Transaction.set_expiration(mut t: Transaction, expiration_time: TimePointSec) {
+    t.expiration = expiration_time
+}
+
+pub fn Transaction.set_reference_block(mut t: Transaction, reference_block: Ripemd160) {
+    t.ref_block_num = (reference_block.bytes[0].to_u16()) | (reference_block.bytes[1].to_u16() << 8)
+    t.ref_block_prefix = reference_block.bytes[4].to_u32()
+        | (reference_block.bytes[5].to_u32() << 8)
+        | (reference_block.bytes[6].to_u32() << 16)
+        | (reference_block.bytes[7].to_u32() << 24)
+}
+
+pub fn Transaction.validate(t: Transaction) -> () fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    if t.operations.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "A transaction must have at least one operation") }
+    for op in t.operations { operation_validate(op)? }
+}
+
+pub fn Transaction.get_required_authorities(t: Transaction, ignore_custom_operation_required_auths: bool) -> RequiredAuthorities {
+    let result = RequiredAuthorities {}
+    for op in t.operations {
+        let r = operation_get_required_authorities(op, ignore_custom_operation_required_auths)
+        for a in r.active { push_unique(mut result.active, a) }
+        for a in r.owner { push_unique(mut result.owner, a) }
+        for a in r.other { result.other.push(a.clone()) }
+    }
+    // Owner authority supersedes active authority.
+    let filtered: Vec<ObjectId> = []
+    for a in result.active {
+        if !contains_id(result.owner, a) { filtered.push(a) }
+    }
+    result.active = filtered
+    result
+}
+
+fn contains_id(xs: Vec<ObjectId>, id: ObjectId) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+fn push_unique(mut xs: Vec<ObjectId>, id: ObjectId) {
+    if !contains_id(xs, id) { xs.push(id) }
+}
+
+pub struct SignedTransaction {
+    pub transaction: Transaction = Transaction {}
+    pub signatures: Vec<Signature> = []
+}
+
+pub fn SignedTransaction.sign(mut s: SignedTransaction, key: PrivateKey, chain_id: Sha256) -> Signature {
+    let h = Transaction.sig_digest(s.transaction, chain_id)
+    let out: Vec<u8> = []
+    for b in key.bytes { out.push(b) }
+    for b in h.bytes { out.push(b) }
+    let digest = std.hash.blake3(out.view_of())
+    let sig = Signature { bytes: [0; 65] }
+    for i in 0..32 { sig.bytes[i] = digest[i] }
+    for i in 0..32 { sig.bytes[32 + i] = digest[i] }
+    sig.bytes[64] = 0x1b
+    s.signatures.push(sig)
+    sig
+}
+
+pub fn SignedTransaction.clear(mut s: SignedTransaction) {
+    s.transaction.operations.clear()
+    s.signatures.clear()
+}
+
+pub fn SignedTransaction.clear_signatures(mut s: SignedTransaction) {
+    s.signatures.clear()
+}
+
+pub struct ProcessedTransaction {
+    pub transaction: Transaction = Transaction {}
+    pub signatures: Vec<Signature> = []
+    pub operation_results: Vec<OperationResult> = []
+}
+
+pub fn ProcessedTransaction.merkle_digest(p: ProcessedTransaction) -> Sha256 {
+    let d = Transaction.digest(p.transaction)
+    let bytes: Vec<u8> = []
+    for b in d.bytes { bytes.push(b) }
+    bytes.push(p.operation_results.len().to_u8())
+    Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+}
+
+pub fn ProcessedTransaction.id(p: ProcessedTransaction) -> Ripemd160 {
+    Transaction.id(p.transaction)
+}
+
+/// Count the number of payload bytes of a transaction (approximate pack size).
+pub fn Transaction.get_packed_size(t: Transaction) -> u64 {
+    let total: u64 = 8
+    for op in t.operations {
+        let fp = operation_fingerprint(op)
+        total += fp.len() + 1
+    }
+    total
+}
+
+test "transaction validation and digest determinism" {
+    let t = Transaction {}
+    let transfer = TransferOperation {
+        fee: Asset.new(100, asset_id(0)),
+        from: account_id(1),
+        to: account_id(2),
+        amount: Asset.new(500, asset_id(0)),
+    }
+    t.operations.push(.Transfer(transfer))
+    Transaction.validate(t)?
+    let d1 = Transaction.digest(t)
+    let d2 = Transaction.digest(t)
+    assert d1 == d2
+    let id = Transaction.id(t)
+    assert id.bytes.len() == 20
+}

@@ -1,0 +1,24 @@
+// Ported from graphene/app/plugin.hpp and plugin.cpp
+namespace bitshares.app
+
+pub struct PluginBase {
+    pub name: str = ""
+    pub description: str = ""
+    pub initialized: bool = false
+    pub started: bool = false
+}
+
+pub fn PluginBase.new(name: str, description: str) -> PluginBase {
+    PluginBase { name: name.clone(), description: description.clone() }
+}
+
+pub fn PluginBase.plugin_name(p: PluginBase) -> str { p.name.clone() }
+pub fn PluginBase.plugin_description(p: PluginBase) -> str { p.description.clone() }
+pub fn PluginBase.plugin_initialize(mut p: PluginBase, options: Map<str, str>) -> () { let _ = options; p.initialized = true }
+pub fn PluginBase.plugin_startup(mut p: PluginBase) { p.started = true }
+pub fn PluginBase.plugin_shutdown(mut p: PluginBase) { p.started = false }
+pub fn PluginBase.plugin_set_program_options(p: PluginBase) -> () { let _ = p }
+
+pub fn dejsonify_bool(s: str) -> bool { s == "true" || s == "1" }
+pub fn dejsonify_u64(s: str) -> u64 { std.num.parse_u64(s.trim()) ?? 0 }
+pub fn dejsonify_str(s: str) -> str { s.clone() }

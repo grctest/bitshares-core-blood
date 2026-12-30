@@ -1,0 +1,17 @@
+// Ported from programs/js_operation_serializer/main.cpp
+namespace bitshares.programs.js_operation_serializer
+
+pub fn serialize_operation(op: bitshares.protocol.Operation) -> str {
+    let out = bitshares.wallet.operation_type_name(op.tag())
+    out.push(" {\"fee_payer\":\"${op.fee_payer().to_string()}\"}")
+    out
+}
+
+pub fn serialize_prototype_names() -> Vec<str> {
+    let names: Vec<str> = []
+    let t: u8 = 0
+    while t < 78 { names.push(bitshares.wallet.operation_type_name(t)); t += 1 }
+    names
+}
+
+pub fn main() -> u8 { 0 }

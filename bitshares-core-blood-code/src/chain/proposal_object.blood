@@ -1,0 +1,34 @@
+// Ported from graphene/chain/proposal_object.cpp
+namespace bitshares.chain
+
+pub fn ProposalObject.is_authorized_to_execute(p: ProposalObject, active_present: Vec<bitshares.protocol.ObjectId>, owner_present: Vec<bitshares.protocol.ObjectId>) -> bool {
+    let active_ok = true
+    for req in p.required_active_approvals {
+        let found = false
+        for a in active_present { if a == req { found = true } }
+        if !found { active_ok = false }
+    }
+    let owner_ok = true
+    for req in p.required_owner_approvals {
+        let found = false
+        for a in owner_present { if a == req { found = true } }
+        if !found { owner_ok = false }
+    }
+    active_ok && owner_ok
+}
+
+pub fn ProposalObject.active_and_owner_authorized(p: ProposalObject) -> bool {
+    let active_ok = true
+    for req in p.required_active_approvals {
+        let found = false
+        for a in p.available_active_approvals { if a == req { found = true } }
+        if !found { active_ok = false }
+    }
+    let owner_ok = true
+    for req in p.required_owner_approvals {
+        let found = false
+        for a in p.available_owner_approvals { if a == req { found = true } }
+        if !found { owner_ok = false }
+    }
+    active_ok && owner_ok
+}

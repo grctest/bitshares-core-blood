@@ -1,0 +1,55 @@
+// Ported from graphene/app/util.hpp and util.cpp
+namespace bitshares.app
+
+/// Format a scaled integer amount with `precision` decimal places.
+pub fn uint128_amount_to_string(amount: i64, precision: u8) -> str {
+    if precision == 0 || amount == 0 { return "${amount}" }
+    let neg = amount < 0
+    let value = if neg { -amount } else { amount }
+    let divisor: i64 = 1
+    let i: u8 = 0
+    while i < precision { divisor *= 10; i += 1 }
+    let whole = value / divisor
+    let frac = value % divisor
+    let frac_str = ""
+    let d: u8 = 0
+    while d < precision {
+        let p: i64 = 1
+        let k: u8 = 0
+        while k < (precision - d - 1) { p *= 10; k += 1 }
+        frac_str.push_u64(((frac / p) % 10).to_u64())
+        d += 1
+    }
+    if neg { "-${whole}.$frac_str" } else { "${whole}.$frac_str" }
+}
+
+pub fn price_to_string(price: bitshares.protocol.Price, base_precision: u8, quote_precision: u8) -> str {
+    if price.base.amount == 0 { return "0" }
+    if price.quote.amount <= 0 { return "0" }
+    let scaled_base = bitshares.protocol.mul_u128(price.base.amount.to_u64(), 1_000_000_000)
+    let (q, _) = bitshares.protocol.divmod_u128(scaled_base, price.quote.amount.to_u64())
+    let dec = 9u8 + base_precision - quote_precision
+    uint128_amount_to_string(q.lo.to_i64(), dec)
+}
+
+pub fn price_to_string_assets(price: bitshares.protocol.Price, base: bitshares.chain.AssetObject, quote: bitshares.chain.AssetObject) -> str {
+    if price.base.asset_id == base.id && price.quote.asset_id == quote.id {
+        price_to_string(price, base.precision, quote.precision)
+    } else {
+        price_to_string(bitshares.protocol.Price.invert(price), base.precision, quote.precision)
+    }
+}
+
+pub fn price_diff_percent_string(old_price: bitshares.protocol.Price, new_price: bitshares.protocol.Price) -> str {
+    if old_price.quote.amount <= 0 || new_price.quote.amount <= 0 { return "0" }
+    let old_val = old_price.base.amount.to_f64() / old_price.quote.amount.to_f64()
+    let new_val = new_price.base.amount.to_f64() / new_price.quote.amount.to_f64()
+    if old_val == 0.0 { return "0" }
+    let pct = (new_val - old_val) * 100.0 / old_val
+    if pct >= 0.0 { "+${pct.to_i64()}" } else { "${pct.to_i64()}" }
+}
+
+test "amount to string" {
+    assert uint128_amount_to_string(123450, 5) == "1.23450"
+    assert uint128_amount_to_string(-50000, 5) == "-0.50000"
+}

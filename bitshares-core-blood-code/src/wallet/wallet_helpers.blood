@@ -1,0 +1,37 @@
+// Shared helpers for the wallet API (ported from wallet_api_impl / wallet*.cpp helpers).
+namespace bitshares.wallet
+
+pub fn WalletApi.require_account(api: WalletApi, name_or_id: str) -> bitshares.chain.AccountObject fails { bitshares.chain.ChainError } {
+    match api.get_account(name_or_id) {
+        .Some(a) => a,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.DATABASE_QUERY_EXCEPTION, "account not found: ${name_or_id}"),
+    }
+}
+
+pub fn WalletApi.require_asset(api: WalletApi, symbol_or_id: str) -> bitshares.chain.AssetObject fails { bitshares.chain.ChainError } {
+    match api.get_asset(symbol_or_id) {
+        .Some(a) => a,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.DATABASE_QUERY_EXCEPTION, "asset not found: ${symbol_or_id}"),
+    }
+}
+
+pub fn WalletApi.require_amount(api: WalletApi, amount: str, symbol_or_id: str) -> bitshares.protocol.Asset fails { bitshares.chain.ChainError } {
+    let asset = api.require_asset(symbol_or_id)?
+    let parsed = asset.amount_from_string(amount)?
+    parsed
+}
+
+pub fn WalletApi.submit_transaction(mut api: WalletApi, tx: bitshares.protocol.Transaction, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.Transaction.validate(tx)?
+    let signed = bitshares.protocol.SignedTransaction { transaction: tx.clone() }
+    api.sign_transaction(signed, broadcast)?
+}
+
+pub fn WalletApi.key_for_public(api: WalletApi, pubkey: bitshares.protocol.PublicKey) -> Option<bitshares.protocol.PrivateKey> {
+    api.impl.keys.lookup(pubkey)
+}
+
+pub fn WalletApi.public_key_for(api: WalletApi, key: bitshares.protocol.PrivateKey) -> bitshares.protocol.PublicKey {
+    let _ = api
+    private_key_to_public_key(key)
+}

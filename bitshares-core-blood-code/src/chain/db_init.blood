@@ -1,0 +1,26 @@
+// Ported from graphene/chain/db_init.cpp and db_debug.cpp helpers
+namespace bitshares.chain
+
+pub const EVALUATOR_OP_COUNT: u8 = 78
+
+pub fn is_registered_operation(tag: u8) -> bool { tag < EVALUATOR_OP_COUNT }
+
+pub fn Database.initialize_default(mut db: Database) {
+    // In-memory database is already initialized by Database.new(); this helper
+    // verifies the core objects exist and fills any missing defaults.
+    if db.accounts.lookup(bitshares.protocol.account_id(0)) is .None {
+        db.init_genesis(GenesisStateType {})
+    }
+}
+
+pub fn Database.describe_state(db: Database) -> str {
+    "accounts=${db.accounts.len()} assets=${db.assets.len()} orders=${db.limit_orders.len()} proposals=${db.proposals.len()}"
+}
+
+test "db init helpers" {
+    let db = Database.new()
+    assert is_registered_operation(0)
+    assert is_registered_operation(77)
+    assert !is_registered_operation(78)
+    assert db.describe_state().len() > 0
+}

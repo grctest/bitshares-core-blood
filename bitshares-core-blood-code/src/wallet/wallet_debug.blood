@@ -1,0 +1,40 @@
+// Ported from graphene/wallet/wallet_debug.cpp
+namespace bitshares.wallet
+
+pub fn WalletApi.dbg_generate_blocks(mut api: WalletApi, debug_wif_key: str, count: u32) -> () {
+    let _ = debug_wif_key
+    api.impl.db.current_block_num += count
+    api.impl.db.dynamic_global_property.head_block_number += count
+}
+
+pub fn WalletApi.dbg_push_blocks(api: WalletApi, src_filename: str, count: u32) -> () {
+}
+
+pub fn WalletApi.dbg_stream_json_objects(api: WalletApi, filename: str) -> () {}
+pub fn WalletApi.dbg_update_object(api: WalletApi, update: Map<str, str>) -> () {}
+
+pub fn WalletApi.dbg_make_uia(mut api: WalletApi, creator: str, symbol: str) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let issuer = api.require_account(creator)?
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let _ = api.create_asset(issuer.name.clone(), symbol, 5, common, .None, true)?
+}
+
+pub fn WalletApi.dbg_make_mia(mut api: WalletApi, creator: str, symbol: str) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let issuer = api.require_account(creator)?
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+    common.issuer_permissions = bitshares.protocol.ASSET_ISSUER_PERMISSION_MASK
+    common.flags = bitshares.protocol.VALID_FLAGS_MASK
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let bo = bitshares.protocol.BitassetOptions {}
+    bo.short_backing_asset = bitshares.protocol.asset_id(0)
+    let _ = api.create_asset(issuer.name.clone(), symbol, 5, common, .Some(bo), true)?
+}

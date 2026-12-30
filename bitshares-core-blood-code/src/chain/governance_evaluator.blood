@@ -1,0 +1,323 @@
+// Ported from witness_evaluator.cpp, committee_member_evaluator.cpp, proposal_evaluator.cpp,
+// withdraw_permission_evaluator.cpp, vesting_balance_evaluator.cpp, worker_evaluator.cpp
+namespace bitshares.chain
+
+pub fn apply_witness_create(mut db: Database, op: bitshares.protocol.WitnessCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.WitnessCreateOperation.validate(op)?
+    let _acct = db.require_account(op.witness_account)?
+    let ids = db.witnesses.keys()
+    for id in ids {
+        let w = db.witnesses.lookup(id) ?? WitnessObject {}
+        if w.witness_account == op.witness_account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "witness already exists for account") }
+    }
+    let w = WitnessObject {}
+    w.id = db.next_id(1, bitshares.protocol.WITNESS_OBJECT_TYPE)
+    w.witness_account = op.witness_account
+    w.signing_key = op.block_signing_key
+    w.url = op.url.clone()
+    let vote_instance = db.global_property.next_available_vote_id
+    db.global_property.next_available_vote_id += 1
+    w.vote_id = bitshares.protocol.VoteId.new(1, vote_instance)
+    let wid = w.id
+    db.witnesses.insert(w.id, w)
+    bitshares.protocol.OperationResult.ObjectId(wid)
+}
+
+pub fn apply_witness_update(mut db: Database, op: bitshares.protocol.WitnessUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.WitnessUpdateOperation.validate(op)?
+    let w = match db.witnesses.lookup(op.witness) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "witness not found"),
+    }
+    if w.witness_account != op.witness_account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "witness account mismatch") }
+    match op.new_url { .Some(u) => w.url = u.clone(), .None => () }
+    match op.new_signing_key { .Some(k) => w.signing_key = k, .None => () }
+    db.witnesses.insert(w.id, w)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_committee_member_create(mut db: Database, op: bitshares.protocol.CommitteeMemberCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CommitteeMemberCreateOperation.validate(op)?
+    let _acct = db.require_account(op.committee_member_account)?
+    let ids = db.committee_members.keys()
+    for id in ids {
+        let c = db.committee_members.lookup(id) ?? CommitteeMemberObject {}
+        if c.committee_member_account == op.committee_member_account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "committee member already exists") }
+    }
+    let c = CommitteeMemberObject {}
+    c.id = db.next_id(1, bitshares.protocol.COMMITTEE_MEMBER_OBJECT_TYPE)
+    c.committee_member_account = op.committee_member_account
+    c.url = op.url.clone()
+    let vote_instance = db.global_property.next_available_vote_id
+    db.global_property.next_available_vote_id += 1
+    c.vote_id = bitshares.protocol.VoteId.new(0, vote_instance)
+    let cid = c.id
+    db.committee_members.insert(c.id, c)
+    bitshares.protocol.OperationResult.ObjectId(cid)
+}
+
+pub fn apply_committee_member_update(mut db: Database, op: bitshares.protocol.CommitteeMemberUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CommitteeMemberUpdateOperation.validate(op)?
+    let c = match db.committee_members.lookup(op.committee_member) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "committee member not found"),
+    }
+    if c.committee_member_account != op.committee_member_account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "committee account mismatch") }
+    match op.new_url { .Some(u) => c.url = u.clone(), .None => () }
+    db.committee_members.insert(c.id, c)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_committee_member_update_global_parameters(mut db: Database, op: bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation.validate(op)?
+    db.global_property.pending_parameters = .Some(op.new_parameters.clone())
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_proposal_create(mut db: Database, op: bitshares.protocol.ProposalCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.ProposalCreateOperation.validate(op)?
+    let _payer = db.require_account(op.fee_paying_account)?
+    let p = ProposalObject {}
+    p.id = db.next_id(1, bitshares.protocol.PROPOSAL_OBJECT_TYPE)
+    p.expiration_time = op.expiration_time
+    match op.review_period_seconds {
+        .Some(r) => p.review_period_time = .Some(bitshares.protocol.TimePointSec { sec_since_epoch: op.expiration_time.sec_since_epoch - r }),
+        .None => (),
+    }
+    p.proposer = op.fee_paying_account
+    let trx = bitshares.protocol.Transaction {}
+    trx.operations = op.proposed_ops.clone()
+    trx.expiration = op.expiration_time
+    p.proposed_transaction = trx.clone()
+    let req = bitshares.protocol.Transaction.get_required_authorities(trx, false)
+    p.required_active_approvals = req.active
+    p.required_owner_approvals = req.owner
+    let pid = p.id
+    db.proposals.insert(p.id, p)
+    bitshares.protocol.OperationResult.ObjectId(pid)
+}
+
+fn add_unique_id(mut xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    for x in xs { if x == id { return } }
+    xs.push(id)
+}
+
+fn remove_id(mut xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    let out: Vec<bitshares.protocol.ObjectId> = []
+    for x in xs { if x != id { out.push(x) } }
+    xs = out
+}
+
+fn contains_id_in(xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+fn all_contained(have: Vec<bitshares.protocol.ObjectId>, need: Vec<bitshares.protocol.ObjectId>) -> bool {
+    for n in need {
+        if !contains_id_in(have, n) { return false }
+    }
+    true
+}
+
+pub fn apply_proposal_update(mut db: Database, op: bitshares.protocol.ProposalUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.ProposalUpdateOperation.validate(op)?
+    let _payer = db.require_account(op.fee_paying_account)?
+    let p = match db.proposals.lookup(op.proposal) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "proposal not found"),
+    }
+    for a in op.active_approvals_to_add { add_unique_id(mut p.available_active_approvals, a) }
+    for a in op.active_approvals_to_remove { remove_id(mut p.available_active_approvals, a) }
+    for a in op.owner_approvals_to_add { add_unique_id(mut p.available_owner_approvals, a) }
+    for a in op.owner_approvals_to_remove { remove_id(mut p.available_owner_approvals, a) }
+    for k in op.key_approvals_to_add {
+        let present = false
+        for x in p.available_key_approvals { if x == k { present = true } }
+        if !present { p.available_key_approvals.push(k) }
+    }
+    let active_ok = all_contained(p.available_active_approvals, p.required_active_approvals)
+    let owner_ok = all_contained(p.available_owner_approvals, p.required_owner_approvals)
+    if active_ok && owner_ok && p.required_active_approvals.len() + p.required_owner_approvals.len() > 0 {
+        let ops = p.proposed_transaction.operations
+        let _ = db.proposals.remove(p.id)
+        for sub in ops { let _ = db.apply_operation(sub)? }
+    } else {
+        db.proposals.insert(p.id, p)
+    }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_proposal_delete(mut db: Database, op: bitshares.protocol.ProposalDeleteOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.ProposalDeleteOperation.validate(op)?
+    let _ = db.require_account(op.fee_paying_account)?
+    if (db.proposals.lookup(op.proposal)) is .None { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "proposal not found") }
+    let _ = db.proposals.remove(op.proposal)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_withdraw_permission_create(mut db: Database, op: bitshares.protocol.WithdrawPermissionCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.WithdrawPermissionCreateOperation.validate(op)?
+    let _from = db.require_account(op.withdraw_from_account)?
+    let _to = db.require_account(op.authorized_account)?
+    let perm = WithdrawPermissionObject {}
+    perm.id = db.next_id(1, bitshares.protocol.WITHDRAW_PERMISSION_OBJECT_TYPE)
+    perm.withdraw_from_account = op.withdraw_from_account
+    perm.authorized_account = op.authorized_account
+    perm.withdrawal_limit = op.withdrawal_limit
+    perm.withdrawal_period_sec = op.withdrawal_period_sec
+    perm.period_start_time = op.period_start_time
+    perm.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: op.period_start_time.sec_since_epoch + op.withdrawal_period_sec * op.periods_until_expiration }
+    perm.claimed_this_period = 0
+    let perm_id = perm.id
+    db.withdraw_permissions.insert(perm.id, perm)
+    bitshares.protocol.OperationResult.ObjectId(perm_id)
+}
+
+pub fn apply_withdraw_permission_update(mut db: Database, op: bitshares.protocol.WithdrawPermissionUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.WithdrawPermissionUpdateOperation.validate(op)?
+    let perm = match db.withdraw_permissions.lookup(op.permission_to_update) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission not found"),
+    }
+    if perm.withdraw_from_account != op.withdraw_from_account || perm.authorized_account != op.authorized_account {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission account mismatch")
+    }
+    perm.withdrawal_limit = op.withdrawal_limit
+    perm.withdrawal_period_sec = op.withdrawal_period_sec
+    perm.period_start_time = op.period_start_time
+    perm.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: op.period_start_time.sec_since_epoch + op.withdrawal_period_sec * op.periods_until_expiration }
+    db.withdraw_permissions.insert(perm.id, perm)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_withdraw_permission_claim(mut db: Database, op: bitshares.protocol.WithdrawPermissionClaimOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.WithdrawPermissionClaimOperation.validate(op)?
+    let perm = match db.withdraw_permissions.lookup(op.withdraw_permission) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission not found"),
+    }
+    if perm.withdraw_from_account != op.withdraw_from_account || perm.authorized_account != op.withdraw_to_account {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission account mismatch")
+    }
+    let now = db.head_block_time().sec_since_epoch
+    if now >= perm.expiration.sec_since_epoch { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission expired") }
+    if op.amount_to_withdraw.asset_id != perm.withdrawal_limit.asset_id {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset mismatch with withdrawal limit")
+    }
+    let period_end = perm.period_start_time.sec_since_epoch + perm.withdrawal_period_sec
+    if now >= period_end {
+        perm.period_start_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+        perm.claimed_this_period = 0
+    }
+    let available = perm.available_this_period(bitshares.protocol.TimePointSec { sec_since_epoch: now })
+    if op.amount_to_withdraw.amount > available.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "amount exceeds withdrawal limit")
+    }
+    if db.get_balance(op.withdraw_from_account, op.amount_to_withdraw.asset_id).amount < op.amount_to_withdraw.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for withdrawal")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount_to_withdraw)?
+    db.adjust_balance(op.withdraw_from_account, neg)?
+    db.adjust_balance(op.withdraw_to_account, op.amount_to_withdraw)?
+    perm.claimed_this_period += op.amount_to_withdraw.amount
+    db.withdraw_permissions.insert(perm.id, perm)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_withdraw_permission_delete(mut db: Database, op: bitshares.protocol.WithdrawPermissionDeleteOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.WithdrawPermissionDeleteOperation.validate(op)?
+    let perm = match db.withdraw_permissions.lookup(op.withdrawal_permission) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission not found"),
+    }
+    if perm.withdraw_from_account != op.withdraw_from_account || perm.authorized_account != op.authorized_account {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission account mismatch")
+    }
+    let _ = db.withdraw_permissions.remove(op.withdrawal_permission)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_vesting_balance_create(mut db: Database, op: bitshares.protocol.VestingBalanceCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.VestingBalanceCreateOperation.validate(op)?
+    let _creator = db.require_account(op.creator)?
+    let _owner = db.require_account(op.owner)?
+    if db.get_balance(op.creator, op.amount.asset_id).amount < op.amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for vesting balance")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount)?
+    db.adjust_balance(op.creator, neg)?
+    let vbo = VestingBalanceObject {}
+    vbo.id = db.next_id(1, bitshares.protocol.VESTING_BALANCE_OBJECT_TYPE)
+    vbo.owner = op.owner
+    vbo.balance = op.amount
+    match op.policy {
+        .Linear(p) => {
+            vbo.policy = .Linear(LinearVestingPolicy {
+                begin_timestamp: p.begin_timestamp,
+                vesting_cliff_seconds: p.vesting_cliff_seconds,
+                vesting_duration_seconds: p.vesting_duration_seconds,
+                begin_balance: op.amount.amount,
+            })
+        },
+        .Cdd(p) => {
+            vbo.policy = .Cdd(CddVestingPolicy {
+                vesting_seconds: p.vesting_seconds,
+                start_claim: p.start_claim,
+                coin_seconds_earned_hi: 0,
+                coin_seconds_earned_lo: 0,
+                coin_seconds_earned_last_update: db.head_block_time(),
+            })
+        },
+        .Instant(_) => vbo.policy = .Instant(InstantVestingPolicy {}),
+    }
+    let vbo_id = vbo.id
+    db.vesting_balances.insert(vbo.id, vbo)
+    bitshares.protocol.OperationResult.ObjectId(vbo_id)
+}
+
+pub fn apply_vesting_balance_withdraw(mut db: Database, op: bitshares.protocol.VestingBalanceWithdrawOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.VestingBalanceWithdrawOperation.validate(op)?
+    let vbo = match db.vesting_balances.lookup(op.vesting_balance) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "vesting balance not found"),
+    }
+    if vbo.owner != op.owner { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "vesting balance owner mismatch") }
+    let now = db.head_block_time()
+    if !vbo.is_withdraw_allowed(now, op.amount) { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw not allowed") }
+    vbo.withdraw(now, op.amount)
+    db.adjust_balance(op.owner, op.amount)?
+    if vbo.balance.amount == 0 {
+        let _ = db.vesting_balances.remove(vbo.id)
+    } else {
+        db.vesting_balances.insert(vbo.id, vbo)
+    }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_worker_create(mut db: Database, op: bitshares.protocol.WorkerCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.WorkerCreateOperation.validate(op)?
+    let _owner = db.require_account(op.owner)?
+    let w = WorkerObject {}
+    w.id = db.next_id(1, bitshares.protocol.WORKER_OBJECT_TYPE)
+    w.worker_account = op.owner
+    w.work_begin_date = op.work_begin_date
+    w.work_end_date = op.work_end_date
+    w.daily_pay = op.daily_pay
+    w.name = op.name.clone()
+    w.url = op.url.clone()
+    match op.initializer {
+        .Refund(_) => w.worker = .Refund(RefundWorkerType {}),
+        .Burn(_) => w.worker = .Burn(BurnWorkerType {}),
+        .VestingBalance(v) => w.worker = .VestingBalance(VestingBalanceWorkerType { balance: bitshares.protocol.ObjectId { number: 0 } }),
+    }
+    let vf = db.global_property.next_available_vote_id
+    db.global_property.next_available_vote_id += 1
+    let va = db.global_property.next_available_vote_id
+    db.global_property.next_available_vote_id += 1
+    w.vote_for = bitshares.protocol.VoteId.new(2, vf)
+    w.vote_against = bitshares.protocol.VoteId.new(2, va)
+    let worker_id = w.id
+    db.workers.insert(w.id, w)
+    bitshares.protocol.OperationResult.ObjectId(worker_id)
+}

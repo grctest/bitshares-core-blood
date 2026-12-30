@@ -1,0 +1,28 @@
+// Ported from programs/genesis_util/*.cpp
+namespace bitshares.programs.genesis_util
+
+pub fn convert_address(addr_text: str) -> Option<str> {
+    let parsed: Option<bitshares.protocol.Address> = try { Option.Some(bitshares.protocol.Address.from_string(addr_text)?) } catch {
+        bitshares.protocol.AssertionFailed { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(a) => .Some(bitshares.protocol.Address.to_string(a)),
+        .None => .None,
+    }
+}
+
+pub fn get_dev_key(wif_key: str) -> Option<bitshares.protocol.PublicKey> {
+    match bitshares.utilities.wif_to_key(wif_key) {
+        .Some(k) => .Some(bitshares.wallet.private_key_to_public_key(k)),
+        .None => .None,
+    }
+}
+
+pub fn genesis_update(genesis: bitshares.chain.GenesisStateType) -> bitshares.chain.GenesisStateType {
+    let updated = genesis.clone()
+    updated.initial_chain_id = updated.compute_chain_id()
+    updated
+}
+
+pub fn main() -> u8 { 0 }

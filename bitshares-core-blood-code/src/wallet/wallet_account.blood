@@ -1,0 +1,89 @@
+// Ported from graphene/wallet/wallet_account.cpp
+namespace bitshares.wallet
+
+fn authority_for_key(key: bitshares.protocol.PublicKey) -> bitshares.protocol.Authority {
+    let a = bitshares.protocol.Authority {}
+    a.weight_threshold = 1
+    a.add_authority(key, 1)
+    a
+}
+
+pub fn WalletApi.register_account(mut api: WalletApi, name: str, owner: bitshares.protocol.PublicKey, active: bitshares.protocol.PublicKey, registrar_account: str, referrer_account: str, referrer_percent: u32, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let registrar = api.require_account(registrar_account)?
+    let referrer = api.require_account(referrer_account)?
+    let op = bitshares.protocol.AccountCreateOperation {}
+    op.registrar = registrar.id
+    op.referrer = referrer.id
+    op.referrer_percent = referrer_percent.to_u16()
+    op.name = name.clone()
+    op.owner = authority_for_key(owner)
+    op.active = authority_for_key(active)
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AccountCreate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.upgrade_account(mut api: WalletApi, account_name_or_id: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(account_name_or_id)?
+    let op = bitshares.protocol.AccountUpgradeOperation {}
+    op.account_to_upgrade = acct.id
+    op.upgrade_to_lifetime_member = true
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AccountUpgrade(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.create_account_with_private_key(mut api: WalletApi, owner_privkey: bitshares.protocol.PrivateKey, account_name: str, registrar_account: str, referrer_account: str, broadcast: bool, save_wallet: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let _ = save_wallet
+    let owner = private_key_to_public_key(owner_privkey)
+    api.impl.keys.insert(owner, owner_privkey)
+    api.register_account(account_name, owner, owner, registrar_account, referrer_account, 0, broadcast)?
+}
+
+pub fn WalletApi.create_account_with_brain_key(mut api: WalletApi, brain_key: str, account_name: str, registrar_account: str, referrer_account: str, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let normalized = normalize_brain_key(brain_key)
+    let owner_key = derive_private_key(normalized.clone(), 0)
+    let active_key = derive_private_key(normalized.clone(), 1)
+    let owner_pub = private_key_to_public_key(owner_key)
+    let active_pub = private_key_to_public_key(active_key)
+    api.impl.keys.insert(owner_pub, owner_key)
+    api.impl.keys.insert(active_pub, active_key)
+    api.register_account(account_name, owner_pub, active_pub, registrar_account, referrer_account, 0, broadcast)?
+}
+
+pub fn WalletApi.whitelist_account(mut api: WalletApi, authorizing_account: str, account_to_list: str, new_listing: u8, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let authorizing = api.require_account(authorizing_account)?
+    let listed = api.require_account(account_to_list)?
+    let op = bitshares.protocol.AccountWhitelistOperation {}
+    op.authorizing_account = authorizing.id
+    op.account_to_list = listed.id
+    op.new_listing = new_listing
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AccountWhitelist(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.set_desired_witness_and_committee_member_count(mut api: WalletApi, account_to_modify: str, desired_number_of_witnesses: u16, desired_number_of_committee_members: u16, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(account_to_modify)?
+    let opts = acct.options.clone()
+    opts.num_witness = desired_number_of_witnesses
+    opts.num_committee = desired_number_of_committee_members
+    let op = bitshares.protocol.AccountUpdateOperation {}
+    op.account = acct.id
+    op.new_options = .Some(opts)
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AccountUpdate(op))
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.update_account(mut api: WalletApi, account_name_or_id: str, owner: Option<bitshares.protocol.Authority>, active: Option<bitshares.protocol.Authority>, new_options: Option<bitshares.protocol.AccountOptions>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let acct = api.require_account(account_name_or_id)?
+    let op = bitshares.protocol.AccountUpdateOperation {}
+    op.account = acct.id
+    match owner { .Some(v) => op.owner = .Some(v.clone()), .None => () }
+    match active { .Some(v) => op.active = .Some(v.clone()), .None => () }
+    match new_options { .Some(v) => op.new_options = .Some(v.clone()), .None => () }
+    let tx = bitshares.protocol.Transaction {}
+    tx.operations.push(.AccountUpdate(op))
+    api.submit_transaction(tx, broadcast)?
+}

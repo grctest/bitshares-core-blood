@@ -1,0 +1,125 @@
+// Ported from graphene/chain/special_authority_evaluation.{hpp,cpp}
+// and the top-n control update logic in db_maint.cpp
+namespace bitshares.chain
+
+pub fn evaluate_special_authority(
+    db: Database,
+    auth: bitshares.protocol.SpecialAuthority
+) -> () fails { ChainError } {
+    match auth {
+        .NoSpecial(_) => (),
+        .TopHolders(t) => {
+            let _asset = db.require_asset(t.asset)?
+        },
+    }
+}
+
+struct HolderBalance {
+    pub owner: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub balance: i64 = 0
+}
+
+fn top_n_asset_holders(
+    db: Database,
+    asset: bitshares.protocol.ObjectId,
+    exclude: bitshares.protocol.ObjectId,
+    limit: u8
+) -> Vec<(bitshares.protocol.ObjectId, i64)> {
+    let holders: Vec<HolderBalance> = []
+    let ids = db.account_balances.keys()
+    for id in ids {
+        match db.account_balances.lookup(id) {
+            .Some(ab) => {
+                if ab.owner != exclude && ab.asset_type == asset && ab.balance > 0 {
+                    holders.push(HolderBalance { owner: ab.owner, balance: ab.balance })
+                }
+            },
+            .None => (),
+        }
+    }
+    holders.sort_by { a, b => b.balance.cmp(a.balance) }
+    let result: Vec<(bitshares.protocol.ObjectId, i64)> = []
+    let take = holders.len()
+    let want = limit.to_u64()
+    if take < want {
+        for h in holders { result.push((h.owner, h.balance)) }
+    } else {
+        let i: u64 = 0
+        while i < want {
+            let h = holders[i]
+            result.push((h.owner, h.balance))
+            i += 1
+        }
+    }
+    result
+}
+
+fn apply_top_n(
+    mut db: Database,
+    account_id: bitshares.protocol.ObjectId,
+    is_owner: bool,
+    tha: bitshares.protocol.TopHoldersSpecialAuthority
+) {
+    let acct = match db.accounts.lookup(account_id) {
+        .Some(a) => a,
+        .None => return,
+    }
+    if tha.num_top_holders == 0 { return }
+    let holders = top_n_asset_holders(db, tha.asset, acct.id, tha.num_top_holders)
+    let vc = VoteCounter.new()
+    for h in holders {
+        if h.1 > 0 {
+            vc.add_account(h.0, h.1.to_u64())
+        }
+    }
+    let built = vc.finish()
+    if is_owner {
+        acct.owner = built
+        if !vc.is_empty() { acct.top_n_control_flags |= TOP_N_CONTROL_OWNER }
+    } else {
+        acct.active = built
+        if !vc.is_empty() { acct.top_n_control_flags |= TOP_N_CONTROL_ACTIVE }
+    }
+    db.accounts.insert(acct.id, acct)
+}
+
+/// Recomputes owner/active authorities for all accounts that use top-holder
+/// special authorities. Called during maintenance (db_maint.cpp).
+pub fn update_top_n_authorities(mut db: Database) {
+    let ids = db.special_authorities.keys()
+    for id in ids {
+        let sao = match db.special_authorities.lookup(id) {
+            .Some(s) => s,
+            .None => SpecialAuthorityObject {},
+        }
+        let acct = match db.accounts.lookup(sao.account) {
+            .Some(a) => a,
+            .None => AccountObject {},
+        }
+        match acct.owner_special_authority {
+            .TopHolders(tha) => apply_top_n(mut db, acct.id, true, tha),
+            .NoSpecial(_) => (),
+        }
+        match acct.active_special_authority {
+            .TopHolders(tha2) => apply_top_n(mut db, acct.id, false, tha2),
+            .NoSpecial(_) => (),
+        }
+    }
+}
+
+test "special authority requires asset to exist" {
+    let db = Database.new()
+    let auth = bitshares.protocol.SpecialAuthority.TopHolders(
+        bitshares.protocol.TopHoldersSpecialAuthority { asset: bitshares.protocol.asset_id(0), num_top_holders: 1 }
+    )
+    evaluate_special_authority(db, auth)?
+
+    let missing = bitshares.protocol.SpecialAuthority.TopHolders(
+        bitshares.protocol.TopHoldersSpecialAuthority { asset: bitshares.protocol.asset_id(999), num_top_holders: 1 }
+    )
+    let failed = false
+    try { evaluate_special_authority(db, missing)? } catch {
+        bitshares.chain.ChainError { .. } => { failed = true },
+    }
+    assert failed
+}

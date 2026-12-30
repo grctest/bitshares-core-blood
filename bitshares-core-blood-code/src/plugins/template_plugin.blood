@@ -1,0 +1,12 @@
+// Ported from plugins/template_plugin
+namespace bitshares.template_plugin
+
+pub struct TemplatePlugin {
+    pub initialized: bool = false
+}
+
+pub fn TemplatePlugin.plugin_name(_p: TemplatePlugin) -> str { "template_plugin" }
+pub fn TemplatePlugin.plugin_description(_p: TemplatePlugin) -> str { "Template plugin" }
+pub fn TemplatePlugin.plugin_initialize(mut p: TemplatePlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
+pub fn TemplatePlugin.plugin_startup(_p: TemplatePlugin) -> () {}
+pub fn TemplatePlugin.plugin_shutdown(_p: TemplatePlugin) -> () {}

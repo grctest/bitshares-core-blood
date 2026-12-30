@@ -1,0 +1,47 @@
+// Ported from graphene/protocol/vesting.hpp
+namespace bitshares.protocol
+
+pub struct LinearVestingPolicyInitializer {
+    pub begin_timestamp: TimePointSec = TimePointSec {}
+    pub vesting_cliff_seconds: u32 = 0
+    pub vesting_duration_seconds: u32 = 0
+}
+
+pub struct CddVestingPolicyInitializer {
+    pub start_claim: TimePointSec = TimePointSec {}
+    pub vesting_seconds: u32 = 0
+}
+
+pub struct InstantVestingPolicyInitializer {}
+
+pub enum VestingPolicyInitializer {
+    Linear(LinearVestingPolicyInitializer)
+    Cdd(CddVestingPolicyInitializer)
+    Instant(InstantVestingPolicyInitializer)
+}
+
+pub struct VestingBalanceCreateOperation {
+    pub fee: Asset = Asset {}
+    pub creator: ObjectId = ObjectId { number: 0 }
+    pub owner: ObjectId = ObjectId { number: 0 }
+    pub amount: Asset = Asset {}
+    pub policy: VestingPolicyInitializer = .Instant(InstantVestingPolicyInitializer {})
+}
+pub fn VestingBalanceCreateOperation.fee_payer(op: VestingBalanceCreateOperation) -> ObjectId { op.creator }
+pub fn VestingBalanceCreateOperation.validate(op: VestingBalanceCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+}
+
+pub struct VestingBalanceWithdrawOperation {
+    pub fee: Asset = Asset {}
+    pub vesting_balance: ObjectId = ObjectId { number: 0 }
+    pub owner: ObjectId = ObjectId { number: 0 }
+    pub amount: Asset = Asset {}
+}
+pub fn VestingBalanceWithdrawOperation.fee_payer(op: VestingBalanceWithdrawOperation) -> ObjectId { op.owner }
+pub fn VestingBalanceWithdrawOperation.validate(op: VestingBalanceWithdrawOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+    if op.owner == account_id(GRAPHENE_TEMP_ACCOUNT) { fail AssertionFailed.new(ERR_VALIDATION, "temp account cannot withdraw") }
+}

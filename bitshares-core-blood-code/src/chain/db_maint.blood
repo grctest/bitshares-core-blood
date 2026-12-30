@@ -1,0 +1,37 @@
+// Ported from graphene/chain/db_maint.cpp (maintenance interval processing)
+namespace bitshares.chain
+
+/// Runs the per-maintenance-interval housekeeping: clears expired objects,
+/// refreshes feeds and exchange rates, updates credit offers, and refreshes
+/// top-N special authorities.
+pub fn Database.process_maintenance(mut db: Database) {
+    // Apply pending chain parameters if any.
+    let pending = db.global_property.pending_parameters.clone()
+    match pending {
+        .Some(p) => {
+            db.global_property.parameters = p
+            db.global_property.pending_parameters = .None
+        },
+        .None => (),
+    }
+    db.clear_expired_transactions()
+    db.clear_expired_proposals()
+    db.clear_expired_orders()
+    db.update_withdraw_permissions()
+    db.clear_expired_htlcs()
+    db.update_expired_feeds()
+    db.update_core_exchange_rates()
+    db.update_credit_offers_and_deals()
+    update_top_n_authorities(mut db)
+    db.update_last_irreversible_block()
+    // Advance next maintenance time.
+    let now = db.dynamic_global_property.time.sec_since_epoch
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: now + db.global_property.parameters.maintenance_interval
+    }
+}
+
+/// Returns true when the head block time has reached the maintenance point.
+pub fn Database.maintenance_due(db: Database) -> bool {
+    db.dynamic_global_property.time.sec_since_epoch >= db.dynamic_global_property.next_maintenance_time.sec_since_epoch
+}

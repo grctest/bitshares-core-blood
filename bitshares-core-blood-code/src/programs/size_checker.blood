@@ -1,0 +1,28 @@
+// Ported from programs/size_checker/main.cpp
+namespace bitshares.programs.size_checker
+
+pub fn operation_size(op: bitshares.protocol.Operation) -> u64 {
+    let fp = bitshares.protocol.operation_fingerprint(op)
+    fp.len()
+}
+
+pub fn transaction_size(tx: bitshares.protocol.Transaction) -> u64 {
+    bitshares.protocol.Transaction.get_packed_size(tx)
+}
+
+pub fn check_all_operations() -> Map<str, u64> {
+    let sizes: Map<str, u64> = Map.new()
+    let t: u8 = 0
+    while t < 78 {
+        let op = bitshares.wallet.get_prototype_operation_for_tag(t)
+        sizes.insert(bitshares.wallet.operation_type_name(t), operation_size(op))
+        t += 1
+    }
+    sizes
+}
+
+pub fn main() -> u8 {
+    let sizes = check_all_operations()
+    let _ = sizes
+    0
+}

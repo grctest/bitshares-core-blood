@@ -1,0 +1,45 @@
+// Ported from graphene/chain/buyback.hpp and buyback.cpp
+namespace bitshares.chain
+
+pub const ACCOUNT_CREATE_BUYBACK_INCORRECT_ISSUER: u32 = 3050503
+pub const ACCOUNT_CREATE_BUYBACK_ALREADY_EXISTS: u32 = 3050504
+pub const ACCOUNT_CREATE_BUYBACK_TOO_MANY_MARKETS: u32 = 3050505
+
+/// Validates buyback_account_options in the context of the current database.
+pub fn evaluate_buyback_account_options(
+    db: Database,
+    bbo: bitshares.protocol.BuybackAccountOptions
+) -> () fails { ChainError } {
+    let a = db.require_asset(bbo.asset_to_buy)?
+    if a.issuer != bbo.asset_to_buy_issuer {
+        fail ChainError.new(ACCOUNT_CREATE_BUYBACK_INCORRECT_ISSUER, "Incorrect asset issuer specified in buyback_account_options")
+    }
+    if a.buyback_account is .Some(_) {
+        fail ChainError.new(ACCOUNT_CREATE_BUYBACK_ALREADY_EXISTS, "Cannot create buyback for asset which already has buyback")
+    }
+    if bbo.markets.len() >= bitshares.protocol.GRAPHENE_DEFAULT_MAX_BUYBACK_MARKETS {
+        fail ChainError.new(ACCOUNT_CREATE_BUYBACK_TOO_MANY_MARKETS, "Too many buyback markets")
+    }
+}
+
+test "buyback validation checks issuer and existence" {
+    let db = Database.new()
+    let core = db.get_core_asset()
+    let bbo = bitshares.protocol.BuybackAccountOptions {
+        asset_to_buy: core.id,
+        asset_to_buy_issuer: core.issuer,
+        markets: [],
+    }
+    evaluate_buyback_account_options(db, bbo)?
+
+    let wrong = bitshares.protocol.BuybackAccountOptions {
+        asset_to_buy: core.id,
+        asset_to_buy_issuer: bitshares.protocol.account_id(99),
+        markets: [],
+    }
+    let failed = false
+    try { evaluate_buyback_account_options(db, wrong)? } catch {
+        bitshares.chain.ChainError { .. } => { failed = true },
+    }
+    assert failed
+}

@@ -1,0 +1,11 @@
+// Helpers ported from graphene/net/stcp_socket.cpp
+namespace bitshares.net
+
+pub fn encode_header(header: MessageHeader) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u32 { out.push(((header.size >> (i * 8)) & 0xff).to_u8()) }
+    for i in 0..4u32 { out.push(((header.msg_type >> (i * 8)) & 0xff).to_u8()) }
+    out
+}
+
+pub fn validate_message_size(size: u32) -> bool { size <= MAX_MESSAGE_SIZE }

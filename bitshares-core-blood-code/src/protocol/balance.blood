@@ -1,0 +1,12 @@
+// Ported from graphene/protocol/balance.hpp
+namespace bitshares.protocol
+
+pub struct BalanceClaimOperation {
+    pub fee: Asset = Asset {}
+    pub deposit_to_account: ObjectId = ObjectId { number: 0 }
+    pub balance_to_claim: ObjectId = ObjectId { number: 0 }
+    pub balance_owner_key: PublicKey = PublicKey { bytes: [0; 33] }
+    pub total_claimed: Asset = Asset {}
+}
+
+pub fn BalanceClaimOperation.fee_payer(op: BalanceClaimOperation) -> ObjectId { op.deposit_to_account }

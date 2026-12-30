@@ -1,0 +1,46 @@
+// Ported from graphene/db/object.hpp, index.hpp, simple_index.hpp, generic_index.hpp,
+// undo_database.hpp and object_database.cpp / undo_database.cpp / index.cpp
+namespace bitshares.db
+
+pub struct Object {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct Index {
+    pub space_id: u8 = 0
+    pub type_id: u8 = 0
+    pub count: u64 = 0
+}
+
+pub struct SimpleIndex {
+    pub ids: Vec<bitshares.protocol.ObjectId> = []
+}
+
+pub struct UndoSession {
+    pub operations: Vec<u8> = []
+}
+
+pub struct UndoDatabase {
+    pub sessions: Vec<UndoSession> = []
+    pub enabled: bool = true
+    pub active: u64 = 0
+}
+
+pub fn UndoDatabase.new() -> UndoDatabase { UndoDatabase {} }
+pub fn UndoDatabase.enable(mut db: UndoDatabase) { db.enabled = true }
+pub fn UndoDatabase.disable(mut db: UndoDatabase) { db.enabled = false }
+pub fn UndoDatabase.start_undo_session(mut db: UndoDatabase) -> u64 { db.active += 1; db.sessions.push(UndoSession {}); db.active }
+pub fn UndoDatabase.pop_commit(mut db: UndoDatabase) { if db.sessions.len() > 0 { let _ = try { db.sessions.pop()? } catch { std.NotFound {} => UndoSession {} } }; if db.active > 0 { db.active -= 1 } }
+pub fn UndoDatabase.size(db: UndoDatabase) -> u64 { db.sessions.len() }
+pub fn UndoDatabase.active_sessions(db: UndoDatabase) -> u64 { db.active }
+
+pub struct ObjectDatabase {
+    pub objects: Map<bitshares.protocol.ObjectId, Object> = Map.new()
+    pub undo: UndoDatabase = UndoDatabase {}
+}
+
+pub fn ObjectDatabase.new() -> ObjectDatabase { ObjectDatabase {} }
+pub fn ObjectDatabase.find(d: ObjectDatabase, id: bitshares.protocol.ObjectId) -> Option<Object> { d.objects.lookup(id) }
+pub fn ObjectDatabase.get(d: ObjectDatabase, id: bitshares.protocol.ObjectId) -> Object fails { std.NotFound } { let o = d.objects.get(id)?; o }
+pub fn ObjectDatabase.insert(mut d: ObjectDatabase, obj: Object) { d.objects.insert(obj.id, obj.clone()) }
+pub fn ObjectDatabase.remove(mut d: ObjectDatabase, id: bitshares.protocol.ObjectId) { let _ = d.objects.remove(id) }

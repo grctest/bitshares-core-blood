@@ -1,0 +1,45 @@
+// Ported from graphene/chain/small_objects.cpp and object-type helpers.
+namespace bitshares.chain
+
+pub fn object_space_name(space: u8) -> str {
+    match space {
+        0 => "relative",
+        1 => "protocol",
+        2 => "implementation",
+        _ => "unknown",
+    }
+}
+
+pub fn protocol_object_type_name(object_type: u8) -> str {
+    match object_type {
+        bitshares.protocol.NULL_OBJECT_TYPE => "null",
+        bitshares.protocol.BASE_OBJECT_TYPE => "base",
+        bitshares.protocol.ACCOUNT_OBJECT_TYPE => "account",
+        bitshares.protocol.ASSET_OBJECT_TYPE => "asset",
+        bitshares.protocol.FORCE_SETTLEMENT_OBJECT_TYPE => "force_settlement",
+        bitshares.protocol.COMMITTEE_MEMBER_OBJECT_TYPE => "committee_member",
+        bitshares.protocol.WITNESS_OBJECT_TYPE => "witness",
+        bitshares.protocol.LIMIT_ORDER_OBJECT_TYPE => "limit_order",
+        bitshares.protocol.CALL_ORDER_OBJECT_TYPE => "call_order",
+        bitshares.protocol.PROPOSAL_OBJECT_TYPE => "proposal",
+        bitshares.protocol.OPERATION_HISTORY_OBJECT_TYPE => "operation_history",
+        bitshares.protocol.WITHDRAW_PERMISSION_OBJECT_TYPE => "withdraw_permission",
+        bitshares.protocol.VESTING_BALANCE_OBJECT_TYPE => "vesting_balance",
+        bitshares.protocol.WORKER_OBJECT_TYPE => "worker",
+        bitshares.protocol.BALANCE_OBJECT_TYPE => "balance",
+        bitshares.protocol.HTLC_OBJECT_TYPE => "htlc",
+        bitshares.protocol.CUSTOM_AUTHORITY_OBJECT_TYPE => "custom_authority",
+        bitshares.protocol.TICKET_OBJECT_TYPE => "ticket",
+        bitshares.protocol.LIQUIDITY_POOL_OBJECT_TYPE => "liquidity_pool",
+        bitshares.protocol.SAMET_FUND_OBJECT_TYPE => "samet_fund",
+        bitshares.protocol.CREDIT_OFFER_OBJECT_TYPE => "credit_offer",
+        bitshares.protocol.CREDIT_DEAL_OBJECT_TYPE => "credit_deal",
+        _ => "unknown",
+    }
+}
+
+test "object type naming helpers" {
+    assert object_space_name(1) == "protocol"
+    assert protocol_object_type_name(bitshares.protocol.ACCOUNT_OBJECT_TYPE) == "account"
+    assert protocol_object_type_name(bitshares.protocol.ASSET_OBJECT_TYPE) == "asset"
+}

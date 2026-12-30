@@ -1,0 +1,7 @@
+namespace bitshares
+
+pub fn version() -> str { "0.1.0" }
+
+test "reports version" {
+    assert version() == "0.1.0"
+}

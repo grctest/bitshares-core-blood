@@ -1,0 +1,27 @@
+// Ported from graphene/protocol/witness.hpp
+namespace bitshares.protocol
+
+pub struct WitnessCreateOperation {
+    pub fee: Asset = Asset {}
+    pub witness_account: ObjectId = ObjectId { number: 0 }
+    pub url: str = ""
+    pub block_signing_key: PublicKey = PublicKey { bytes: [0; 33] }
+}
+pub fn WitnessCreateOperation.fee_payer(op: WitnessCreateOperation) -> ObjectId { op.witness_account }
+pub fn WitnessCreateOperation.validate(op: WitnessCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.url.len() > GRAPHENE_MAX_URL_LENGTH { fail AssertionFailed.new(ERR_VALIDATION, "url too long") }
+}
+
+pub struct WitnessUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub witness: ObjectId = ObjectId { number: 0 }
+    pub witness_account: ObjectId = ObjectId { number: 0 }
+    pub new_url: Option<str> = .None
+    pub new_signing_key: Option<PublicKey> = .None
+}
+pub fn WitnessUpdateOperation.fee_payer(op: WitnessUpdateOperation) -> ObjectId { op.witness_account }
+pub fn WitnessUpdateOperation.validate(op: WitnessUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.new_url is .Some(u) && u.len() > GRAPHENE_MAX_URL_LENGTH { fail AssertionFailed.new(ERR_VALIDATION, "url too long") }
+}

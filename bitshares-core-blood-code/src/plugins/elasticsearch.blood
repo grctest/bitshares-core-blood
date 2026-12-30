@@ -1,0 +1,21 @@
+// Ported from plugins/elasticsearch and utilities/elasticsearch
+namespace bitshares.elasticsearch
+
+pub struct ElasticsearchPlugin {
+    pub initialized: bool = false
+    pub running: bool = false
+    pub elasticsearch_node: str = "http://localhost:9200"
+    pub bucket_size: u32 = 0
+    pub operation_index: str = ""
+    pub visibled_accounts: Vec<bitshares.protocol.ObjectId> = []
+}
+
+pub fn ElasticsearchPlugin.plugin_name(_p: ElasticsearchPlugin) -> str { "elasticsearch" }
+pub fn ElasticsearchPlugin.plugin_description(_p: ElasticsearchPlugin) -> str { "Elasticsearch plugin" }
+pub fn ElasticsearchPlugin.plugin_initialize(mut p: ElasticsearchPlugin, options: Map<str, str>) {
+    if options.lookup_str("elasticsearch-node") is .Some(v) { p.elasticsearch_node = v.clone() }
+    p.initialized = true
+}
+pub fn ElasticsearchPlugin.plugin_startup(mut p: ElasticsearchPlugin) { p.running = true }
+pub fn ElasticsearchPlugin.plugin_shutdown(mut p: ElasticsearchPlugin) { p.running = false }
+pub fn ElasticsearchPlugin.is_running(p: ElasticsearchPlugin) -> bool { p.running }

@@ -1,0 +1,6 @@
+// Ported from utilities/tempdir.cpp
+namespace bitshares.utilities
+
+pub fn temp_directory_path() -> str {
+    "/tmp"
+}

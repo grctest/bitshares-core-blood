@@ -1,0 +1,24 @@
+// Ported from programs/network_mapper/network_mapper.cpp
+namespace bitshares.programs.network_mapper
+
+pub struct MappedNode {
+    pub address: str = ""
+    pub reachable: bool = false
+    pub latency_ms: u64 = 0
+}
+
+pub struct NetworkMapper {
+    pub nodes: Vec<MappedNode> = []
+}
+
+pub fn NetworkMapper.add(mut m: NetworkMapper, address: str) {
+    m.nodes.push(MappedNode { address: address.clone() })
+}
+
+pub fn NetworkMapper.reachable_count(m: NetworkMapper) -> u64 {
+    let count: u64 = 0
+    for n in m.nodes { if n.reachable { count += 1 } }
+    count
+}
+
+pub fn main() -> u8 { 0 }

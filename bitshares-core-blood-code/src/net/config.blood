@@ -1,0 +1,7 @@
+// Ported from graphene/net/config.hpp
+namespace bitshares.net
+
+pub const GRAPHENE_NET_PROTOCOL_VERSION: u32 = 106
+pub const MAX_MESSAGE_SIZE: u32 = 2_000_000
+pub const MAX_CONNECTIONS_PER_PEER: u32 = 1
+pub const NODE_NETWORK_NAME: str = "BitShares"

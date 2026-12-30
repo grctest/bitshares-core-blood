@@ -1,0 +1,33 @@
+namespace tests.utilities
+
+test "key conversion wif roundtrip" {
+    let key = bitshares.wallet.derive_private_key("test-key".clone(), 7)
+    let wif = bitshares.utilities.key_to_wif(key)
+    assert wif.len() > 20
+    let parsed = bitshares.utilities.wif_to_key(wif)
+    assert parsed is .Some(_)
+}
+
+test "string escape and padding ostream" {
+    assert bitshares.utilities.escape_string_for_c_source_code("a\"b\n") == "a\\\"b\\n"
+    let out = bitshares.utilities.PaddingOStream {}
+    let n = out.write_some(std.bytes.of_str("abc").view_of())
+    assert n == 3
+    let flushed = out.flush()
+    assert flushed.len() == 16
+    assert flushed[0] == 'a'
+    assert flushed[15] == ' '
+}
+
+test "word list accessor and elasticsearch query" {
+    assert bitshares.words.word_at(0).len() > 0
+    assert bitshares.words.word_at(999999).len() > 0
+    assert bitshares.words.word_list_size() == 32
+    let body = bitshares.utilities.elasticsearch_search_body("test-index", "transfer", 10)
+    assert body.len() > 0
+    assert bitshares.utilities.is_elasticsearch_running(bitshares.utilities.ElasticsearchConfig {})
+}
+
+test "tempdir returns default path" {
+    assert bitshares.utilities.temp_directory_path() == "/tmp"
+}

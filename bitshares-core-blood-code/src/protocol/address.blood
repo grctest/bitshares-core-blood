@@ -1,0 +1,307 @@
+// Ported from graphene/protocol/address.hpp and address.cpp
+// Pure-Blood RIPEMD-160 and Base58 helpers used by graphene address encoding.
+namespace bitshares.protocol
+
+pub const BASE58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+pub fn base58_encode(data: [u8]) -> str {
+    let zeros: u64 = 0
+    while zeros < data.len && data[zeros] == 0 { zeros += 1 }
+
+    let digits: Vec<u8> = []
+    for idx in zeros..data.len {
+        let carry: u32 = data[idx].to_u32()
+        for i in 0..digits.len() {
+            let v: u32 = digits[i].to_u32() * 256 + carry
+            digits[i] = (v % 58).to_u8()
+            carry = v / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let z: u64 = 0
+    while z < zeros {
+        out.push_byte('1')
+        z += 1
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(BASE58_ALPHABET.byte(digits[i].to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+fn base58_digit_value(c: u8) -> Option<u32> {
+    let alphabet = std.bytes.of_str(BASE58_ALPHABET)
+    let i: u64 = 0
+    while i < alphabet.len() {
+        if alphabet[i] == c { return .Some(i.to_u32()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn base58_decode(s: str) -> Vec<u8> fails { std.Malformed } {
+    let bytes = std.bytes.of_str(s)
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == '1' { zeros += 1 }
+
+    // Little-endian base-256 accumulator.
+    let acc: Vec<u8> = []
+    let at = zeros
+    while at < bytes.len() {
+        let digit: u32 = match base58_digit_value(bytes[at]) {
+            .Some(v) => v,
+            .None => fail std.Malformed { at: at },
+        }
+        let carry: u32 = digit
+        for j in 0..acc.len() {
+            let v: u32 = acc[j].to_u32() * 58 + carry
+            acc[j] = (v % 256).to_u8()
+            carry = v / 256
+        }
+        while carry > 0 {
+            acc.push((carry % 256).to_u8())
+            carry = carry / 256
+        }
+        at += 1
+    }
+
+    let result: Vec<u8> = []
+    let z: u64 = 0
+    while z < zeros {
+        result.push(0)
+        z += 1
+    }
+    let i = acc.len()
+    while i > 0 {
+        i -= 1
+        result.push(acc[i])
+    }
+    result
+}
+
+const RIPEMD_RL: [[u32; 16]; 5] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8],
+    [3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12],
+    [1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2],
+    [4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13],
+]
+
+const RIPEMD_RR: [[u32; 16]; 5] = [
+    [5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12],
+    [6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2],
+    [15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13],
+    [8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14],
+    [12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11],
+]
+
+const RIPEMD_SL: [[u32; 16]; 5] = [
+    [11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8],
+    [7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12],
+    [11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5],
+    [11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12],
+    [9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11, 8, 5, 6],
+]
+
+const RIPEMD_SR: [[u32; 16]; 5] = [
+    [8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6],
+    [9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11],
+    [9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5],
+    [15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8],
+    [8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13, 11, 11],
+]
+
+fn ripemd_f(round: u64, x: u32, y: u32, z: u32) -> u32 {
+    if round == 0 { x ^ y ^ z }
+    else if round == 1 { (x & y) | (~x & z) }
+    else if round == 2 { (x | ~y) ^ z }
+    else if round == 3 { (x & z) | (y & ~z) }
+    else { x ^ (y | ~z) }
+}
+
+fn ripemd_kl(round: u64) -> u32 {
+    if round == 0 { 0x00000000u32 }
+    else if round == 1 { 0x5A827999u32 }
+    else if round == 2 { 0x6ED9EBA1u32 }
+    else if round == 3 { 0x8F1BBCDCu32 }
+    else { 0xA953FD4Eu32 }
+}
+
+fn ripemd_kr(round: u64) -> u32 {
+    if round == 0 { 0x50A28BE6u32 }
+    else if round == 1 { 0x5C4DD124u32 }
+    else if round == 2 { 0x6D703EF3u32 }
+    else if round == 3 { 0x7A6D76E9u32 }
+    else { 0x00000000u32 }
+}
+
+@overflow(wrap)
+pub fn ripemd160(data: [u8]) -> [u8; 20] {
+    let msg: Vec<u8> = []
+    for b in data { msg.push(b) }
+    let bit_len: u64 = data.len.wrapping_mul(8)
+    msg.push(0x80u8)
+    while (msg.len() % 64) != 56 { msg.push(0u8) }
+    for i in 0..8u64 {
+        msg.push(((bit_len >> (i * 8)) & 0xff).to_u8())
+    }
+
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+
+    let off: u64 = 0
+    while off < msg.len() {
+        let x: [u32; 16] = [0; 16]
+        for i in 0..16u64 {
+            let p = off + i * 4
+            x[i] = msg[p].to_u32()
+                | (msg[p + 1].to_u32() << 8)
+                | (msg[p + 2].to_u32() << 16)
+                | (msg[p + 3].to_u32() << 24)
+        }
+
+        let al: u32 = h0; let bl: u32 = h1; let cl: u32 = h2; let dl: u32 = h3; let el: u32 = h4
+        let ar: u32 = h0; let br: u32 = h1; let cr: u32 = h2; let dr: u32 = h3; let er: u32 = h4
+
+        for j in 0..80u64 {
+            let round = j / 16
+            let idx = j % 16
+            let rl: u64 = RIPEMD_RL[round][idx].to_u64()
+            let sl: u32 = RIPEMD_SL[round][idx]
+            let t: u32 = (al + ripemd_f(round, bl, cl, dl) + x[rl] + ripemd_kl(round)).rotate_left(sl) + el
+            al = el; el = dl; dl = cl.rotate_left(10u32); cl = bl; bl = t
+
+            let rr: u64 = RIPEMD_RR[round][idx].to_u64()
+            let sr: u32 = RIPEMD_SR[round][idx]
+            let tr: u32 = (ar + ripemd_f(4u64 - round, br, cr, dr) + x[rr] + ripemd_kr(round)).rotate_left(sr) + er
+            ar = er; er = dr; dr = cr.rotate_left(10u32); cr = br; br = tr
+        }
+
+        let t: u32 = h1 + cl + dr
+        h1 = h2 + dl + er
+        h2 = h3 + el + ar
+        h3 = h4 + al + br
+        h4 = h0 + bl + cr
+        h0 = t
+        off += 64
+    }
+
+    let out: [u8; 20] = [0u8; 20]
+    let hs: [u32; 5] = [h0, h1, h2, h3, h4]
+    for i in 0..5u64 {
+        let v = hs[i]
+        out[i * 4] = (v & 0xff).to_u8()
+        out[i * 4 + 1] = ((v >> 8) & 0xff).to_u8()
+        out[i * 4 + 2] = ((v >> 16) & 0xff).to_u8()
+        out[i * 4 + 3] = ((v >> 24) & 0xff).to_u8()
+    }
+    out
+}
+
+pub fn ripemd160_hash(data: [u8]) -> Ripemd160 {
+    Ripemd160 { bytes: ripemd160(data) }
+}
+
+pub fn Address.from_bytes(bytes: [u8; 20]) -> Address {
+    Address { bytes: bytes }
+}
+
+pub fn Address.to_bytes(a: Address) -> [u8; 20] { a.bytes }
+
+pub fn Address.checksum(a: Address) -> [u8; 4] {
+    let h = ripemd160(a.bytes)
+    let out: [u8; 4] = [h[0], h[1], h[2], h[3]]
+    out
+}
+
+/// address = RIPEMD160(SHA512(compressed public key bytes))
+pub fn Address.from_public_key(pub_key: PublicKey) -> Address {
+    let h = std.crypto.sha512(pub_key.bytes)
+    Address { bytes: ripemd160(h) }
+}
+
+/// address = RIPEMD160(serialized 25-byte PTS address)
+pub fn Address.from_pts_address(pts: PtsAddress) -> Address {
+    Address { bytes: ripemd160(pts.addr) }
+}
+
+pub fn Address.to_string(a: Address) -> str {
+    let payload: Vec<u8> = []
+    for b in a.bytes { payload.push(b) }
+    let check = a.checksum()
+    for b in check { payload.push(b) }
+    "${GRAPHENE_ADDRESS_PREFIX}${base58_encode(payload.view_of())}"
+}
+
+pub fn Address.is_valid_string(s: str, prefix: str) -> bool {
+    if s.len() <= prefix.len() { return false }
+    if !s.starts_with(prefix) { return false }
+    let rest = s[prefix.len()..]
+    let decoded: Vec<u8> = try { base58_decode(rest)? } catch { std.Malformed { .. } => return false }
+    if decoded.len() != 24 { return false }
+    let hash: [u8; 20] = [0u8; 20]
+    for i in 0..20 { hash[i] = decoded[i] }
+    let check = ripemd160(hash)
+    for i in 0..4 {
+        if decoded[20 + i] != check[i] { return false }
+    }
+    true
+}
+
+pub fn Address.from_string(s: str) -> Address fails { AssertionFailed, std.Malformed } {
+    if !Address.is_valid_string(s, GRAPHENE_ADDRESS_PREFIX) {
+        fail AssertionFailed.new(ERR_VALIDATION, "invalid address")
+    }
+    let decoded = base58_decode(s[GRAPHENE_ADDRESS_PREFIX.len()..])?
+    let b: [u8; 20] = [0; 20]
+    for i in 0..20 { b[i] = decoded[i] }
+    Address { bytes: b }
+}
+
+pub fn Address.is_valid(a: Address) -> bool { true }
+
+test "ripemd160 standard vectors" {
+    let empty = ripemd160([])
+    let expected_empty = [0x9cu8, 0x11, 0x85, 0xa5, 0xc5, 0xe9, 0xfc, 0x54, 0x61, 0x28, 0x08, 0x97, 0x7e, 0xe8, 0xf5, 0x48, 0xb2, 0x25, 0x8d, 0x31]
+    assert empty == expected_empty
+    let abc = ripemd160(std.bytes.of_str("abc"))
+    let expected_abc = [0x8eu8, 0xb2, 0x08, 0xf7, 0xe0, 0x5d, 0x98, 0x7a, 0x9b, 0x04, 0x4a, 0x8e, 0x98, 0xc6, 0xb0, 0x87, 0xf1, 0x5a, 0x0b, 0xfc]
+    assert abc == expected_abc
+}
+
+test "base58 round trip and leading zeroes" {
+    assert base58_encode(std.bytes.of_str("Hello World")) == "JxF12TrwUP45BMd"
+    let decoded = base58_decode("JxF12TrwUP45BMd")?
+    assert decoded.len() == 11
+    let raw = [0u8, 0, 1, 2, 3, 255]
+    let enc = base58_encode(raw)
+    let back = base58_decode(enc)?
+    assert back.len() == raw.len()
+    for i in 0..raw.len() { assert back[i] == raw[i] }
+    let bad: Vec<u8> = try { base58_decode("0OIl")? } catch { std.Malformed { .. } => [] }
+    assert bad.len() == 0
+}
+
+test "address encoding checksum and validation" {
+    let h = [0u8; 20]
+    for i in 0..20 { h[i] = (i + 1).to_u8() }
+    let a = Address.from_bytes(h)
+    let s = a.to_string()
+    assert s.starts_with(GRAPHENE_ADDRESS_PREFIX)
+    assert Address.is_valid_string(s, GRAPHENE_ADDRESS_PREFIX)
+    assert !Address.is_valid_string(s, "OTHER")
+    assert Address.from_string(s)? == a
+    let bad_prefix = "OTHER${s[GRAPHENE_ADDRESS_PREFIX.len()..]}"
+    assert Address.is_valid_string(bad_prefix, "OTHER")
+    assert !Address.is_valid_string(bad_prefix, GRAPHENE_ADDRESS_PREFIX)
+}

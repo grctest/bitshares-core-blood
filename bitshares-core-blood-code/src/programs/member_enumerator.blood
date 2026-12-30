@@ -1,0 +1,16 @@
+// Ported from programs/build_helpers/member_enumerator.cpp
+namespace bitshares.programs.member_enumerator
+
+pub fn enumerate_type_members(type_name: str) -> Vec<str> {
+    match type_name {
+        "asset" => ["amount", "asset_id"],
+        "price" => ["base", "quote"],
+        "authority" => ["weight_threshold", "account_auths", "key_auths", "address_auths"],
+        "account_options" => ["memo_key", "voting_account", "num_witness", "num_committee", "votes", "extensions"],
+        "limit_order_create_operation" => ["fee", "seller", "amount_to_sell", "min_to_receive", "expiration", "fill_or_kill", "extensions"],
+        "transfer_operation" => ["fee", "from", "to", "amount", "memo", "extensions"],
+        _ => [],
+    }
+}
+
+pub fn main() -> u8 { 0 }

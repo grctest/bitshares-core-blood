@@ -1,0 +1,23 @@
+// Ported from graphene/protocol/special_authority.hpp
+namespace bitshares.protocol
+
+pub struct NoSpecialAuthority {}
+
+pub struct TopHoldersSpecialAuthority {
+    pub asset: ObjectId = ObjectId { number: 0 }
+    pub num_top_holders: u8 = 1
+}
+
+pub enum SpecialAuthority {
+    NoSpecial(NoSpecialAuthority)
+    TopHolders(TopHoldersSpecialAuthority)
+}
+
+pub fn validate_special_authority(auth: SpecialAuthority) -> () fails { AssertionFailed } {
+    match auth {
+        .NoSpecial(_) => (),
+        .TopHolders(t) => {
+            if t.num_top_holders == 0 { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "num_top_holders must be positive") }
+        },
+    }
+}

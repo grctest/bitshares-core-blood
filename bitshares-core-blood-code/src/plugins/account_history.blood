@@ -1,0 +1,34 @@
+// Ported from plugins/account_history
+namespace bitshares.account_history
+
+pub const ACCOUNT_HISTORY_SPACE_ID: u8 = 4
+pub const EXCEEDED_ACCOUNT_OBJECT_TYPE: u8 = 0
+
+pub struct ExceededAccountObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub account_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub block_num: u32 = 0
+}
+
+pub struct AccountHistoryPlugin {
+    pub initialized: bool = false
+    pub tracked_accounts: Vec<bitshares.protocol.ObjectId> = []
+    pub max_ops_per_account: u64 = 0
+    pub partial_operations: bool = false
+}
+
+pub fn AccountHistoryPlugin.new() -> AccountHistoryPlugin { AccountHistoryPlugin {} }
+pub fn AccountHistoryPlugin.plugin_name(_p: AccountHistoryPlugin) -> str { "account_history" }
+pub fn AccountHistoryPlugin.plugin_description(_p: AccountHistoryPlugin) -> str { "Account history plugin" }
+pub fn AccountHistoryPlugin.plugin_initialize(mut p: AccountHistoryPlugin, options: Map<str, str>) {
+    let _ = options
+    p.initialized = true
+}
+pub fn AccountHistoryPlugin.plugin_startup(_p: AccountHistoryPlugin) -> () {}
+pub fn AccountHistoryPlugin.plugin_shutdown(_p: AccountHistoryPlugin) -> () {}
+pub fn AccountHistoryPlugin.tracked_accounts(p: AccountHistoryPlugin) -> Vec<bitshares.protocol.ObjectId> { p.tracked_accounts.clone() }
+pub fn AccountHistoryPlugin.is_tracked(p: AccountHistoryPlugin, id: bitshares.protocol.ObjectId) -> bool {
+    if p.tracked_accounts.len() == 0 { return true }
+    for a in p.tracked_accounts { if a == id { return true } }
+    false
+}

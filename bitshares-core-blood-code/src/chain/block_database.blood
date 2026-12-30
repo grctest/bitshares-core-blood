@@ -1,0 +1,179 @@
+// Ported from graphene/chain/block_database.hpp and block_database.cpp
+namespace bitshares.chain
+
+pub struct BlockDatabaseIndexEntry {
+    pub block_pos: u64 = 0
+    pub block_size: u32 = 0
+    pub block_id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+}
+
+pub struct BlockDatabase {
+    pub is_open: bool = false
+    pub blocks_by_num: Map<u32, bitshares.protocol.SignedBlock> = Map.new()
+    pub index: Map<u32, BlockDatabaseIndexEntry> = Map.new()
+    pub id_to_num: Map<bitshares.protocol.Ripemd160, u32> = Map.new()
+    pub blocks_written: u64 = 0
+}
+
+pub fn BlockDatabase.open(mut db: BlockDatabase, _path: str) {
+    db.is_open = true
+}
+
+pub fn BlockDatabase.close(mut db: BlockDatabase) {
+    db.is_open = false
+}
+
+pub fn BlockDatabase.flush(_db: BlockDatabase) {
+    // In-memory backend: nothing to flush.
+}
+
+pub fn BlockDatabase.store(mut db: BlockDatabase, given_id: bitshares.protocol.Ripemd160, b: bitshares.protocol.SignedBlock) {
+    let id = if given_id.bytes == (bitshares.protocol.Ripemd160 {}).bytes {
+        bitshares.protocol.SignedBlockHeader.id(b.header)
+    } else {
+        given_id
+    }
+    let num = bitshares.protocol.BlockHeader.block_num(b.header.header)
+    let approx_size = 64 + b.transactions.len().to_u32() * 96
+    let entry = BlockDatabaseIndexEntry {
+        block_pos: db.blocks_written,
+        block_size: approx_size,
+        block_id: id,
+    }
+    db.blocks_written += approx_size.to_u64()
+    db.blocks_by_num.insert(num, b.clone())
+    db.index.insert(num, entry)
+    db.id_to_num.insert(id, num)
+}
+
+pub fn BlockDatabase.remove(mut db: BlockDatabase, id: bitshares.protocol.Ripemd160) {
+    match db.id_to_num.lookup(id) {
+        .Some(num) => {
+            match db.index.lookup(num) {
+                .Some(e) => {
+                    if e.block_id == id {
+                        let empty_slot = BlockDatabaseIndexEntry { block_pos: e.block_pos, block_size: 0, block_id: id }
+                        db.index.insert(num, empty_slot)
+                        db.blocks_by_num.remove(num)
+                    }
+                },
+                .None => (),
+            }
+            let _ = db.id_to_num.remove(id)
+        },
+        .None => (),
+    }
+}
+
+pub fn BlockDatabase.contains(db: BlockDatabase, id: bitshares.protocol.Ripemd160) -> bool {
+    if id.bytes == (bitshares.protocol.Ripemd160 {}).bytes { return false }
+    match db.id_to_num.lookup(id) {
+        .Some(num) => match db.index.lookup(num) {
+            .Some(e) => e.block_id == id && e.block_size > 0,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn BlockDatabase.fetch_block_id(db: BlockDatabase, block_num: u32) -> bitshares.protocol.Ripemd160 fails { ChainError } {
+    match db.index.lookup(block_num) {
+        .Some(e) => {
+            if e.block_size == 0 || e.block_id.bytes == (bitshares.protocol.Ripemd160 {}).bytes {
+                fail ChainError.new(DATABASE_QUERY_EXCEPTION, "Block number ${block_num} not contained in block database")
+            }
+            e.block_id
+        },
+        .None => fail ChainError.new(DATABASE_QUERY_EXCEPTION, "Block number ${block_num} not contained in block database"),
+    }
+}
+
+pub fn BlockDatabase.fetch_optional(db: BlockDatabase, id: bitshares.protocol.Ripemd160) -> Option<bitshares.protocol.SignedBlock> {
+    match db.id_to_num.lookup(id) {
+        .Some(num) => match db.blocks_by_num.lookup(num) {
+            .Some(b) => .Some(b),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn BlockDatabase.fetch_by_number(db: BlockDatabase, block_num: u32) -> Option<bitshares.protocol.SignedBlock> {
+    match db.blocks_by_num.lookup(block_num) {
+        .Some(b) => .Some(b),
+        .None => .None,
+    }
+}
+
+pub fn BlockDatabase.fetch_by_id(db: BlockDatabase, id: bitshares.protocol.Ripemd160) -> Option<bitshares.protocol.SignedBlock> {
+    db.fetch_optional(id)
+}
+
+pub fn BlockDatabase.last(db: BlockDatabase) -> Option<bitshares.protocol.SignedBlock> {
+    let keys = db.blocks_by_num.keys()
+    let best: Option<u32> = .None
+    for num in keys {
+        match best {
+            .Some(b) => { if num > b { best = .Some(num) } },
+            .None => { best = .Some(num) },
+        }
+    }
+    match best {
+        .Some(n) => db.blocks_by_num.lookup(n),
+        .None => .None,
+    }
+}
+
+pub fn BlockDatabase.last_id(db: BlockDatabase) -> Option<bitshares.protocol.Ripemd160> {
+    let keys = db.blocks_by_num.keys()
+    let best: Option<u32> = .None
+    for num in keys {
+        match best {
+            .Some(b) => { if num > b { best = .Some(num) } },
+            .None => { best = .Some(num) },
+        }
+    }
+    match best {
+        .Some(n) => match db.index.lookup(n) {
+            .Some(e) => .Some(e.block_id),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn BlockDatabase.blocks_current_position(db: BlockDatabase) -> u64 {
+    db.blocks_written
+}
+
+pub fn BlockDatabase.total_block_size(db: BlockDatabase) -> u64 {
+    let total: u64 = 0
+    let keys = db.index.keys()
+    for num in keys {
+        match db.index.lookup(num) {
+            .Some(e) => { total += e.block_size.to_u64() },
+            .None => (),
+        }
+    }
+    total
+}
+
+test "block database store fetch remove" {
+    let db = BlockDatabase {}
+    db.open("/tmp/blocks")
+    assert db.is_open
+    let block = bitshares.protocol.SignedBlock {}
+    db.store(bitshares.protocol.Ripemd160 {}, block)
+    assert db.total_block_size() > 0
+    assert db.last() is .Some(_)
+    match db.last_id() {
+        .Some(id) => {
+            assert db.contains(id)
+            db.remove(id)
+            assert !db.contains(id)
+        },
+        .None => assert false,
+    }
+    db.close()
+    assert !db.is_open
+}

@@ -1,0 +1,21 @@
+// Ported from graphene/wallet/wallet_network.cpp
+namespace bitshares.wallet
+
+pub fn WalletApi.network_add_nodes(api: WalletApi, nodes: Vec<str>) -> () {
+    let _ = api
+    let _ = nodes
+}
+
+pub fn WalletApi.network_get_connected_peers(api: WalletApi) -> Vec<str> {
+    let _ = api
+    []
+}
+
+pub fn WalletApi.flood_network(api: WalletApi, prefix: str, number_of_transactions: u32) -> () {}
+
+pub fn WalletApi.get_node_info(api: WalletApi) -> Map<str, str> {
+    let _ = api
+    let m: Map<str, str> = Map.new()
+    m.insert("status", "online")
+    m
+}

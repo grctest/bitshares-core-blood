@@ -1,0 +1,578 @@
+// Ported from htlc_evaluator.cpp, custom_authority_evaluator.cpp, ticket_evaluator.cpp,
+// liquidity_pool_evaluator.cpp, samet_fund_evaluator.cpp, credit_offer_evaluator.cpp
+namespace bitshares.chain
+
+pub fn apply_htlc_create(mut db: Database, op: bitshares.protocol.HtlcCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.HtlcCreateOperation.validate(op)?
+    let _from = db.require_account(op.from)?
+    let _to = db.require_account(op.to)?
+    let _asset = db.require_asset(op.amount.asset_id)?
+    if db.get_balance(op.from, op.amount.asset_id).amount < op.amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for HTLC")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount)?
+    db.adjust_balance(op.from, neg)?
+    let h = HtlcObject {}
+    h.id = db.next_id(1, bitshares.protocol.HTLC_OBJECT_TYPE)
+    h.transfer.from = op.from
+    h.transfer.to = op.to
+    h.transfer.amount = op.amount.amount
+    h.transfer.asset_id = op.amount.asset_id
+    h.conditions.preimage_hash = op.preimage_hash.clone()
+    h.conditions.preimage_size = op.preimage_size
+    h.conditions.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: db.head_block_time().sec_since_epoch + op.claim_period_seconds }
+    match op.memo { .Some(m) => h.memo = .Some(m.clone()), .None => () }
+    let hid = h.id
+    db.htlc_objects.insert(h.id, h)
+    bitshares.protocol.OperationResult.ObjectId(hid)
+}
+
+pub fn apply_htlc_redeem(mut db: Database, op: bitshares.protocol.HtlcRedeemOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.HtlcRedeemOperation.validate(op)?
+    let h = match db.htlc_objects.lookup(op.htlc_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "htlc not found"),
+    }
+    if db.head_block_time().sec_since_epoch >= h.conditions.expiration.sec_since_epoch {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "htlc has expired")
+    }
+    if h.conditions.preimage_size != 0 && op.preimage.len() != h.conditions.preimage_size.to_u64() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "preimage size mismatch")
+    }
+    let payout = bitshares.protocol.Asset.new(h.transfer.amount, h.transfer.asset_id)
+    db.adjust_balance(h.transfer.to, payout)?
+    let _ = db.htlc_objects.remove(op.htlc_id)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_htlc_redeemed(mut db: Database, _op: bitshares.protocol.HtlcRedeemedOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "virtual operation: htlc_redeemed")
+}
+
+pub fn apply_htlc_extend(mut db: Database, op: bitshares.protocol.HtlcExtendOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.HtlcExtendOperation.validate(op)?
+    let h = match db.htlc_objects.lookup(op.htlc_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "htlc not found"),
+    }
+    if h.transfer.from != op.update_issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "htlc issuer mismatch") }
+    h.conditions.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: h.conditions.expiration.sec_since_epoch + op.seconds_to_add }
+    db.htlc_objects.insert(h.id, h)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_htlc_refund(mut db: Database, _op: bitshares.protocol.HtlcRefundOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "virtual operation: htlc_refund")
+}
+
+pub fn apply_custom_authority_create(mut db: Database, op: bitshares.protocol.CustomAuthorityCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CustomAuthorityCreateOperation.validate(op)?
+    let _acct = db.require_account(op.account)?
+    let ca = CustomAuthorityObject {}
+    ca.id = db.next_id(1, bitshares.protocol.CUSTOM_AUTHORITY_OBJECT_TYPE)
+    ca.account = op.account
+    ca.enabled = op.enabled
+    ca.valid_from = op.valid_from
+    ca.valid_to = op.valid_to
+    ca.operation_type = op.operation_type
+    ca.auth = op.auth.clone()
+    let idx: u16 = 0
+    for r in op.restrictions {
+        ca.restrictions.push((idx, r.clone()))
+        idx += 1
+    }
+    ca.restriction_counter = idx
+    let ca_id = ca.id
+    db.custom_authorities.insert(ca.id, ca)
+    bitshares.protocol.OperationResult.ObjectId(ca_id)
+}
+
+pub fn apply_custom_authority_update(mut db: Database, op: bitshares.protocol.CustomAuthorityUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CustomAuthorityUpdateOperation.validate(op)?
+    let ca = match db.custom_authorities.lookup(op.authority_to_update) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "custom authority not found"),
+    }
+    if ca.account != op.account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "custom authority account mismatch") }
+    match op.new_enabled { .Some(v) => ca.enabled = v, .None => () }
+    match op.new_valid_from { .Some(v) => ca.valid_from = v, .None => () }
+    match op.new_valid_to { .Some(v) => ca.valid_to = v, .None => () }
+    match op.new_auth { .Some(v) => ca.auth = v.clone(), .None => () }
+    if op.restrictions_to_remove.len() > 0 {
+        let kept: Vec<(u16, bitshares.protocol.Restriction)> = []
+        for pair in ca.restrictions {
+            let removed = false
+            for rid in op.restrictions_to_remove { if rid == pair.0 { removed = true } }
+            if !removed { kept.push(pair.clone()) }
+        }
+        ca.restrictions = kept
+    }
+    for r in op.restrictions_to_add {
+        ca.restrictions.push((ca.restriction_counter, r.clone()))
+        ca.restriction_counter += 1
+    }
+    db.custom_authorities.insert(ca.id, ca)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_custom_authority_delete(mut db: Database, op: bitshares.protocol.CustomAuthorityDeleteOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CustomAuthorityDeleteOperation.validate(op)?
+    let ca = match db.custom_authorities.lookup(op.authority_to_delete) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "custom authority not found"),
+    }
+    if ca.account != op.account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "custom authority account mismatch") }
+    let _ = db.custom_authorities.remove(op.authority_to_delete)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_ticket_create(mut db: Database, op: bitshares.protocol.TicketCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.TicketCreateOperation.validate(op)?
+    let _acct = db.require_account(op.account)?
+    let _asset = db.require_asset(op.amount.asset_id)?
+    if db.get_balance(op.account, op.amount.asset_id).amount < op.amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for ticket")
+    }
+    let neg = bitshares.protocol.Asset.neg(op.amount)?
+    db.adjust_balance(op.account, neg)?
+    let t = TicketObject {}
+    t.id = db.next_id(1, bitshares.protocol.TICKET_OBJECT_TYPE)
+    t.account = op.account
+    t.target_type = op.target_type
+    t.amount = op.amount
+    t.current_type = op.target_type
+    t.status = TICKET_STATUS_CHARGING
+    let mult = TicketObject.value_multiplier(op.target_type, 2)
+    t.value = op.amount.amount * mult.to_i64()
+    let tid = t.id
+    db.tickets.insert(t.id, t)
+    bitshares.protocol.OperationResult.ObjectId(tid)
+}
+
+pub fn apply_ticket_update(mut db: Database, op: bitshares.protocol.TicketUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.TicketUpdateOperation.validate(op)?
+    let t = match db.tickets.lookup(op.ticket) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "ticket not found"),
+    }
+    if t.account != op.account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "ticket account mismatch") }
+    t.target_type = op.target_type
+    t.current_type = op.target_type
+    let mult = TicketObject.value_multiplier(op.target_type, 2)
+    t.value = t.amount.amount * mult.to_i64()
+    db.tickets.insert(t.id, t)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_liquidity_pool_create(mut db: Database, op: bitshares.protocol.LiquidityPoolCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.LiquidityPoolCreateOperation.validate(op)?
+    let _acct = db.require_account(op.account)?
+    let _a = db.require_asset(op.asset_a)?
+    let _b = db.require_asset(op.asset_b)?
+    let share_asset = db.require_asset(op.share_asset)?
+    let pool = LiquidityPoolObject {}
+    pool.id = db.next_id(1, bitshares.protocol.LIQUIDITY_POOL_OBJECT_TYPE)
+    pool.asset_a = op.asset_a
+    pool.asset_b = op.asset_b
+    pool.share_asset = op.share_asset
+    pool.taker_fee_percent = op.taker_fee_percent
+    pool.withdrawal_fee_percent = op.withdrawal_fee_percent
+    pool.update_virtual_value()
+    let pool_id = pool.id
+    db.liquidity_pools.insert(pool.id, pool)
+    // Mark share asset as belonging to the pool.
+    share_asset.for_liquidity_pool = .Some(pool_id)
+    db.assets.insert(share_asset.id, share_asset)
+    bitshares.protocol.OperationResult.ObjectId(pool_id)
+}
+
+pub fn apply_liquidity_pool_delete(mut db: Database, op: bitshares.protocol.LiquidityPoolDeleteOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.LiquidityPoolDeleteOperation.validate(op)?
+    let pool = match db.liquidity_pools.lookup(op.pool) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "liquidity pool not found"),
+    }
+    if pool.balance_a != 0 || pool.balance_b != 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "pool is not empty") }
+    let _ = db.liquidity_pools.remove(op.pool)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_liquidity_pool_update(mut db: Database, op: bitshares.protocol.LiquidityPoolUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.LiquidityPoolUpdateOperation.validate(op)?
+    let pool = match db.liquidity_pools.lookup(op.pool) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "liquidity pool not found"),
+    }
+    match op.taker_fee_percent { .Some(v) => pool.taker_fee_percent = v, .None => () }
+    match op.withdrawal_fee_percent { .Some(v) => pool.withdrawal_fee_percent = v, .None => () }
+    db.liquidity_pools.insert(pool.id, pool)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_liquidity_pool_deposit(mut db: Database, op: bitshares.protocol.LiquidityPoolDepositOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.LiquidityPoolDepositOperation.validate(op)?
+    let pool = match db.liquidity_pools.lookup(op.pool) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "liquidity pool not found"),
+    }
+    if op.amount_a.asset_id != pool.asset_a || op.amount_b.asset_id != pool.asset_b { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "deposit asset mismatch") }
+    if db.get_balance(op.account, pool.asset_a).amount < op.amount_a.amount
+        || db.get_balance(op.account, pool.asset_b).amount < op.amount_b.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for pool deposit")
+    }
+    let dyn = db.require_dynamic(pool.share_asset)?
+    let supply = dyn.current_supply
+    let share_amount: i64 = if supply == 0 || pool.balance_a == 0 {
+        op.amount_a.amount
+    } else {
+        let ratio = bitshares.protocol.mul_u128(op.amount_a.amount.to_u64(), supply.to_u64())
+        let (q, _) = bitshares.protocol.divmod_u128(ratio, pool.balance_a.to_u64())
+        q.lo.to_i64()
+    }
+    if share_amount <= 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "computed zero shares") }
+    let neg_a = bitshares.protocol.Asset.neg(op.amount_a)?
+    let neg_b = bitshares.protocol.Asset.neg(op.amount_b)?
+    db.adjust_balance(op.account, neg_a)?
+    db.adjust_balance(op.account, neg_b)?
+    pool.balance_a += op.amount_a.amount
+    pool.balance_b += op.amount_b.amount
+    pool.update_virtual_value()
+    let share_asset_id = pool.share_asset
+    db.liquidity_pools.insert(pool.id, pool)
+    let share_asset = db.require_asset(share_asset_id)?
+    add_supply(mut db, share_asset, share_amount)?
+    db.adjust_balance(op.account, bitshares.protocol.Asset.new(share_amount, share_asset_id))?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_liquidity_pool_withdraw(mut db: Database, op: bitshares.protocol.LiquidityPoolWithdrawOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.LiquidityPoolWithdrawOperation.validate(op)?
+    let pool = match db.liquidity_pools.lookup(op.pool) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "liquidity pool not found"),
+    }
+    if op.share_amount.asset_id != pool.share_asset { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "share asset mismatch") }
+    if db.get_balance(op.account, pool.share_asset).amount < op.share_amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient share balance")
+    }
+    let dyn = db.require_dynamic(pool.share_asset)?
+    if dyn.current_supply <= 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "zero share supply") }
+    let amt_a = bitshares.protocol.divmod_u128(bitshares.protocol.mul_u128(op.share_amount.amount.to_u64(), pool.balance_a.to_u64()), dyn.current_supply.to_u64())
+    let out_a = amt_a.0.lo.to_i64()
+    let amt_b = bitshares.protocol.divmod_u128(bitshares.protocol.mul_u128(op.share_amount.amount.to_u64(), pool.balance_b.to_u64()), dyn.current_supply.to_u64())
+    let out_b = amt_b.0.lo.to_i64()
+    let neg_shares = bitshares.protocol.Asset.neg(op.share_amount)?
+    db.adjust_balance(op.account, neg_shares)?
+    pool.balance_a -= out_a
+    pool.balance_b -= out_b
+    pool.update_virtual_value()
+    let share_asset_id = pool.share_asset
+    let asset_a_id = pool.asset_a
+    let asset_b_id = pool.asset_b
+    db.liquidity_pools.insert(pool.id, pool)
+    let share_asset = db.require_asset(share_asset_id)?
+    add_supply(mut db, share_asset, -op.share_amount.amount)?
+    db.adjust_balance(op.account, bitshares.protocol.Asset.new(out_a, asset_a_id))?
+    db.adjust_balance(op.account, bitshares.protocol.Asset.new(out_b, asset_b_id))?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_liquidity_pool_exchange(mut db: Database, op: bitshares.protocol.LiquidityPoolExchangeOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.LiquidityPoolExchangeOperation.validate(op)?
+    let pool = match db.liquidity_pools.lookup(op.pool) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "liquidity pool not found"),
+    }
+    let selling_a = op.amount_to_sell.asset_id == pool.asset_a
+    if !selling_a && op.amount_to_sell.asset_id != pool.asset_b { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "sell asset not in pool") }
+    let out_asset = if selling_a { pool.asset_b } else { pool.asset_a }
+    if op.min_to_receive.asset_id != out_asset { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "receive asset mismatch") }
+    if db.get_balance(op.account, op.amount_to_sell.asset_id).amount < op.amount_to_sell.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for pool exchange")
+    }
+    let reserve_in: u64 = if selling_a { pool.balance_a.to_u64() } else { pool.balance_b.to_u64() }
+    let reserve_out: u64 = if selling_a { pool.balance_b.to_u64() } else { pool.balance_a.to_u64() }
+    let fee_factor = (10000 - pool.taker_fee_percent.to_i64()).to_u64()
+    let after_fee = bitshares.protocol.mul_div_floor(op.amount_to_sell.amount.to_u64(), fee_factor, 10000)?
+    let numerator = bitshares.protocol.mul_u128(reserve_out, after_fee)
+    let denominator = reserve_in + after_fee
+    if denominator == 0 { fail ChainError.new(LIQUIDITY_POOL_EXCHANGE_UNFILLABLE_PRICE, "invalid pool state") }
+    let (q, _) = bitshares.protocol.divmod_u128(numerator, denominator)
+    let out_amount = q.lo.to_i64()
+    if out_amount < op.min_to_receive.amount {
+        fail ChainError.new(LIQUIDITY_POOL_EXCHANGE_UNFILLABLE_PRICE, "unfillable price")
+    }
+    let neg_sell = bitshares.protocol.Asset.neg(op.amount_to_sell)?
+    db.adjust_balance(op.account, neg_sell)?
+    db.adjust_balance(op.account, bitshares.protocol.Asset.new(out_amount, out_asset))?
+    if selling_a {
+        pool.balance_a += op.amount_to_sell.amount
+        pool.balance_b -= out_amount
+    } else {
+        pool.balance_b += op.amount_to_sell.amount
+        pool.balance_a -= out_amount
+    }
+    pool.update_virtual_value()
+    db.liquidity_pools.insert(pool.id, pool)
+    let result = bitshares.protocol.GenericExchangeResult {}
+    result.paid.push(op.amount_to_sell)
+    result.received.push(bitshares.protocol.Asset.new(out_amount, out_asset))
+    bitshares.protocol.OperationResult.ExchangeResult(result)
+}
+
+pub fn apply_samet_fund_create(mut db: Database, op: bitshares.protocol.SametFundCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.SametFundCreateOperation.validate(op)?
+    let _owner = db.require_account(op.owner_account)?
+    let _asset = db.require_asset(op.asset_type)?
+    if db.get_balance(op.owner_account, op.asset_type).amount < op.balance {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to create SameT fund")
+    }
+    db.adjust_balance(op.owner_account, bitshares.protocol.Asset.new(-op.balance, op.asset_type))?
+    let fund = SametFundObject {}
+    fund.id = db.next_id(1, bitshares.protocol.SAMET_FUND_OBJECT_TYPE)
+    fund.owner_account = op.owner_account
+    fund.asset_type = op.asset_type
+    fund.balance = op.balance
+    fund.fee_rate = op.fee_rate
+    fund.unpaid_amount = 0
+    let fund_id = fund.id
+    db.samet_funds.insert(fund.id, fund)
+    bitshares.protocol.OperationResult.ObjectId(fund_id)
+}
+
+pub fn apply_samet_fund_delete(mut db: Database, op: bitshares.protocol.SametFundDeleteOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.SametFundDeleteOperation.validate(op)?
+    let fund = match db.samet_funds.lookup(op.fund_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "samet fund not found"),
+    }
+    if fund.owner_account != op.owner_account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "samet fund owner mismatch") }
+    if fund.unpaid_amount != 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "samet fund has unpaid amount") }
+    db.adjust_balance(op.owner_account, bitshares.protocol.Asset.new(fund.balance, fund.asset_type))?
+    let _ = db.samet_funds.remove(op.fund_id)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_samet_fund_update(mut db: Database, op: bitshares.protocol.SametFundUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.SametFundUpdateOperation.validate(op)?
+    let fund = match db.samet_funds.lookup(op.fund_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "samet fund not found"),
+    }
+    if fund.owner_account != op.owner_account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "samet fund owner mismatch") }
+    match op.delta_amount {
+        .Some(delta) => {
+            if delta.amount > 0 {
+                if db.get_balance(op.owner_account, delta.asset_id).amount < delta.amount {
+                    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to add to fund")
+                }
+                db.adjust_balance(op.owner_account, bitshares.protocol.Asset.neg(delta)?)?
+                fund.balance += delta.amount
+            } else if delta.amount < 0 {
+                let out = -delta.amount
+                if out > fund.balance { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "cannot remove more than fund balance") }
+                fund.balance -= out
+                db.adjust_balance(op.owner_account, bitshares.protocol.Asset.new(out, delta.asset_id))?
+            }
+        },
+        .None => (),
+    }
+    match op.new_fee_rate { .Some(r) => fund.fee_rate = r, .None => () }
+    db.samet_funds.insert(fund.id, fund)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_samet_fund_borrow(mut db: Database, op: bitshares.protocol.SametFundBorrowOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.SametFundBorrowOperation.validate(op)?
+    let _borrower = db.require_account(op.borrower)?
+    let fund = match db.samet_funds.lookup(op.fund_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "samet fund not found"),
+    }
+    if op.borrow_amount.asset_id != fund.asset_type { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "borrow asset mismatch") }
+    if fund.balance < op.borrow_amount.amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fund balance insufficient") }
+    fund.balance -= op.borrow_amount.amount
+    fund.unpaid_amount += op.borrow_amount.amount
+    db.samet_funds.insert(fund.id, fund)
+    db.adjust_balance(op.borrower, op.borrow_amount)?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_samet_fund_repay(mut db: Database, op: bitshares.protocol.SametFundRepayOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.SametFundRepayOperation.validate(op)?
+    let _account = db.require_account(op.account)?
+    let fund = match db.samet_funds.lookup(op.fund_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "samet fund not found"),
+    }
+    if op.repay_amount.amount > fund.unpaid_amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "repay exceeds unpaid") }
+    let total = op.repay_amount.amount + op.fund_fee.amount
+    if db.get_balance(op.account, fund.asset_type).amount < total {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to repay")
+    }
+    db.adjust_balance(op.account, bitshares.protocol.Asset.new(-total, fund.asset_type))?
+    fund.unpaid_amount -= op.repay_amount.amount
+    fund.balance += op.repay_amount.amount
+    let owner_account = fund.owner_account
+    let asset_type = fund.asset_type
+    db.samet_funds.insert(fund.id, fund)
+    db.adjust_balance(owner_account, bitshares.protocol.Asset.new(op.fund_fee.amount, asset_type))?
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_credit_offer_create(mut db: Database, op: bitshares.protocol.CreditOfferCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CreditOfferCreateOperation.validate(op)?
+    let _owner = db.require_account(op.owner_account)?
+    let _asset = db.require_asset(op.asset_type)?
+    let offer = CreditOfferObject {}
+    offer.id = db.next_id(1, bitshares.protocol.CREDIT_OFFER_OBJECT_TYPE)
+    offer.owner_account = op.owner_account
+    offer.asset_type = op.asset_type
+    offer.total_balance = op.balance
+    offer.current_balance = op.balance
+    offer.fee_rate = op.fee_rate
+    offer.max_duration_seconds = op.max_duration_seconds
+    offer.min_deal_amount = op.min_deal_amount
+    offer.enabled = op.enabled
+    offer.auto_disable_time = op.auto_disable_time
+    offer.acceptable_collateral = op.acceptable_collateral.clone()
+    offer.acceptable_borrowers = op.acceptable_borrowers.clone()
+    let offer_id = offer.id
+    db.credit_offers.insert(offer.id, offer)
+    bitshares.protocol.OperationResult.ObjectId(offer_id)
+}
+
+pub fn apply_credit_offer_delete(mut db: Database, op: bitshares.protocol.CreditOfferDeleteOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CreditOfferDeleteOperation.validate(op)?
+    let offer = match db.credit_offers.lookup(op.offer_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit offer not found"),
+    }
+    if offer.owner_account != op.owner_account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit offer owner mismatch") }
+    let _ = db.credit_offers.remove(op.offer_id)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_credit_offer_update(mut db: Database, op: bitshares.protocol.CreditOfferUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CreditOfferUpdateOperation.validate(op)?
+    let offer = match db.credit_offers.lookup(op.offer_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit offer not found"),
+    }
+    if offer.owner_account != op.owner_account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit offer owner mismatch") }
+    match op.delta_amount {
+        .Some(delta) => {
+            let next_total = offer.total_balance + delta.amount
+            let next_current = offer.current_balance + delta.amount
+            if next_total < 0 || next_current < 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "invalid credit offer delta") }
+            offer.total_balance = next_total
+            offer.current_balance = next_current
+        },
+        .None => (),
+    }
+    match op.fee_rate { .Some(r) => offer.fee_rate = r, .None => () }
+    match op.max_duration_seconds { .Some(d) => offer.max_duration_seconds = d, .None => () }
+    match op.min_deal_amount { .Some(m) => offer.min_deal_amount = m, .None => () }
+    match op.enabled { .Some(e) => offer.enabled = e, .None => () }
+    match op.auto_disable_time { .Some(t) => offer.auto_disable_time = t, .None => () }
+    match op.acceptable_collateral { .Some(c) => offer.acceptable_collateral = c.clone(), .None => () }
+    match op.acceptable_borrowers { .Some(b) => offer.acceptable_borrowers = b.clone(), .None => () }
+    db.credit_offers.insert(offer.id, offer)
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_credit_offer_accept(mut db: Database, op: bitshares.protocol.CreditOfferAcceptOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CreditOfferAcceptOperation.validate(op)?
+    let _borrower = db.require_account(op.borrower)?
+    let offer = match db.credit_offers.lookup(op.offer_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit offer not found"),
+    }
+    if !offer.enabled { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit offer disabled") }
+    if op.borrow_amount.asset_id != offer.asset_type { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "borrow asset mismatch") }
+    if op.borrow_amount.amount > offer.current_balance { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "borrow exceeds offer balance") }
+    if op.borrow_amount.amount < offer.min_deal_amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "borrow below min deal amount") }
+    if op.max_fee_rate < offer.fee_rate { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee rate above borrower maximum") }
+    if db.get_balance(offer.owner_account, offer.asset_type).amount < op.borrow_amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "offer owner insufficient balance")
+    }
+    if db.get_balance(op.borrower, op.collateral.asset_id).amount < op.collateral.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "borrower insufficient collateral")
+    }
+    let neg_borrow = bitshares.protocol.Asset.neg(op.borrow_amount)?
+    let neg_coll = bitshares.protocol.Asset.neg(op.collateral)?
+    db.adjust_balance(offer.owner_account, neg_borrow)?
+    db.adjust_balance(op.borrower, op.borrow_amount)?
+    db.adjust_balance(op.borrower, neg_coll)?
+    db.adjust_balance(offer.owner_account, op.collateral)?
+    offer.current_balance -= op.borrow_amount.amount
+    db.credit_offers.insert(offer.id, offer.clone())
+    let deal = CreditDealObject {}
+    deal.id = db.next_id(1, bitshares.protocol.CREDIT_DEAL_OBJECT_TYPE)
+    deal.borrower = op.borrower
+    deal.offer_id = offer.id
+    deal.offer_owner = offer.owner_account
+    deal.debt_asset = offer.asset_type
+    deal.debt_amount = op.borrow_amount.amount
+    deal.collateral_asset = op.collateral.asset_id
+    deal.collateral_amount = op.collateral.amount
+    deal.fee_rate = offer.fee_rate
+    deal.latest_repay_time = bitshares.protocol.TimePointSec { sec_since_epoch: db.head_block_time().sec_since_epoch + offer.max_duration_seconds }
+    deal.auto_repay = match op.auto_repay { .Some(a) => a, .None => 0 }
+    let deal_id = deal.id
+    db.credit_deals.insert(deal.id, deal)
+    bitshares.protocol.OperationResult.ObjectId(deal_id)
+}
+
+pub fn apply_credit_deal_repay(mut db: Database, op: bitshares.protocol.CreditDealRepayOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CreditDealRepayOperation.validate(op)?
+    let _acct = db.require_account(op.account)?
+    let deal = match db.credit_deals.lookup(op.deal_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit deal not found"),
+    }
+    if deal.borrower != op.account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit deal borrower mismatch") }
+    if op.repay_amount.amount > deal.debt_amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "repay exceeds debt") }
+    let total = op.repay_amount.amount + op.credit_fee.amount
+    if db.get_balance(op.account, deal.debt_asset).amount < total {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to repay credit deal")
+    }
+    db.adjust_balance(op.account, bitshares.protocol.Asset.new(-total, deal.debt_asset))?
+    db.adjust_balance(deal.offer_owner, bitshares.protocol.Asset.new(total, deal.debt_asset))?
+    let offer = db.credit_offers.lookup(deal.offer_id) ?? CreditOfferObject {}
+    offer.current_balance += op.repay_amount.amount
+    db.credit_offers.insert(offer.id, offer)
+    let paid_portion = op.repay_amount.amount
+    if paid_portion >= deal.debt_amount {
+        // Return collateral to borrower and delete deal.
+        db.adjust_balance(deal.borrower, bitshares.protocol.Asset.new(deal.collateral_amount, deal.collateral_asset))?
+        let _ = db.credit_deals.remove(deal.id)
+    } else {
+        let ratio_num = paid_portion.to_u64()
+        let ratio_den = deal.debt_amount.to_u64()
+        let coll_return = bitshares.protocol.mul_div_floor(deal.collateral_amount.to_u64(), ratio_num, ratio_den) ?? 0
+        deal.debt_amount -= paid_portion
+        deal.collateral_amount -= coll_return.to_i64()
+        let borrower = deal.borrower
+        let collateral_asset = deal.collateral_asset
+        db.credit_deals.insert(deal.id, deal)
+        db.adjust_balance(borrower, bitshares.protocol.Asset.new(coll_return.to_i64(), collateral_asset))?
+    }
+    bitshares.protocol.OperationResult.VoidResult
+}
+
+pub fn apply_credit_deal_expired(mut db: Database, _op: bitshares.protocol.CreditDealExpiredOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "virtual operation: credit_deal_expired")
+}
+
+pub fn apply_credit_deal_update(mut db: Database, op: bitshares.protocol.CreditDealUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.CreditDealUpdateOperation.validate(op)?
+    let deal = match db.credit_deals.lookup(op.deal_id) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit deal not found"),
+    }
+    if deal.borrower != op.account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "credit deal borrower mismatch") }
+    deal.auto_repay = op.auto_repay
+    db.credit_deals.insert(deal.id, deal)
+    bitshares.protocol.OperationResult.VoidResult
+}

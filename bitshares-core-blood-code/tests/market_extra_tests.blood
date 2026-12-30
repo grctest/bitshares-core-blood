@@ -1,0 +1,102 @@
+namespace tests.market_extra
+
+fn make_order(idnum: u64, seller_num: u64, base_amt: i64, base_id_num: u64, quote_amt: i64, quote_id_num: u64) -> bitshares.chain.LimitOrderObject {
+    let o = bitshares.chain.LimitOrderObject {}
+    o.id = bitshares.protocol.ObjectId { number: idnum }
+    o.seller = bitshares.protocol.ObjectId { number: seller_num }
+    o.for_sale = base_amt
+    o.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(base_amt, bitshares.protocol.ObjectId { number: base_id_num }),
+        quote: bitshares.protocol.Asset.new(quote_amt, bitshares.protocol.ObjectId { number: quote_id_num }),
+    }
+    o
+}
+
+test "limit order crossing and best price helpers" {
+    let db = bitshares.chain.Database.new()
+    let ask = make_order(1, 10, 1, 100, 2, 200)   // sells 1 of asset100 for 2 of asset200
+    let bid = make_order(2, 11, 4, 200, 1, 100)   // sells 4 of asset200 for 1 of asset100
+    assert bitshares.chain.limit_orders_cross(ask, bid)
+    let non_cross = make_order(3, 12, 1, 200, 1, 100)
+    assert !bitshares.chain.limit_orders_cross(ask, non_cross)
+    let higher_ask = make_order(4, 13, 1, 100, 4, 200)
+    db.limit_orders.insert(ask.id, ask.clone())
+    db.limit_orders.insert(higher_ask.id, higher_ask)
+    db.limit_orders.insert(bid.id, bid.clone())
+    let best = db.best_ask(bitshares.protocol.ObjectId { number: 100 }, bitshares.protocol.ObjectId { number: 200 })
+    match best {
+        .Some(o) => assert o.id.number == 1,
+        .None => assert false,
+    }
+    let crossing = db.find_crossing_orders(ask)
+    assert crossing.len() == 1
+}
+
+test "block generation advances head state" {
+    let db = bitshares.chain.Database.new()
+    let block = db.generate_block(bitshares.protocol.ObjectId { number: 10 }, [])?
+    assert db.head_block_num() == 1
+    assert db.head_block_time().sec_since_epoch == 5
+    assert block.header.header.timestamp.sec_since_epoch == 5
+    assert db.dynamic_global_property.current_witness.number == 10
+    let txs: Vec<bitshares.protocol.ProcessedTransaction> = []
+    let block2 = db.generate_block(bitshares.protocol.ObjectId { number: 10 }, txs)?
+    assert db.head_block_num() == 2
+    assert block2.header.header.timestamp.sec_since_epoch == 10
+}
+
+test "maintenance clears expired orders and applies pending parameters" {
+    let db = bitshares.chain.Database.new()
+    let order = make_order(1, 10, 100, 100, 200, 200)
+    order.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 100 }
+    db.limit_orders.insert(order.id, order)
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 90000 }
+    let new_params = bitshares.protocol.ChainParameters {}
+    new_params.block_interval = 10
+    db.global_property.pending_parameters = .Some(new_params)
+    assert db.maintenance_due()
+    db.process_maintenance()
+    assert db.limit_orders.len() == 0
+    assert db.global_property.parameters.block_interval == 10
+    assert db.global_property.pending_parameters is .None
+    assert db.dynamic_global_property.next_maintenance_time.sec_since_epoch == 90000 + 86400
+}
+
+test "wallet market and memo helpers" {
+    let db = bitshares.chain.Database.new()
+    db.apply_operation(.AssetCreate(bitshares.protocol.AssetCreateOperation {
+        issuer: bitshares.protocol.account_id(0),
+        symbol: "USD".clone(),
+        precision: 5,
+        common_options: bitshares.protocol.AssetOptions {
+            max_supply: 1_000_000_000,
+            core_exchange_rate: bitshares.protocol.Price {
+                base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+                quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+            },
+        },
+    }))?
+    let api = bitshares.wallet.WalletApi.new(db)
+    let usd_id = api.get_asset_id("USD")
+    let order = make_order(1, bitshares.protocol.account_id(0).number, 100, bitshares.protocol.asset_id(0).number, 200, usd_id.number)
+    api.impl.db.limit_orders.insert(order.id, order)
+    let orders = api.get_account_limit_orders("committee-account", "BTS", "USD", 10, .None, .None)
+    assert orders.len() == 1
+    assert api.get_market_history_buckets().contains(300)
+    assert api.get_market_history("BTS", "USD", 300, bitshares.protocol.TimePointSec {}, bitshares.protocol.TimePointSec {}).len() == 0
+    let memo = api.sign_memo("committee-account", "committee-account", "hello memo")
+    assert api.read_memo(memo) == "hello memo"
+    let sm = api.sign_message("committee-account", "signed text")
+    assert sm.signature is .Some(_)
+    assert api.verify_message("signed text", "committee-account", 0, "0", sm.signature ?? bitshares.protocol.Signature {})
+    assert api.get_prototype("transfer").tag() == 0
+}
+
+test "database management helpers" {
+    let db = bitshares.chain.Database.new()
+    assert db.database_version() == "20230906"
+    assert (db.object_counts().lookup_str("accounts") ?? 0) == 6
+    assert db.is_known_object(bitshares.protocol.account_id(0))
+    assert !db.is_known_object(bitshares.protocol.ObjectId { number: 999999 })
+    assert bitshares.chain.validate_block_header(db, bitshares.protocol.SignedBlock {})
+}

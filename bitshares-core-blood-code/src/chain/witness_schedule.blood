@@ -1,0 +1,149 @@
+// Ported from graphene/chain/db_witness_schedule.cpp
+namespace bitshares.chain
+
+pub fn Database.get_scheduled_witness(
+    db: Database,
+    slot_num: u32
+) -> Option<bitshares.protocol.ObjectId> {
+    let wso = db.witness_schedule.clone()
+    let n = wso.current_shuffled_witnesses.len()
+    if n == 0 { return .None }
+    let current_aslot = db.dynamic_global_property.current_aslot
+        .wrapping_add(slot_num.to_u64())
+    let idx = current_aslot % n
+    .Some(wso.current_shuffled_witnesses[idx])
+}
+
+pub fn Database.get_slot_time(
+    db: Database,
+    slot_num_in: u32
+) -> bitshares.protocol.TimePointSec {
+    if slot_num_in == 0 { return bitshares.protocol.TimePointSec {} }
+    let slot_num = slot_num_in
+    let interval = db.block_interval().to_u64()
+    if interval == 0 { return bitshares.protocol.TimePointSec {} }
+    if db.head_block_num() == 0 {
+        let genesis_time = db.dynamic_global_property.time.sec_since_epoch.to_u64()
+        let t = genesis_time.wrapping_add(slot_num.to_u64().wrapping_mul(interval))
+        return bitshares.protocol.TimePointSec { sec_since_epoch: t.to_u32() }
+    }
+    let head_time = db.head_block_time().sec_since_epoch.to_u64()
+    let head_block_abs_slot = head_time / interval
+    let head_slot_time = head_block_abs_slot.wrapping_mul(interval)
+    let gpo = db.global_property
+    let extra_slots = if (db.dynamic_global_property.dynamic_flags & DYNAMIC_FLAG_MAINTENANCE) != 0 {
+        gpo.parameters.maintenance_skip_slots.to_u64()
+    } else { 0 }
+    let total_slot = slot_num.to_u64().wrapping_add(extra_slots)
+    let t = head_slot_time.wrapping_add(total_slot.wrapping_mul(interval))
+    bitshares.protocol.TimePointSec { sec_since_epoch: t.to_u32() }
+}
+
+pub fn Database.get_slot_at_time(
+    db: Database,
+    when: bitshares.protocol.TimePointSec
+) -> u32 {
+    let interval = db.block_interval().to_u64()
+    if interval == 0 { return 0 }
+    let first_slot_time = db.get_slot_time(1).sec_since_epoch
+    if when.sec_since_epoch < first_slot_time { return 0 }
+    let diff = when.sec_since_epoch - first_slot_time
+    (diff.to_u64() / interval).to_u32() + 1
+}
+
+pub fn Database.update_witness_missed_blocks(
+    mut db: Database,
+    b: bitshares.protocol.SignedBlock
+) -> u32 fails { ChainError } {
+    let slot = db.get_slot_at_time(b.header.header.timestamp)
+    if slot == 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Trying to push double-produced block onto current block?!")
+    }
+    let missed_blocks = slot - 1
+    let shuffled_len = db.witness_schedule.current_shuffled_witnesses.len()
+    if missed_blocks.to_u64() < shuffled_len {
+        let i: u32 = 0
+        while i < missed_blocks {
+            match db.get_scheduled_witness(i + 1) {
+                .Some(wit_id) => {
+                    match db.witnesses.lookup(wit_id) {
+                        .Some(w) => {
+                            w.total_missed += 1
+                            db.witnesses.insert(wit_id, w)
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            i += 1
+        }
+    }
+    missed_blocks
+}
+
+fn popcount_u64(v: u64) -> u64 {
+    let x = v
+    let count: u64 = 0
+    while x != 0 {
+        count += x & 1
+        x >>= 1
+    }
+    count
+}
+
+pub fn Database.witness_participation_rate(db: Database) -> u64 {
+    let dpo = db.dynamic_global_property
+    let bits = popcount_u64(dpo.recent_slots_filled_hi) + popcount_u64(dpo.recent_slots_filled_lo)
+    bitshares.protocol.GRAPHENE_100_PERCENT.wrapping_mul(bits) / 128
+}
+
+pub fn Database.update_witness_schedule(mut db: Database) {
+    let active_count = db.global_property.active_witnesses.len()
+    if active_count == 0 { return }
+    if db.head_block_num().to_u64() % active_count != 0 { return }
+
+    let shuffled = db.global_property.active_witnesses.clone()
+    let now_hi = db.head_block_time().sec_since_epoch.to_u64() << 32
+    let i: u64 = 0
+    while i < shuffled.len() {
+        let k0 = now_hi.wrapping_add(i.wrapping_mul(2685821657736338717))
+        let k = k0
+        k ^= k >> 12
+        k ^= k << 25
+        k ^= k >> 27
+        k = k.wrapping_mul(2685821657736338717)
+        let jmax = shuffled.len() - i
+        if jmax > 0 {
+            let j = i + (k % jmax)
+            let tmp = shuffled[i]
+            shuffled[i] = shuffled[j]
+            shuffled[j] = tmp
+        }
+        i += 1
+    }
+    let wso = db.witness_schedule.clone()
+    wso.current_shuffled_witnesses = shuffled
+    db.witness_schedule = wso
+}
+
+test "witness slot time and schedule" {
+    let db = Database.new()
+    db.global_property.active_witnesses = [
+        bitshares.protocol.ObjectId { number: 100 },
+        bitshares.protocol.ObjectId { number: 101 },
+        bitshares.protocol.ObjectId { number: 102 },
+    ]
+    for w in db.global_property.active_witnesses {
+        db.witnesses.insert(w, WitnessObject { id: w, witness_account: w })
+    }
+    db.update_witness_schedule()
+    assert db.witness_schedule.current_shuffled_witnesses.len() == 3
+    assert db.get_scheduled_witness(0) is .Some(_)
+    assert db.get_scheduled_witness(3) is .Some(_)
+    // Slot 1 is one block interval after genesis.
+    let t1 = db.get_slot_time(1)
+    assert t1.sec_since_epoch == bitshares.protocol.GRAPHENE_DEFAULT_BLOCK_INTERVAL.to_u32()
+    assert db.get_slot_at_time(t1) == 1
+    assert db.witness_participation_rate() == 0
+}

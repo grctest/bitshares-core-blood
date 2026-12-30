@@ -1,0 +1,34 @@
+// Ported from graphene/wallet/api_documentation.hpp and api_documentation_standin.cpp
+namespace bitshares.wallet
+
+pub struct ApiDocumentation {
+    pub methods: Map<str, str> = Map.new()
+}
+
+pub fn ApiDocumentation.new() -> ApiDocumentation {
+    let doc = ApiDocumentation {}
+    let names = [
+        "transfer", "transfer2", "issue_asset", "create_asset", "update_asset",
+        "register_account", "upgrade_account", "create_account_with_brain_key",
+        "vote_for_witness", "vote_for_committee_member", "approve_proposal",
+        "sign_transaction", "broadcast_transaction", "begin_builder_transaction",
+        "add_operation_to_builder_transaction", "sign_builder_transaction",
+        "get_account", "get_asset", "list_accounts", "list_assets",
+        "list_account_balances", "get_account_history", "get_full_account",
+        "get_order_book", "get_limit_orders", "get_call_orders", "get_settle_orders",
+        "get_global_properties", "get_dynamic_global_properties", "get_chain_properties",
+        "withdraw_vesting", "update_worker_votes", "set_voting_proxy",
+        "create_proposal", "propose_builder_transaction", "htlc_create", "htlc_redeem",
+        "htlc_extend", "sell_asset", "borrow_asset", "settle_asset", "global_settle_asset",
+        "bid_collateral", "whitelist_account", "reserve_asset", "claim_asset_fee_pool",
+        "fund_asset_fee_pool", "publish_asset_feed", "update_bitasset",
+    ]
+    for n in names {
+        doc.methods.insert(n.clone(), "Wallet API method ${n}.")
+    }
+    doc
+}
+
+pub fn ApiDocumentation.get_method_description(doc: ApiDocumentation, method: str) -> str {
+    doc.methods.lookup_str(method) ?? ""
+}

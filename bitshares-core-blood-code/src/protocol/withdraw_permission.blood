@@ -1,0 +1,66 @@
+// Ported from graphene/protocol/withdraw_permission.hpp
+namespace bitshares.protocol
+
+pub struct WithdrawPermissionCreateOperation {
+    pub fee: Asset = Asset {}
+    pub withdraw_from_account: ObjectId = ObjectId { number: 0 }
+    pub authorized_account: ObjectId = ObjectId { number: 0 }
+    pub withdrawal_limit: Asset = Asset {}
+    pub withdrawal_period_sec: u32 = 0
+    pub periods_until_expiration: u32 = 0
+    pub period_start_time: TimePointSec = TimePointSec {}
+}
+pub fn WithdrawPermissionCreateOperation.fee_payer(op: WithdrawPermissionCreateOperation) -> ObjectId { op.withdraw_from_account }
+pub fn WithdrawPermissionCreateOperation.validate(op: WithdrawPermissionCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.withdrawal_limit.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "limit must be positive") }
+    if op.withdrawal_period_sec == 0 { fail AssertionFailed.new(ERR_VALIDATION, "period must be positive") }
+    if op.periods_until_expiration == 0 { fail AssertionFailed.new(ERR_VALIDATION, "periods must be positive") }
+    if op.withdraw_from_account == op.authorized_account { fail AssertionFailed.new(ERR_VALIDATION, "accounts must differ") }
+}
+
+pub struct WithdrawPermissionUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub withdraw_from_account: ObjectId = ObjectId { number: 0 }
+    pub authorized_account: ObjectId = ObjectId { number: 0 }
+    pub permission_to_update: ObjectId = ObjectId { number: 100 }
+    pub withdrawal_limit: Asset = Asset {}
+    pub withdrawal_period_sec: u32 = 0
+    pub period_start_time: TimePointSec = TimePointSec {}
+    pub periods_until_expiration: u32 = 0
+}
+pub fn WithdrawPermissionUpdateOperation.fee_payer(op: WithdrawPermissionUpdateOperation) -> ObjectId { op.withdraw_from_account }
+pub fn WithdrawPermissionUpdateOperation.validate(op: WithdrawPermissionUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.withdrawal_limit.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "limit must be positive") }
+    if op.withdrawal_period_sec == 0 { fail AssertionFailed.new(ERR_VALIDATION, "period must be positive") }
+}
+
+pub struct WithdrawPermissionClaimOperation {
+    pub fee: Asset = Asset {}
+    pub withdraw_permission: ObjectId = ObjectId { number: 0 }
+    pub withdraw_from_account: ObjectId = ObjectId { number: 0 }
+    pub withdraw_to_account: ObjectId = ObjectId { number: 0 }
+    pub amount_to_withdraw: Asset = Asset {}
+    pub memo: Option<MemoData> = .None
+}
+pub fn WithdrawPermissionClaimOperation.fee_payer(op: WithdrawPermissionClaimOperation) -> ObjectId { op.withdraw_to_account }
+pub fn WithdrawPermissionClaimOperation.calculate_fee(op: WithdrawPermissionClaimOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    let memo_len: u64 = match op.memo { .Some(m) => m.message.len(), .None => 0 }
+    fee + calculate_data_fee(memo_len, price_per_kbyte.to_u64())
+}
+pub fn WithdrawPermissionClaimOperation.validate(op: WithdrawPermissionClaimOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.amount_to_withdraw.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+}
+
+pub struct WithdrawPermissionDeleteOperation {
+    pub fee: Asset = Asset {}
+    pub withdraw_from_account: ObjectId = ObjectId { number: 0 }
+    pub authorized_account: ObjectId = ObjectId { number: 0 }
+    pub withdrawal_permission: ObjectId = ObjectId { number: 0 }
+}
+pub fn WithdrawPermissionDeleteOperation.fee_payer(op: WithdrawPermissionDeleteOperation) -> ObjectId { op.withdraw_from_account }
+pub fn WithdrawPermissionDeleteOperation.validate(op: WithdrawPermissionDeleteOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}

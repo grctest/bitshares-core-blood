@@ -1,0 +1,43 @@
+// Ported from plugins/market_history
+namespace bitshares.market_history
+
+pub struct MarketTickerObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub base: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub quote: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub latest: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub lowest_ask: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub highest_bid: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub base_volume: i64 = 0
+    pub quote_volume: i64 = 0
+}
+
+pub struct BucketObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub open: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub high: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub low: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub close: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub base_volume: i64 = 0
+    pub quote_volume: i64 = 0
+    pub seconds: u32 = 0
+    pub key: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub struct OrderHistoryObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub key_base: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub key_quote: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub order_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub sequence: i64 = 0
+    pub time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub op: bitshares.protocol.FillOrderOperation = bitshares.protocol.FillOrderOperation {}
+}
+
+pub struct LiquidityPoolTickerObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub pool: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub latest: bitshares.protocol.Price = bitshares.protocol.Price {}
+    pub base_volume: i64 = 0
+    pub quote_volume: i64 = 0
+}

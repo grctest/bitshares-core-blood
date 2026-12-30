@@ -1,0 +1,33 @@
+// Ported from graphene/chain/db_management.cpp and db_debug.cpp helpers
+namespace bitshares.chain
+
+pub fn Database.database_version(db: Database) -> str {
+    let _ = db
+    GRAPHENE_CURRENT_DB_VERSION.clone()
+}
+
+pub fn Database.object_counts(db: Database) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    m.insert("accounts", db.accounts.len())
+    m.insert("account_stats", db.account_stats.len())
+    m.insert("assets", db.assets.len())
+    m.insert("limit_orders", db.limit_orders.len())
+    m.insert("call_orders", db.call_orders.len())
+    m.insert("proposals", db.proposals.len())
+    m.insert("vesting_balances", db.vesting_balances.len())
+    m.insert("htlcs", db.htlc_objects.len())
+    m.insert("liquidity_pools", db.liquidity_pools.len())
+    m.insert("tickets", db.tickets.len())
+    m
+}
+
+pub fn Database.is_known_object(db: Database, id: bitshares.protocol.ObjectId) -> bool {
+    match db.accounts.lookup(id) { .Some(_) => return true, .None => () }
+    match db.assets.lookup(id) { .Some(_) => return true, .None => () }
+    match db.limit_orders.lookup(id) { .Some(_) => return true, .None => () }
+    match db.call_orders.lookup(id) { .Some(_) => return true, .None => () }
+    match db.proposals.lookup(id) { .Some(_) => return true, .None => () }
+    match db.vesting_balances.lookup(id) { .Some(_) => return true, .None => () }
+    match db.htlc_objects.lookup(id) { .Some(_) => return true, .None => () }
+    false
+}

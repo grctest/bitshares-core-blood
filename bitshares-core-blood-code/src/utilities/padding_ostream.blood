@@ -1,0 +1,25 @@
+// Ported from utilities/padding_ostream.hpp
+namespace bitshares.utilities
+
+pub struct PaddingOStream {
+    pub block_size: u64 = 16
+    pub padding_char: u8 = ' '
+    pub bytes_out: u64 = 0
+    pub buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn PaddingOStream.write_some(mut p: PaddingOStream, data: [u8]) -> u64 {
+    p.buffer.push_bytes(data)
+    p.bytes_out += data.len()
+    p.bytes_out %= p.block_size
+    data.len()
+}
+
+pub fn PaddingOStream.flush(mut p: PaddingOStream) -> Vec<u8> {
+    while p.bytes_out % p.block_size != 0 {
+        p.buffer.push_byte(p.padding_char)
+        p.bytes_out += 1
+    }
+    let out = p.buffer.view_of().to_vec()
+    out
+}

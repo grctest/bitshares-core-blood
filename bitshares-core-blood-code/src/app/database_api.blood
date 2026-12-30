@@ -1,0 +1,282 @@
+// Ported from graphene/app/database_api.hpp and database_api.cpp
+namespace bitshares.app
+
+pub struct DatabaseApi {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+    pub app_options: ApplicationOptions = ApplicationOptions {}
+    pub auto_subscription: bool = true
+}
+
+pub fn DatabaseApi.new(db: bitshares.chain.Database) -> DatabaseApi {
+    DatabaseApi { db: db.clone() }
+}
+
+pub fn DatabaseApi.set_auto_subscription(mut api: DatabaseApi, enable: bool) { api.auto_subscription = enable }
+pub fn DatabaseApi.cancel_all_subscriptions(api: DatabaseApi) -> () { let _ = api }
+
+pub fn DatabaseApi.get_chain_properties(api: DatabaseApi) -> bitshares.chain.ChainPropertyObject {
+    api.db.chain_property.clone()
+}
+
+pub fn DatabaseApi.get_global_properties(api: DatabaseApi) -> bitshares.chain.GlobalPropertyObject {
+    api.db.global_property.clone()
+}
+
+pub fn DatabaseApi.get_dynamic_global_properties(api: DatabaseApi) -> bitshares.chain.DynamicGlobalPropertyObject {
+    api.db.dynamic_global_property.clone()
+}
+
+pub fn DatabaseApi.get_chain_id(api: DatabaseApi) -> bitshares.protocol.Sha256 {
+    api.db.chain_property.chain_id
+}
+
+pub fn DatabaseApi.get_config(api: DatabaseApi) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("GRAPHENE_SYMBOL", bitshares.protocol.GRAPHENE_SYMBOL.clone())
+    m.insert("GRAPHENE_ADDRESS_PREFIX", bitshares.protocol.GRAPHENE_ADDRESS_PREFIX.clone())
+    m.insert("GRAPHENE_MAX_SHARE_SUPPLY", "${bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY}")
+    m.insert("GRAPHENE_100_PERCENT", "${bitshares.protocol.GRAPHENE_100_PERCENT}")
+    m.insert("GRAPHENE_BLOCKCHAIN_PRECISION", "${bitshares.protocol.GRAPHENE_BLOCKCHAIN_PRECISION}")
+    m.insert("GRAPHENE_DEFAULT_BLOCK_INTERVAL", "${bitshares.protocol.GRAPHENE_DEFAULT_BLOCK_INTERVAL}")
+    m
+}
+
+pub fn DatabaseApi.get_next_object_id(api: DatabaseApi, space_id: u8, type_id: u8, with_pending_transactions: bool) -> bitshares.protocol.ObjectId {
+    let _ = with_pending_transactions
+    if space_id == 1 {
+        let n = api.db.next_protocol.lookup(type_id) ?? 0
+        bitshares.protocol.ObjectId { number: (1u64 << 56) | (type_id.to_u64() << 48) | n }
+    } else {
+        let n = api.db.next_impl.lookup(type_id) ?? 0
+        bitshares.protocol.ObjectId { number: (2u64 << 56) | (type_id.to_u64() << 48) | n }
+    }
+}
+
+pub fn DatabaseApi.get_account_id_from_string(api: DatabaseApi, name_or_id: str) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError } {
+    // Try object id first.
+    let parsed = try { bitshares.protocol.ObjectId.parse(name_or_id)? } catch {
+        std.Overflow { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.Malformed { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.NotFound { .. } => bitshares.protocol.ObjectId { number: 0 },
+    }
+    if !parsed.is_null() { return parsed }
+    match bitshares.chain.account_by_name(api.db, name_or_id) {
+        .Some(a) => a.id,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.DATABASE_QUERY_EXCEPTION, "account not found: ${name_or_id}"),
+    }
+}
+
+pub fn DatabaseApi.get_accounts(api: DatabaseApi, names_or_ids: Vec<str>) -> Vec<Option<bitshares.chain.AccountObject>> {
+    let out: Vec<Option<bitshares.chain.AccountObject>> = []
+    for n in names_or_ids {
+        let id = try { api.get_account_id_from_string(n)? } catch { bitshares.chain.ChainError { .. } => bitshares.protocol.ObjectId { number: 0 } }
+        if id.is_null() {
+            out.push(.None)
+        } else {
+            out.push(api.db.accounts.lookup(id))
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_full_accounts(api: DatabaseApi, names_or_ids: Vec<str>) -> Map<str, FullAccount> {
+    let result: Map<str, FullAccount> = Map.new()
+    for n in names_or_ids {
+        let id = try { api.get_account_id_from_string(n)? } catch { bitshares.chain.ChainError { .. } => bitshares.protocol.ObjectId { number: 0 } }
+        if !id.is_null() {
+            if api.db.accounts.lookup(id) is .Some(acct) {
+                let fa = FullAccount {}
+                fa.account = acct.clone()
+                fa.statistics = api.db.account_stats.lookup(acct.statistics) ?? bitshares.chain.AccountStatisticsObject {}
+                let ref_id = acct.registrar
+                match api.db.accounts.lookup(ref_id) { .Some(r) => fa.registrar_name = r.name.clone(), .None => () }
+                if acct.referrer != ref_id {
+                    match api.db.accounts.lookup(acct.referrer) { .Some(r) => fa.referrer_name = r.name.clone(), .None => () }
+                }
+                let ids = api.db.account_balances.keys()
+                for bid in ids {
+                    let b = api.db.account_balances.lookup(bid) ?? bitshares.chain.AccountBalanceObject {}
+                    if b.owner == id { fa.balances.push(b) }
+                }
+                let vids = api.db.vesting_balances.keys()
+                for vid in vids {
+                    let v = api.db.vesting_balances.lookup(vid) ?? bitshares.chain.VestingBalanceObject {}
+                    if v.owner == id { fa.vesting_balances.push(v) }
+                }
+                let aids = api.db.assets.keys()
+                for aid in aids {
+                    let a = api.db.assets.lookup(aid) ?? bitshares.chain.AssetObject {}
+                    if a.issuer == id { fa.assets.push(aid) }
+                }
+                result.insert(n.clone(), fa)
+            }
+        }
+    }
+    result
+}
+
+pub fn DatabaseApi.get_account_count(api: DatabaseApi) -> u64 { api.db.accounts.len() }
+pub fn DatabaseApi.get_asset_count(api: DatabaseApi) -> u64 { api.db.assets.len() }
+
+pub fn DatabaseApi.list_accounts(api: DatabaseApi, lowerbound: str, limit: u32) -> Vec<bitshares.chain.AccountObject> {
+    let all: Vec<bitshares.chain.AccountObject> = []
+    let ids = api.db.accounts.keys()
+    for id in ids { all.push(api.db.accounts.lookup(id) ?? bitshares.chain.AccountObject {}) }
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    let out: Vec<bitshares.chain.AccountObject> = []
+    let count: u32 = 0
+    for a in all {
+        if count >= limit { break }
+        if a.name > lowerbound { out.push(a.clone()); count += 1 }
+    }
+    out
+}
+
+pub fn DatabaseApi.list_assets(api: DatabaseApi, lowerbound: str, limit: u32) -> Vec<ExtendedAssetObject> {
+    let all: Vec<bitshares.chain.AssetObject> = []
+    let ids = api.db.assets.keys()
+    for id in ids { all.push(api.db.assets.lookup(id) ?? bitshares.chain.AssetObject {}) }
+    all.sort_by { a, b => a.symbol.cmp(b.symbol) }
+    let out: Vec<ExtendedAssetObject> = []
+    let count: u32 = 0
+    for a in all {
+        if count >= limit { break }
+        if a.symbol > lowerbound {
+            out.push(ExtendedAssetObject { asset: a.clone() })
+            count += 1
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_assets(api: DatabaseApi, ids_in: Vec<str>) -> Vec<Option<ExtendedAssetObject>> {
+    let out: Vec<Option<ExtendedAssetObject>> = []
+    for s in ids_in {
+        let found = try {
+            let id = bitshares.protocol.ObjectId.parse(s)?
+            api.db.assets.lookup(id)
+        } catch {
+            std.Overflow { .. } => bitshares.chain.asset_by_symbol(api.db, s),
+            std.Malformed { .. } => bitshares.chain.asset_by_symbol(api.db, s),
+            std.NotFound { .. } => bitshares.chain.asset_by_symbol(api.db, s),
+        }
+        match found {
+            .Some(a) => out.push(.Some(ExtendedAssetObject { asset: a })),
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_objects(api: DatabaseApi, ids: Vec<bitshares.protocol.ObjectId>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        let mut_found = false
+        match api.db.accounts.lookup(id) { .Some(_) => mut_found = true, .None => () }
+        match api.db.assets.lookup(id) { .Some(_) => mut_found = true, .None => () }
+        match api.db.proposals.lookup(id) { .Some(_) => mut_found = true, .None => () }
+        out.push(if mut_found { id.to_string() } else { "null".clone() })
+    }
+    out
+}
+
+fn resolve_asset_id(api: DatabaseApi, s: str) -> bitshares.protocol.ObjectId {
+    let parsed = try { bitshares.protocol.ObjectId.parse(s)? } catch {
+        std.Overflow { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.Malformed { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.NotFound { .. } => bitshares.protocol.ObjectId { number: 0 },
+    }
+    if !parsed.is_null() { return parsed }
+    match bitshares.chain.asset_by_symbol(api.db, s) {
+        .Some(a) => a.id,
+        .None => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+pub fn DatabaseApi.get_limit_orders(api: DatabaseApi, a: str, b: str, limit: u32) -> Vec<bitshares.chain.LimitOrderObject> {
+    let a_id = resolve_asset_id(api, a)
+    let b_id = resolve_asset_id(api, b)
+    let out: Vec<bitshares.chain.LimitOrderObject> = []
+    let ids = api.db.limit_orders.keys()
+    for id in ids {
+        let o = api.db.limit_orders.lookup(id) ?? bitshares.chain.LimitOrderObject {}
+        let m = o.get_market()
+        if (m.0 == a_id && m.1 == b_id) || (m.0 == b_id && m.1 == a_id) {
+            out.push(o)
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out.sort_by { x, y => bitshares.protocol.Price.cmp_price(x.sell_price, y.sell_price) }
+    out
+}
+
+pub fn DatabaseApi.get_call_orders(api: DatabaseApi, asset_symbol_or_id: str, limit: u32) -> Vec<bitshares.chain.CallOrderObject> {
+    let id = resolve_asset_id(api, asset_symbol_or_id)
+    let out: Vec<bitshares.chain.CallOrderObject> = []
+    let ids = api.db.call_orders.keys()
+    for oid in ids {
+        let c = api.db.call_orders.lookup(oid) ?? bitshares.chain.CallOrderObject {}
+        if c.debt_type() == id {
+            out.push(c)
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_settle_orders(api: DatabaseApi, asset_symbol_or_id: str, limit: u32) -> Vec<bitshares.chain.ForceSettlementObject> {
+    let id = resolve_asset_id(api, asset_symbol_or_id)
+    let out: Vec<bitshares.chain.ForceSettlementObject> = []
+    let ids = api.db.force_settlements.keys()
+    for sid in ids {
+        let f = api.db.force_settlements.lookup(sid) ?? bitshares.chain.ForceSettlementObject {}
+        if f.balance.asset_id == id {
+            out.push(f)
+            if out.len() >= limit.to_u64() { break }
+        }
+    }
+    out
+}
+
+pub fn DatabaseApi.get_account_history(api: DatabaseApi, account_name_or_id: str, limit: u32) -> Vec<bitshares.chain.OperationHistoryObject> {
+    let id = try { api.get_account_id_from_string(account_name_or_id)? } catch { bitshares.chain.ChainError { .. } => bitshares.protocol.ObjectId { number: 0 } }
+    let out: Vec<bitshares.chain.OperationHistoryObject> = []
+    let ids = api.db.operation_history.keys()
+    for oid in ids {
+        let oh = api.db.operation_history.lookup(oid) ?? bitshares.chain.OperationHistoryObject {}
+        if !id.is_null() && oh.op.fee_payer() == id {
+            out.push(oh)
+        }
+    }
+    if out.len() > limit.to_u64() {
+        let trimmed: Vec<bitshares.chain.OperationHistoryObject> = []
+        for i in 0..limit.to_u64() { trimmed.push(out[i].clone()) }
+        return trimmed
+    }
+    out
+}
+
+pub fn DatabaseApi.lookup_accounts(api: DatabaseApi, lowerbound: str, limit: u32) -> Vec<(str, bitshares.protocol.ObjectId)> {
+    let accounts = api.list_accounts(lowerbound, limit)
+    let out: Vec<(str, bitshares.protocol.ObjectId)> = []
+    for a in accounts { out.push((a.name.clone(), a.id)) }
+    out
+}
+
+pub fn DatabaseApi.get_block_header(api: DatabaseApi, block_num: u32) -> Option<MaybeSignedBlockHeader> {
+    if block_num == api.db.dynamic_global_property.head_block_number {
+        .Some(MaybeSignedBlockHeader { header: bitshares.protocol.BlockHeader {} })
+    } else {
+        .None
+    }
+}
+
+pub fn DatabaseApi.get_transaction(api: DatabaseApi, block_num: u32, trx_in_block: u32) -> bitshares.protocol.ProcessedTransaction {
+    let _ = (block_num, trx_in_block)
+    let _ = api
+    bitshares.protocol.ProcessedTransaction {}
+}
+
+pub fn DatabaseApi.get_block(api: DatabaseApi, block_num: u32) -> Option<bitshares.protocol.SignedBlock> {
+        .None
+}

@@ -1,0 +1,22 @@
+// Ported from plugins/es_objects
+namespace bitshares.es_objects
+
+pub struct EsObjects {
+    pub objects: Vec<bitshares.protocol.ObjectId> = []
+    pub spaces_to_include: Vec<u8> = []
+    pub spaces_to_exclude: Vec<u8> = []
+}
+
+pub fn EsObjects.include_object(mut e: EsObjects, id: bitshares.protocol.ObjectId) {
+    e.objects.push(id)
+}
+pub fn EsObjects.should_include(e: EsObjects, id: bitshares.protocol.ObjectId) -> bool {
+    for o in e.objects { if o == id { return true } }
+    if e.spaces_to_include.len() > 0 {
+        let found = false
+        for s in e.spaces_to_include { if s == id.space() { found = true } }
+        if !found { return false }
+    }
+    for s in e.spaces_to_exclude { if s == id.space() { return false } }
+    true
+}

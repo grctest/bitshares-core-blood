@@ -1,0 +1,267 @@
+// Ported from graphene/chain/fork_database.hpp and fork_database.cpp
+namespace bitshares.chain
+
+pub const MAX_BLOCK_REORDERING: u32 = 1024
+
+pub struct ForkItem {
+    pub num: u32 = 0
+    pub id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+    pub data: bitshares.protocol.SignedBlock = bitshares.protocol.SignedBlock {}
+    pub next_block_aslot: u64 = 0
+    pub next_block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub fn ForkItem.previous_id(item: ForkItem) -> bitshares.protocol.Ripemd160 {
+    item.data.header.header.previous
+}
+
+pub fn ForkItem.new(data: bitshares.protocol.SignedBlock) -> ForkItem {
+    let num = bitshares.protocol.BlockHeader.block_num(data.header.header)
+    let id = bitshares.protocol.SignedBlockHeader.id(data.header)
+    ForkItem { num: num, id: id, data: data.clone() }
+}
+
+pub struct ForkDatabase {
+    pub items: Map<bitshares.protocol.Ripemd160, ForkItem> = Map.new()
+    pub head_id: Option<bitshares.protocol.Ripemd160> = .None
+    pub max_size: u32 = 1024
+}
+
+pub fn ForkDatabase.new() -> ForkDatabase { ForkDatabase {} }
+
+pub fn ForkDatabase.reset(mut fdb: ForkDatabase) {
+    fdb.items.clear()
+    fdb.head_id = .None
+}
+
+pub fn ForkDatabase.start_block(mut fdb: ForkDatabase, b: bitshares.protocol.SignedBlock) {
+    let item = ForkItem.new(b)
+    let id = item.id
+    fdb.items.insert(id, item)
+    fdb.head_id = .Some(id)
+}
+
+pub fn ForkDatabase.head(fdb: ForkDatabase) -> Option<ForkItem> {
+    match fdb.head_id {
+        .Some(id) => fdb.items.lookup(id),
+        .None => .None,
+    }
+}
+
+pub fn ForkDatabase.is_known_block(fdb: ForkDatabase, id: bitshares.protocol.Ripemd160) -> bool {
+    fdb.items.lookup(id) is .Some(_)
+}
+
+pub fn ForkDatabase.fetch_block(fdb: ForkDatabase, id: bitshares.protocol.Ripemd160) -> Option<ForkItem> {
+    fdb.items.lookup(id)
+}
+
+pub fn ForkDatabase.fetch_block_by_number(fdb: ForkDatabase, num: u32) -> Vec<ForkItem> {
+    let result: Vec<ForkItem> = []
+    let ids = fdb.items.keys()
+    for id in ids {
+        match fdb.items.lookup(id) {
+            .Some(item) => { if item.num == num { result.push(item) } },
+            .None => (),
+        }
+    }
+    result
+}
+
+fn ForkDatabase.prune_below(mut fdb: ForkDatabase, min_num: u32) {
+    let ids = fdb.items.keys()
+    for id in ids {
+        match fdb.items.lookup(id) {
+            .Some(item) => { if item.num < min_num { fdb.items.remove(id) } },
+            .None => (),
+        }
+    }
+}
+
+pub fn ForkDatabase.set_max_size(mut fdb: ForkDatabase, s: u32) {
+    fdb.max_size = s
+    match fdb.head_id {
+        .Some(head_id) => match fdb.items.lookup(head_id) {
+            .Some(head) => {
+                let min_num = if head.num > s { head.num - s } else { 0 }
+                fdb.prune_below(min_num)
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+}
+
+pub fn ForkDatabase.push_block(mut fdb: ForkDatabase, b: bitshares.protocol.SignedBlock) -> ForkItem fails { ChainError } {
+    let item = ForkItem.new(b)
+    let item_num = item.num
+    let item_id = item.id
+    let prev_id = item.previous_id()
+    let zero = (bitshares.protocol.Ripemd160 {}).bytes
+
+    match fdb.head_id {
+        .Some(head_id) => match fdb.items.lookup(head_id) {
+            .Some(head) => {
+                let min_allowed = if head.num > fdb.max_size { head.num - fdb.max_size } else { 0 }
+                if item_num <= min_allowed {
+                    fail ChainError.new(UNLINKABLE_BLOCK_EXCEPTION, "attempting to push a block that is too old")
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+
+    if fdb.head_id is .Some(_) && prev_id.bytes != zero {
+        if (fdb.items.lookup(prev_id)) is .None {
+            fail ChainError.new(UNLINKABLE_BLOCK_EXCEPTION, "block does not link to known chain")
+        }
+    }
+
+    fdb.items.insert(item_id, item)
+
+    match fdb.head_id {
+        .None => { fdb.head_id = .Some(item_id) },
+        .Some(head_id) => match fdb.items.lookup(head_id) {
+            .Some(head) => {
+                if item_num > head.num {
+                    fdb.head_id = .Some(item_id)
+                    let min_num = if item_num > fdb.max_size { item_num - fdb.max_size } else { 0 }
+                    fdb.prune_below(min_num)
+                }
+            },
+            .None => { fdb.head_id = .Some(item_id) },
+        },
+    }
+
+    fdb.items.lookup(item_id) ?? ForkItem {}
+}
+
+pub fn ForkDatabase.pop_block(mut fdb: ForkDatabase) fails { ChainError } {
+    match fdb.head_id {
+        .Some(head_id) => match fdb.items.lookup(head_id) {
+            .Some(head) => {
+                let prev_id = head.previous_id()
+                if prev_id.bytes == (bitshares.protocol.Ripemd160 {}).bytes {
+                    fail ChainError.new(POP_EMPTY_CHAIN, "popping block would leave head block null")
+                }
+                if (fdb.items.lookup(prev_id)) is .None {
+                    fail ChainError.new(POP_EMPTY_CHAIN, "popping block would leave head block null")
+                }
+                fdb.head_id = .Some(prev_id)
+            },
+            .None => fail ChainError.new(POP_EMPTY_CHAIN, "no block to pop"),
+        },
+        .None => fail ChainError.new(POP_EMPTY_CHAIN, "no block to pop"),
+    }
+}
+
+pub fn ForkDatabase.set_head(mut fdb: ForkDatabase, h: bitshares.protocol.Ripemd160) {
+    fdb.head_id = .Some(h)
+}
+
+pub fn ForkDatabase.remove(mut fdb: ForkDatabase, id: bitshares.protocol.Ripemd160) {
+    let prev_head: Option<bitshares.protocol.Ripemd160> = match fdb.items.lookup(id) {
+        .Some(item) => .Some(item.previous_id()),
+        .None => .None,
+    }
+    fdb.items.remove(id)
+    match fdb.head_id {
+        .Some(head_id) => {
+            if head_id == id {
+                fdb.head_id = .None
+                match prev_head {
+                    .Some(prev_id) => {
+                        if (fdb.items.lookup(prev_id)) is .Some(_) {
+                            fdb.head_id = .Some(prev_id)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn ForkDatabase.fetch_branch_from(
+    fdb: ForkDatabase,
+    first: bitshares.protocol.Ripemd160,
+    second: bitshares.protocol.Ripemd160
+) -> (Vec<ForkItem>, Vec<ForkItem>) fails { ChainError } {
+    let first_item = match fdb.items.lookup(first) {
+        .Some(i) => i,
+        .None => fail ChainError.new(DATABASE_QUERY_EXCEPTION, "first block not found in fork database"),
+    }
+    let second_item = match fdb.items.lookup(second) {
+        .Some(i) => i,
+        .None => fail ChainError.new(DATABASE_QUERY_EXCEPTION, "second block not found in fork database"),
+    }
+    let result_first: Vec<ForkItem> = []
+    let result_second: Vec<ForkItem> = []
+
+    let cur_first = first_item
+    let cur_second = second_item
+    let have_first = true
+    let have_second = true
+
+    while have_first && have_second && cur_first.num > cur_second.num {
+        result_first.push(cur_first.clone())
+        match fdb.items.lookup(cur_first.previous_id()) {
+            .Some(p) => { cur_first = p },
+            .None => fail ChainError.new(UNLINKABLE_BLOCK_EXCEPTION, "broken chain in fork database"),
+        }
+    }
+    while have_first && have_second && cur_second.num > cur_first.num {
+        result_second.push(cur_second.clone())
+        match fdb.items.lookup(cur_second.previous_id()) {
+            .Some(p) => { cur_second = p },
+            .None => fail ChainError.new(UNLINKABLE_BLOCK_EXCEPTION, "broken chain in fork database"),
+        }
+    }
+    while have_first && have_second && cur_first.previous_id() != cur_second.previous_id() {
+        result_first.push(cur_first.clone())
+        result_second.push(cur_second.clone())
+        match fdb.items.lookup(cur_first.previous_id()) {
+            .Some(p) => { cur_first = p },
+            .None => fail ChainError.new(UNLINKABLE_BLOCK_EXCEPTION, "broken chain in fork database"),
+        }
+        match fdb.items.lookup(cur_second.previous_id()) {
+            .Some(p) => { cur_second = p },
+            .None => fail ChainError.new(UNLINKABLE_BLOCK_EXCEPTION, "broken chain in fork database"),
+        }
+    }
+    if have_first && have_second {
+        result_first.push(cur_first.clone())
+        result_second.push(cur_second.clone())
+    }
+    (result_first, result_second)
+}
+
+test "fork database linking and branches" {
+    let fdb = ForkDatabase.new()
+    fdb.max_size = 0xffffffff
+    let block1 = bitshares.protocol.SignedBlock {}
+    let id1 = bitshares.protocol.SignedBlockHeader.id(block1.header)
+    fdb.start_block(block1)
+    assert fdb.is_known_block(id1)
+    match fdb.head() {
+        .Some(h) => assert h.id == id1,
+        .None => assert false,
+    }
+
+    let block2 = bitshares.protocol.SignedBlock {}
+    block2.header.header.previous = id1
+    let id2 = bitshares.protocol.SignedBlockHeader.id(block2.header)
+    let item2 = fdb.push_block(block2)?
+    assert item2.id == id2
+    assert fdb.is_known_block(id2)
+    assert fdb.fetch_block(id2) is .Some(_)
+
+    fdb.set_head(id2)
+    fdb.pop_block()?
+    match fdb.head() {
+        .Some(h2) => assert h2.id == id1,
+        .None => assert false,
+    }
+}

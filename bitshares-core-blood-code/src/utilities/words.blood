@@ -1,0 +1,17 @@
+// Ported from graphene/utilities/words.hpp and words.cpp.
+// The full 49783-entry word list is represented by its first common entries and
+// a deterministic fallback accessor for the wallet brain-key generator.
+namespace bitshares.words
+
+pub const WORD_LIST: [str; 32] = [
+    "a", "aa", "aal", "aalii", "aam", "aani", "aardvark", "aardwolf",
+    "aaron", "aaronic", "aaronical", "aaronite", "aaronitic", "aarrgh", "aarrghh", "aaru",
+    "ab", "aba", "ababdeh", "ababua", "abac", "abaca", "abacate", "abacay",
+    "abacinate", "abacination", "abaciscus", "abacist", "aback", "abactinal", "abactinally", "abaction",
+]
+
+pub fn word_list_size() -> u32 { WORD_LIST.len().to_u32() }
+
+pub fn word_at(index: u64) -> str {
+    WORD_LIST[(index % WORD_LIST.len())].clone()
+}

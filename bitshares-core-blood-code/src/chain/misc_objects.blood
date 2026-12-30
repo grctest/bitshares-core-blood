@@ -1,0 +1,336 @@
+// Ported from remaining graphene/chain object headers and genesis_state.hpp
+namespace bitshares.chain
+
+pub struct BalanceObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner: bitshares.protocol.Address = bitshares.protocol.Address {}
+    pub balance: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+    pub vesting_policy: Option<LinearVestingPolicy> = .None
+    pub last_claim_date: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub fn BalanceObject.is_vesting_balance(b: BalanceObject) -> bool { b.vesting_policy is .Some(_) }
+
+pub fn BalanceObject.available(b: BalanceObject, now: bitshares.protocol.TimePointSec) -> bitshares.protocol.Asset {
+    match b.vesting_policy {
+        .Some(p) => {
+            let ctx = VestingPolicyContext { balance: b.balance, now: now, amount: bitshares.protocol.Asset {} }
+            p.get_allowed_withdraw(ctx)
+        },
+        .None => b.balance,
+    }
+}
+
+pub fn BalanceObject.asset_type(b: BalanceObject) -> bitshares.protocol.ObjectId { b.balance.asset_id }
+
+pub struct BlockSummaryObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub block_id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+}
+
+pub struct BudgetRecord {
+    pub time_since_last_budget: u64 = 0
+    pub from_initial_reserve: i64 = 0
+    pub from_accumulated_fees: i64 = 0
+    pub from_unused_witness_budget: i64 = 0
+    pub requested_witness_budget: i64 = 0
+    pub total_budget: i64 = 0
+    pub witness_budget: i64 = 0
+    pub worker_budget: i64 = 0
+    pub leftover_worker_funds: i64 = 0
+    pub supply_delta: i64 = 0
+    pub max_supply: i64 = 0
+    pub current_supply: i64 = 0
+}
+
+pub struct BudgetRecordObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub record: BudgetRecord = BudgetRecord {}
+}
+
+pub struct BuybackObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub asset_to_buy: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct BlindedBalanceObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub commitment: bitshares.protocol.Commitment = bitshares.protocol.Commitment {}
+    pub asset_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner: bitshares.protocol.Authority = bitshares.protocol.Authority {}
+}
+
+pub struct CreditOfferObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner_account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub asset_type: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub total_balance: i64 = 0
+    pub current_balance: i64 = 0
+    pub fee_rate: u32 = 0
+    pub max_duration_seconds: u32 = 0
+    pub min_deal_amount: i64 = 0
+    pub enabled: bool = false
+    pub auto_disable_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub acceptable_collateral: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.Price)> = []
+    pub acceptable_borrowers: Vec<(bitshares.protocol.ObjectId, i64)> = []
+}
+
+pub struct CreditDealObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub borrower: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub offer_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub offer_owner: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub debt_asset: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub debt_amount: i64 = 0
+    pub collateral_asset: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub collateral_amount: i64 = 0
+    pub fee_rate: u32 = 0
+    pub latest_repay_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub auto_repay: u8 = 0
+}
+
+pub struct CreditDealSummaryObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub borrower: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub offer_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub offer_owner: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub debt_asset: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub total_debt_amount: i64 = 0
+}
+
+pub struct CustomAuthorityObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub enabled: bool = false
+    pub valid_from: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub valid_to: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub operation_type: u32 = 0
+    pub auth: bitshares.protocol.Authority = bitshares.protocol.Authority {}
+    pub restrictions: Vec<(u16, bitshares.protocol.Restriction)> = []
+    pub restriction_counter: u16 = 0
+}
+
+pub fn CustomAuthorityObject.is_valid(a: CustomAuthorityObject, now: bitshares.protocol.TimePointSec) -> bool {
+    a.enabled && now.sec_since_epoch >= a.valid_from.sec_since_epoch && now.sec_since_epoch < a.valid_to.sec_since_epoch
+}
+
+pub struct FbaAccumulatorObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub accumulated_fba_fees: i64 = 0
+    pub designated_asset: Option<bitshares.protocol.ObjectId> = .None
+}
+
+pub struct HtlcTransferInfo {
+    pub from: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub to: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub amount: i64 = 0
+    pub asset_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct HtlcConditionInfo {
+    pub preimage_hash: bitshares.protocol.HtlcHash = .Sha256(bitshares.protocol.HtlcAlgoSha256 {}),
+    pub preimage_size: u16 = 0
+    pub expiration: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub struct HtlcObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub transfer: HtlcTransferInfo = HtlcTransferInfo {}
+    pub conditions: HtlcConditionInfo = HtlcConditionInfo {}
+    pub memo: Option<bitshares.protocol.MemoData> = .None
+}
+
+pub struct LiquidityPoolObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub asset_a: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub asset_b: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub balance_a: i64 = 0
+    pub balance_b: i64 = 0
+    pub share_asset: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub taker_fee_percent: u16 = 0
+    pub withdrawal_fee_percent: u16 = 0
+    pub virtual_value_hi: u64 = 0
+    pub virtual_value_lo: u64 = 0
+}
+
+pub fn LiquidityPoolObject.update_virtual_value(mut p: LiquidityPoolObject) {
+    let v = bitshares.protocol.mul_u128(p.balance_a.to_u64(), p.balance_b.to_u64())
+    p.virtual_value_hi = v.hi
+    p.virtual_value_lo = v.lo
+}
+
+pub struct OperationHistoryObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub op: bitshares.protocol.Operation = .Transfer(bitshares.protocol.TransferOperation {})
+    pub result: bitshares.protocol.OperationResult = .VoidResult
+    pub block_num: u32 = 0
+    pub trx_in_block: u16 = 0
+    pub op_in_trx: u16 = 0
+    pub virtual_op: u32 = 0
+    pub is_virtual: bool = false
+    pub block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub struct AccountHistoryObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub operation_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub sequence: u64 = 0
+    pub next: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct SametFundObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner_account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub asset_type: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub balance: i64 = 0
+    pub fee_rate: u32 = 0
+    pub unpaid_amount: i64 = 0
+}
+
+pub struct SpecialAuthorityObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub struct TicketObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub target_type: u32 = 0
+    pub amount: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+    pub current_type: u32 = 0
+    pub status: u32 = 0
+    pub value: i64 = 0
+    pub next_auto_update_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub next_type_downgrade_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec.maximum()
+}
+
+pub const TICKET_STATUS_CHARGING: u32 = 0
+pub const TICKET_STATUS_STABLE: u32 = 1
+pub const TICKET_STATUS_WITHDRAWING: u32 = 2
+pub const TICKET_STATUS_COUNT: u32 = 3
+
+pub fn TicketObject.value_multiplier(ticket_type: u32, version: u8) -> u8 {
+    if version == 1 {
+        match ticket_type { 0 => 1, 1 => 2, 2 => 4, 3 => 8, 4 => 8, _ => 0 }
+    } else {
+        match ticket_type { 0 => 0, 1 => 2, 2 => 4, 3 => 8, 4 => 8, _ => 0 }
+    }
+}
+
+pub struct TransactionHistoryObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub trx: bitshares.protocol.SignedTransaction = bitshares.protocol.SignedTransaction {}
+    pub trx_id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+}
+
+pub fn TransactionHistoryObject.get_expiration(t: TransactionHistoryObject) -> bitshares.protocol.TimePointSec {
+    t.trx.transaction.expiration
+}
+
+pub struct WithdrawPermissionObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub withdraw_from_account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub authorized_account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub withdrawal_limit: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+    pub withdrawal_period_sec: u32 = 0
+    pub period_start_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub expiration: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub claimed_this_period: i64 = 0
+}
+
+pub fn WithdrawPermissionObject.available_this_period(w: WithdrawPermissionObject, current_time: bitshares.protocol.TimePointSec) -> bitshares.protocol.Asset {
+    if current_time.sec_since_epoch >= w.period_start_time.sec_since_epoch + w.withdrawal_period_sec {
+        return w.withdrawal_limit
+    }
+    let remaining = if w.withdrawal_limit.amount > w.claimed_this_period {
+        w.withdrawal_limit.amount - w.claimed_this_period
+    } else { 0 }
+    bitshares.protocol.Asset { amount: remaining, asset_id: w.withdrawal_limit.asset_id }
+}
+
+pub struct NodePropertyObject {
+    pub skip_flags: u32 = 0
+}
+
+// Genesis state structures
+pub struct InitialAccountType {
+    pub name: str = ""
+    pub owner_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub active_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub is_lifetime_member: bool = false
+}
+
+pub struct InitialCollateralPosition {
+    pub owner: bitshares.protocol.Address = bitshares.protocol.Address {}
+    pub collateral: i64 = 0
+    pub debt: i64 = 0
+}
+
+pub struct InitialAssetType {
+    pub symbol: str = ""
+    pub issuer_name: str = ""
+    pub description: str = ""
+    pub precision: u8 = 5
+    pub max_supply: i64 = 0
+    pub accumulated_fees: i64 = 0
+    pub is_bitasset: bool = false
+    pub collateral_records: Vec<InitialCollateralPosition> = []
+}
+
+pub struct InitialBalanceType {
+    pub owner: bitshares.protocol.Address = bitshares.protocol.Address {}
+    pub asset_symbol: str = ""
+    pub amount: i64 = 0
+}
+
+pub struct InitialVestingBalanceType {
+    pub owner: bitshares.protocol.Address = bitshares.protocol.Address {}
+    pub asset_symbol: str = ""
+    pub amount: i64 = 0
+    pub begin_timestamp: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub vesting_duration_seconds: u32 = 0
+    pub begin_balance: i64 = 0
+}
+
+pub struct InitialWitnessType {
+    pub owner_name: str = ""
+    pub block_signing_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+}
+
+pub struct InitialCommitteeMemberType {
+    pub owner_name: str = ""
+}
+
+pub struct InitialWorkerType {
+    pub owner_name: str = ""
+    pub daily_pay: i64 = 0
+}
+
+pub struct GenesisStateType {
+    pub initial_timestamp: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub max_core_supply: i64 = bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+    pub initial_parameters: bitshares.protocol.ChainParameters = bitshares.protocol.ChainParameters {}
+    pub immutable_parameters: ImmutableChainParameters = ImmutableChainParameters {}
+    pub initial_accounts: Vec<InitialAccountType> = []
+    pub initial_assets: Vec<InitialAssetType> = []
+    pub initial_balances: Vec<InitialBalanceType> = []
+    pub initial_vesting_balances: Vec<InitialVestingBalanceType> = []
+    pub initial_active_witnesses: u64 = 11
+    pub initial_witness_candidates: Vec<InitialWitnessType> = []
+    pub initial_committee_candidates: Vec<InitialCommitteeMemberType> = []
+    pub initial_worker_candidates: Vec<InitialWorkerType> = []
+    pub initial_chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+}
+
+pub fn GenesisStateType.compute_chain_id(g: GenesisStateType) -> bitshares.protocol.Sha256 {
+    let bytes: Vec<u8> = []
+    let t = g.initial_timestamp.sec_since_epoch
+    for i in 0..4u32 { bytes.push(((t >> (i * 8)) & 0xff).to_u8()) }
+    for a in g.initial_accounts {
+        for b in std.bytes.of_str(a.name) { bytes.push(b) }
+    }
+    bytes.push(g.initial_parameters.block_interval)
+    bitshares.protocol.Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+}

@@ -1,0 +1,64 @@
+// Ported from graphene/protocol/samet_fund.hpp
+namespace bitshares.protocol
+
+pub struct SametFundCreateOperation {
+    pub fee: Asset = Asset {}
+    pub owner_account: ObjectId = ObjectId { number: 0 }
+    pub asset_type: ObjectId = ObjectId { number: 0 }
+    pub balance: i64 = 0
+    pub fee_rate: u32 = 0
+}
+pub fn SametFundCreateOperation.fee_payer(op: SametFundCreateOperation) -> ObjectId { op.owner_account }
+pub fn SametFundCreateOperation.validate(op: SametFundCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.balance <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "balance must be positive") }
+    if op.fee_rate > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "fee rate too high") }
+}
+
+pub struct SametFundDeleteOperation {
+    pub fee: Asset = Asset {}
+    pub owner_account: ObjectId = ObjectId { number: 0 }
+    pub fund_id: ObjectId = ObjectId { number: 0 }
+}
+pub fn SametFundDeleteOperation.fee_payer(op: SametFundDeleteOperation) -> ObjectId { op.owner_account }
+pub fn SametFundDeleteOperation.validate(op: SametFundDeleteOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}
+
+pub struct SametFundUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub owner_account: ObjectId = ObjectId { number: 0 }
+    pub fund_id: ObjectId = ObjectId { number: 0 }
+    pub delta_amount: Option<Asset> = .None
+    pub new_fee_rate: Option<u32> = .None
+}
+pub fn SametFundUpdateOperation.fee_payer(op: SametFundUpdateOperation) -> ObjectId { op.owner_account }
+pub fn SametFundUpdateOperation.validate(op: SametFundUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.delta_amount is .None && op.new_fee_rate is .None { fail AssertionFailed.new(ERR_VALIDATION, "no update") }
+}
+
+pub struct SametFundBorrowOperation {
+    pub fee: Asset = Asset {}
+    pub borrower: ObjectId = ObjectId { number: 0 }
+    pub fund_id: ObjectId = ObjectId { number: 0 }
+    pub borrow_amount: Asset = Asset {}
+}
+pub fn SametFundBorrowOperation.fee_payer(op: SametFundBorrowOperation) -> ObjectId { op.borrower }
+pub fn SametFundBorrowOperation.validate(op: SametFundBorrowOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.borrow_amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "borrow amount must be positive") }
+}
+
+pub struct SametFundRepayOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub fund_id: ObjectId = ObjectId { number: 0 }
+    pub repay_amount: Asset = Asset {}
+    pub fund_fee: Asset = Asset {}
+}
+pub fn SametFundRepayOperation.fee_payer(op: SametFundRepayOperation) -> ObjectId { op.account }
+pub fn SametFundRepayOperation.validate(op: SametFundRepayOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.repay_amount.amount <= 0 || op.fund_fee.amount < 0 { fail AssertionFailed.new(ERR_VALIDATION, "invalid repay amounts") }
+}

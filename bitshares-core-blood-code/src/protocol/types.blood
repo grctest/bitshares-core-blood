@@ -1,0 +1,231 @@
+// Ported from graphene/protocol/types.hpp and object_id.hpp
+namespace bitshares.protocol
+
+pub const OBJECT_SPACE_RELATIVE: u8 = 0
+pub const OBJECT_SPACE_PROTOCOL: u8 = 1
+pub const OBJECT_SPACE_IMPLEMENTATION: u8 = 2
+pub const OBJECT_INSTANCE_BITS: u8 = 48
+pub const OBJECT_TYPE_AND_INSTANCE_BITS: u8 = 56
+pub const OBJECT_MAX_INSTANCE: u64 = 0x0000ffffffffffff
+pub const OBJECT_ONE_BYTE_MASK: u64 = 0x00ff
+
+/// Protocol object type codes (1.x.x).
+pub const NULL_OBJECT_TYPE: u8 = 0
+pub const BASE_OBJECT_TYPE: u8 = 1
+pub const ACCOUNT_OBJECT_TYPE: u8 = 2
+pub const ASSET_OBJECT_TYPE: u8 = 3
+pub const FORCE_SETTLEMENT_OBJECT_TYPE: u8 = 4
+pub const COMMITTEE_MEMBER_OBJECT_TYPE: u8 = 5
+pub const WITNESS_OBJECT_TYPE: u8 = 6
+pub const LIMIT_ORDER_OBJECT_TYPE: u8 = 7
+pub const CALL_ORDER_OBJECT_TYPE: u8 = 8
+pub const CUSTOM_OBJECT_TYPE: u8 = 9
+pub const PROPOSAL_OBJECT_TYPE: u8 = 10
+pub const OPERATION_HISTORY_OBJECT_TYPE: u8 = 11
+pub const WITHDRAW_PERMISSION_OBJECT_TYPE: u8 = 12
+pub const VESTING_BALANCE_OBJECT_TYPE: u8 = 13
+pub const WORKER_OBJECT_TYPE: u8 = 14
+pub const BALANCE_OBJECT_TYPE: u8 = 15
+pub const HTLC_OBJECT_TYPE: u8 = 16
+pub const CUSTOM_AUTHORITY_OBJECT_TYPE: u8 = 17
+pub const TICKET_OBJECT_TYPE: u8 = 18
+pub const LIQUIDITY_POOL_OBJECT_TYPE: u8 = 19
+pub const SAMET_FUND_OBJECT_TYPE: u8 = 20
+pub const CREDIT_OFFER_OBJECT_TYPE: u8 = 21
+pub const CREDIT_DEAL_OBJECT_TYPE: u8 = 22
+
+/// Prographene-compatible object identifier. The packed number is
+/// (space << 56) | (type << 48) | instance.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ObjectId {
+    pub number: u64 = 0
+}
+
+
+pub fn ObjectId.from_parts(space: u8, object_type: u8, instance: u64) -> ObjectId fails { std.Overflow } {
+    if (instance >> OBJECT_INSTANCE_BITS) != 0 { fail std.Overflow {} }
+    let n = (space.to_u64() << OBJECT_TYPE_AND_INSTANCE_BITS)
+        | (object_type.to_u64() << OBJECT_INSTANCE_BITS)
+        | instance
+    ObjectId { number: n }
+}
+
+pub fn ObjectId.from_number(number: u64) -> ObjectId { ObjectId { number: number } }
+
+pub fn ObjectId.space(id: ObjectId) -> u8 {
+    (id.number >> OBJECT_TYPE_AND_INSTANCE_BITS).to_u8()
+}
+
+pub fn ObjectId.object_type(id: ObjectId) -> u8 {
+    ((id.number >> OBJECT_INSTANCE_BITS) & OBJECT_ONE_BYTE_MASK).to_u8()
+}
+
+pub fn ObjectId.space_type(id: ObjectId) -> u16 {
+    (id.number >> OBJECT_INSTANCE_BITS).to_u16()
+}
+
+pub fn ObjectId.instance(id: ObjectId) -> u64 {
+    id.number & OBJECT_MAX_INSTANCE
+}
+
+pub fn ObjectId.is_null(id: ObjectId) -> bool { id.number == 0 }
+
+pub fn ObjectId.next(id: ObjectId) -> ObjectId { ObjectId { number: id.number + 1 } }
+
+pub fn ObjectId.add_instance(id: ObjectId, delta: i64) -> ObjectId fails { std.Overflow } {
+    let inst = id.instance()
+    let next_inst: u64 = if delta >= 0 { inst + delta.to_u64() } else { inst - (-delta).to_u64() }
+    ObjectId.from_parts(id.space(), id.object_type(), next_inst)?
+}
+
+pub fn ObjectId.to_string(id: ObjectId) -> str {
+    "${id.space()}.${id.object_type()}.${id.instance()}"
+}
+
+pub fn ObjectId.parse(s: str) -> ObjectId fails { std.Malformed, std.NotFound, std.Overflow } {
+    let first = s.split_once(".")?
+    let second = first.after.split_once(".")?
+    let space = std.num.parse_u64(first.before)?.to_u8()
+    let typ = std.num.parse_u64(second.before)?.to_u8()
+    let inst = std.num.parse_u64(second.after)?
+    ObjectId.from_parts(space, typ, inst)?
+}
+
+pub fn account_id(instance: u64) -> ObjectId {
+    ObjectId { number: (OBJECT_SPACE_PROTOCOL.to_u64() << 56) | (ACCOUNT_OBJECT_TYPE.to_u64() << 48) | instance }
+}
+
+pub fn asset_id(instance: u64) -> ObjectId {
+    ObjectId { number: (OBJECT_SPACE_PROTOCOL.to_u64() << 56) | (ASSET_OBJECT_TYPE.to_u64() << 48) | instance }
+}
+
+pub fn ObjectId.relative(instance: u64) -> ObjectId { ObjectId { number: instance } }
+pub fn ObjectId.is_relative(id: ObjectId) -> bool { id.space() == 0 }
+
+@derive(Copy, Eq)
+pub struct Void {}
+
+/// Fixed-size cryptographic byte containers. They can be derived/copied as values.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Sha256 { pub bytes: [u8; 32] = [0; 32] }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Ripemd160 { pub bytes: [u8; 20] = [0; 20] }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct PublicKey { pub bytes: [u8; 33] = [0; 33] }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Signature { pub bytes: [u8; 65] = [0; 65] }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct PrivateKey { pub bytes: [u8; 32] = [0; 32] }
+
+
+pub fn PublicKey.null_key() -> PublicKey { PublicKey { bytes: [0; 33] } }
+pub fn Sha256.zero() -> Sha256 { Sha256 { bytes: [0; 32] } }
+pub fn Ripemd160.zero() -> Ripemd160 { Ripemd160 { bytes: [0; 20] } }
+
+/// Asset issuer permission flag values (enum asset_issuer_permission_flags).
+pub const ASSET_FLAG_CHARGE_MARKET_FEE: u16 = 0x01
+pub const ASSET_FLAG_WHITE_LIST: u16 = 0x02
+pub const ASSET_FLAG_OVERRIDE_AUTHORITY: u16 = 0x04
+pub const ASSET_FLAG_TRANSFER_RESTRICTED: u16 = 0x08
+pub const ASSET_FLAG_DISABLE_FORCE_SETTLE: u16 = 0x10
+pub const ASSET_FLAG_GLOBAL_SETTLE: u16 = 0x20
+pub const ASSET_FLAG_DISABLE_CONFIDENTIAL: u16 = 0x40
+pub const ASSET_FLAG_WITNESS_FED_ASSET: u16 = 0x80
+pub const ASSET_FLAG_COMMITTEE_FED_ASSET: u16 = 0x100
+pub const ASSET_FLAG_LOCK_MAX_SUPPLY: u16 = 0x200
+pub const ASSET_FLAG_DISABLE_NEW_SUPPLY: u16 = 0x400
+pub const ASSET_FLAG_DISABLE_MCR_UPDATE: u16 = 0x800
+pub const ASSET_FLAG_DISABLE_ICR_UPDATE: u16 = 0x1000
+pub const ASSET_FLAG_DISABLE_MSSR_UPDATE: u16 = 0x2000
+pub const ASSET_FLAG_DISABLE_BSRM_UPDATE: u16 = 0x4000
+pub const ASSET_FLAG_DISABLE_COLLATERAL_BIDDING: u16 = 0x8000
+
+pub const ASSET_ISSUER_PERMISSION_MASK: u16 = 0xffff
+pub const ASSET_ISSUER_PERMISSION_ENABLE_BITS_MASK: u16 = 0x01ff
+pub const ASSET_ISSUER_PERMISSION_DISABLE_BITS_MASK: u16 = 0xfe00
+pub const UIA_ASSET_ISSUER_PERMISSION_MASK: u16 = 0x064f
+pub const DEFAULT_UIA_ASSET_ISSUER_PERMISSION: u16 = 0x004f
+pub const NON_UIA_ONLY_ISSUER_PERMISSION_MASK: u16 = 0xf9b0
+pub const PERMISSION_ONLY_MASK: u16 = 0x7820
+pub const VALID_FLAGS_MASK: u16 = 0x87df
+pub const UIA_VALID_FLAGS_MASK: u16 = 0x064f
+
+/// A vote_id_type: lower 8 bits type, upper 24 bits instance.
+@derive(Copy, Eq, Ord, Hash)
+pub struct VoteId {
+    pub content: u32 = 0
+}
+
+pub const VOTE_TYPE_COMMITTEE: u8 = 0
+pub const VOTE_TYPE_WITNESS: u8 = 1
+pub const VOTE_TYPE_WORKER: u8 = 2
+pub const VOTE_TYPE_COUNT: u8 = 3
+
+pub fn VoteId.new(vote_type: u8, instance: u32) -> VoteId {
+    VoteId { content: (instance << 8) | vote_type.to_u32() }
+}
+
+pub fn VoteId.vote_type(v: VoteId) -> u8 { (v.content & 0xff).to_u8() }
+pub fn VoteId.instance(v: VoteId) -> u32 { v.content >> 8 }
+
+pub fn VoteId.to_string(v: VoteId) -> str {
+    "${v.vote_type()}:${v.instance()}"
+}
+
+pub fn VoteId.parse(s: str) -> VoteId fails { std.Malformed, std.NotFound, std.Overflow } {
+    let p = s.split_once(":")?
+    let typ = std.num.parse_u64(p.before)?.to_u8()
+    let inst = std.num.parse_u64(p.after)?.to_u32()
+    VoteId.new(typ, inst)
+}
+
+/// time_point_sec: seconds since epoch, with max sentinel matching fc.
+@derive(Copy, Eq, Ord)
+pub struct TimePointSec {
+    pub sec_since_epoch: u32 = 0
+}
+
+pub fn TimePointSec.maximum() -> TimePointSec { TimePointSec { sec_since_epoch: 0xffffffff } }
+pub fn TimePointSec.sec(t: TimePointSec) -> u64 { t.sec_since_epoch.to_u64() }
+pub fn TimePointSec.is_max(t: TimePointSec) -> bool { t.sec_since_epoch == 0xffffffff }
+
+/// Reduced signed ratio matching boost::rational<int32_t>.
+@derive(Copy, Eq, Ord)
+pub struct Ratio {
+    pub numerator: i64
+    pub denominator: i64
+}
+
+pub fn Ratio.new(numerator: i64, denominator: i64) -> Ratio fails { std.DivByZero } {
+    if denominator == 0 { fail std.DivByZero {} }
+    Ratio { numerator: numerator, denominator: denominator }
+}
+
+pub fn Ratio.inverted(r: Ratio) -> Ratio {
+    Ratio { numerator: r.denominator, denominator: r.numerator }
+}
+
+test "object id packing matches graphene layout" {
+    let id = ObjectId.from_parts(1, 2, 7)?
+    assert id.space() == 1
+    assert id.object_type() == 2
+    assert id.instance() == 7
+    assert id.number == (1u64 << 56) | (2u64 << 48) | 7
+}
+
+test "typed helper builds protocol account id" {
+    let id = account_id(42)
+    assert id.space() == 1 && id.object_type() == 2 && id.instance() == 42
+    assert asset_id(3).object_type() == 3
+}
+
+test "vote id round trips" {
+    let v = VoteId.new(VOTE_TYPE_WITNESS, 17)
+    assert v.vote_type() == 1 && v.instance() == 17
+    assert v.to_string() == "1:17"
+    assert VoteId.parse("2:99")? == VoteId.new(2, 99)
+}

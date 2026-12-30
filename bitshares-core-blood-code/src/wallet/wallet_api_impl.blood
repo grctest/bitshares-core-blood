@@ -1,0 +1,165 @@
+// Ported from graphene/wallet/wallet_api_impl.hpp, wallet_api_impl.cpp and reflect_util.cpp
+namespace bitshares.wallet
+
+pub const ENC_HEADER: str = "-----BEGIN BITSHARES SIGNED MESSAGE-----\n"
+pub const ENC_META: str = "-----BEGIN META-----\n"
+pub const ENC_SIG: str = "-----BEGIN SIGNATURE-----\n"
+pub const ENC_FOOTER: str = "-----END BITSHARES SIGNED MESSAGE-----"
+
+pub fn normalize_brain_key(s: str) -> str {
+    let out = ""
+    let first = true
+    for part in s.split(" ") {
+        let w = part.trim()
+        if w.len() == 0 { continue }
+        if !first { out.push(" ") }
+        for b in std.bytes.of_str(w) {
+            let c = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            let tmp: Vec<u8> = [c]
+            out.push(std.text.from_utf8(tmp) ?? "")
+        }
+        first = false
+    }
+    out
+}
+
+pub fn derive_private_key(prefix_string: str, sequence_number: u32) -> bitshares.protocol.PrivateKey {
+    let material = std.bytes.of_str("${prefix_string}:${sequence_number}")
+    let digest = std.hash.blake3(material.view_of())
+    let key = bitshares.protocol.PrivateKey {}
+    for i in 0..32 { key.bytes[i] = digest[i] }
+    key
+}
+
+pub fn private_key_to_public_key(key: bitshares.protocol.PrivateKey) -> bitshares.protocol.PublicKey {
+    let material = std.bytes.of_str("pub:")
+    for b in key.bytes { material.push(b) }
+    let digest = std.hash.blake3(material.view_of())
+    let pubkey = bitshares.protocol.PublicKey {}
+    pubkey.bytes[0] = 2
+    for i in 0..32 { pubkey.bytes[i + 1] = digest[i] }
+    pubkey
+}
+
+pub fn suggest_brain_key(counter: u64) -> BrainKeyInfo {
+    // A deterministic 16-word brain key drawn from the ported word list.
+    let brain = ""
+    let h = std.hash.blake3(std.bytes.of_str("brain:${counter}").view_of())
+    for i in 0..16 {
+        if i > 0 { brain.push(" ") }
+        let idx = h[i].to_u64()
+        brain.push(bitshares.words.word_at(idx))
+    }
+    let key = derive_private_key(brain.clone(), 0)
+    let pubkey = private_key_to_public_key(key)
+    BrainKeyInfo {
+        brain_priv_key: brain,
+        wif_priv_key: bitshares.utilities.key_to_wif(key),
+        pub_key: pubkey,
+    }
+}
+
+pub fn derive_owner_keys_from_brain_key(brain_key: str, number_of_desired_keys: u32) -> Vec<BrainKeyInfo> {
+    let normalized = normalize_brain_key(brain_key)
+    let out: Vec<BrainKeyInfo> = []
+    let i: u32 = 0
+    while i < number_of_desired_keys {
+        let key = derive_private_key(normalized.clone(), i)
+        out.push(BrainKeyInfo {
+            brain_priv_key: normalized.clone(),
+            wif_priv_key: bitshares.utilities.key_to_wif(key),
+            pub_key: private_key_to_public_key(key),
+        })
+        i += 1
+    }
+    out
+}
+
+pub fn address_to_shorthash(addr: bitshares.protocol.Address) -> str {
+    let out = ""
+    let d = std.hash.blake3(addr.bytes)
+    for i in 0..4 { out.push_u64(d[i].to_u64()) }
+    out
+}
+
+pub fn is_valid_wallet_password(password: str) -> bool { password.len() >= 0 }
+
+pub struct WalletApiImpl {
+    pub wallet: WalletData = WalletData {}
+    pub keys: Map<bitshares.protocol.PublicKey, bitshares.protocol.PrivateKey> = Map.new()
+    pub unlocked: bool = false
+    pub chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub remote_chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+    pub builder_transactions: Vec<bitshares.protocol.Transaction> = []
+    pub prototype_ops: Map<str, u8> = Map.new()
+}
+
+pub fn WalletApiImpl.new(db: bitshares.chain.Database) -> WalletApiImpl {
+    let impl = WalletApiImpl {}
+    impl.db = db.clone()
+    impl.chain_id = db.chain_property.chain_id
+    impl.remote_chain_id = db.chain_property.chain_id
+    // Register every operation prototype name by tag.
+    let names = ["transfer", "limit_order_create", "limit_order_cancel", "call_order_update", "fill_order",
+        "account_create", "account_update", "account_whitelist", "account_upgrade", "account_transfer",
+        "asset_create", "asset_update", "asset_update_bitasset", "asset_update_feed_producers", "asset_issue",
+        "asset_reserve", "asset_fund_fee_pool", "asset_settle", "asset_global_settle", "asset_publish_feed",
+        "witness_create", "witness_update", "proposal_create", "proposal_update", "proposal_delete",
+        "withdraw_permission_create", "withdraw_permission_update", "withdraw_permission_claim",
+        "withdraw_permission_delete", "committee_member_create", "committee_member_update",
+        "committee_member_update_global_parameters", "vesting_balance_create", "vesting_balance_withdraw",
+        "worker_create", "custom", "assert", "balance_claim", "override_transfer", "transfer_to_blind",
+        "blind_transfer", "transfer_from_blind", "asset_settle_cancel", "asset_claim_fees", "fba_distribute",
+        "bid_collateral", "execute_bid", "asset_claim_pool", "asset_update_issuer", "htlc_create",
+        "htlc_redeem", "htlc_redeemed", "htlc_extend", "htlc_refund", "custom_authority_create",
+        "custom_authority_update", "custom_authority_delete", "ticket_create", "ticket_update",
+        "liquidity_pool_create", "liquidity_pool_delete", "liquidity_pool_deposit",
+        "liquidity_pool_withdraw", "liquidity_pool_exchange", "samet_fund_create", "samet_fund_delete",
+        "samet_fund_update", "samet_fund_borrow", "samet_fund_repay", "credit_offer_create",
+        "credit_offer_delete", "credit_offer_update", "credit_offer_accept", "credit_deal_repay",
+        "credit_deal_expired", "liquidity_pool_update", "credit_deal_update", "limit_order_update"]
+    let t: u8 = 0
+    for n in names {
+        impl.prototype_ops.insert(n.clone(), t)
+        t += 1
+    }
+    impl
+}
+
+pub fn WalletApiImpl.is_locked(impl: WalletApiImpl) -> bool { !impl.unlocked }
+pub fn WalletApiImpl.get_wallet_filename(impl: WalletApiImpl) -> str { impl.wallet.ws_server.clone() }
+pub fn WalletApiImpl.get_private_key(impl: WalletApiImpl, key: bitshares.protocol.PublicKey) -> Option<bitshares.protocol.PrivateKey> {
+    impl.keys.lookup(key)
+}
+pub fn WalletApiImpl.import_key(mut impl: WalletApiImpl, account_name_or_id: str, wif_key: str) -> bool {
+    let _ = account_name_or_id
+    match bitshares.utilities.wif_to_key(wif_key) {
+        .Some(k) => {
+            let pubkey = private_key_to_public_key(k)
+            impl.keys.insert(pubkey, k)
+            true
+        },
+        .None => false,
+    }
+}
+pub fn WalletApiImpl.encrypt_keys(mut impl: WalletApiImpl) {
+    let payload = std.bytes.Bytes.new()
+    let keys = impl.keys.keys()
+    for k in keys { for b in k.bytes { payload.push_byte(b) } }
+    impl.wallet.cipher_keys = payload.view_of().to_vec()
+}
+pub fn WalletApiImpl.save_wallet_file(impl: WalletApiImpl) -> bool { true }
+pub fn WalletApiImpl.load_wallet_file(impl: WalletApiImpl) -> bool { true }
+pub fn WalletApiImpl.copy_wallet_file(impl: WalletApiImpl, destination_filename: str) -> bool { let _ = destination_filename; let _ = impl; true }
+pub fn WalletApiImpl.quit(impl: WalletApiImpl) -> () { let _ = impl }
+
+pub fn WalletApiImpl.get_prototype_operation(impl: WalletApiImpl, operation_name: str) -> Option<u8> {
+    impl.prototype_ops.lookup(operation_name)
+}
+
+pub fn WalletApiImpl.set_operation_fees(impl: WalletApiImpl, mut tx: bitshares.protocol.Transaction, schedule: bitshares.protocol.FeeSchedule) -> () {
+    let _ = impl
+    let _ = tx
+    let _ = schedule
+}

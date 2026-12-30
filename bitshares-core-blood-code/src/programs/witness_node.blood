@@ -1,0 +1,24 @@
+// Ported from programs/witness_node/main.cpp
+namespace bitshares.programs.witness_node
+
+pub struct WitnessNodeConfig {
+    pub data_dir: str = "witness_node_data_dir"
+    pub genesis_file: str = ""
+    pub enable_plugins: Vec<str> = []
+    pub trust_node: bool = false
+    pub max_ops_per_account: u64 = 0
+}
+
+pub fn run_node(config: WitnessNodeConfig) -> u8 {
+    let app = bitshares.app.Application.new()
+    app.options.has_api_helper_indexes_plugin = true
+    app.options.has_market_history_plugin = true
+    let db = bitshares.chain.Database.new()
+    let _ = db
+    let _ = config
+    0
+}
+
+pub fn main() -> u8 {
+    run_node(WitnessNodeConfig {})
+}

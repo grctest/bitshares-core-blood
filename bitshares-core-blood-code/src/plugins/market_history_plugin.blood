@@ -1,0 +1,20 @@
+// Ported from plugins/market_history plugin implementation
+namespace bitshares.market_history
+
+pub struct MarketHistoryPlugin {
+    pub initialized: bool = false
+    pub running: bool = false
+    pub track_market: bool = false
+    pub buckets: Vec<u32> = [15, 60, 300, 3600, 86400]
+    pub max_history: u64 = 0
+}
+
+pub fn MarketHistoryPlugin.plugin_name(_p: MarketHistoryPlugin) -> str { "market_history" }
+pub fn MarketHistoryPlugin.plugin_description(_p: MarketHistoryPlugin) -> str { "Market history plugin" }
+pub fn MarketHistoryPlugin.plugin_initialize(mut p: MarketHistoryPlugin, options: Map<str, str>) {
+    if options.lookup_str("track-market") is .Some(_) { p.track_market = true }
+    p.initialized = true
+}
+pub fn MarketHistoryPlugin.plugin_startup(mut p: MarketHistoryPlugin) { p.running = true }
+pub fn MarketHistoryPlugin.plugin_shutdown(mut p: MarketHistoryPlugin) { p.running = false }
+pub fn MarketHistoryPlugin.get_market_history_buckets(p: MarketHistoryPlugin) -> Vec<u32> { p.buckets.clone() }

@@ -1,0 +1,90 @@
+// Ported from graphene/app/application.hpp and application.cpp
+namespace bitshares.app
+
+pub struct ApplicationOptions {
+    pub enable_subscribe_to_all: bool = false
+    pub has_api_helper_indexes_plugin: bool = false
+    pub has_market_history_plugin: bool = false
+    pub api_limit_get_account_history: u32 = 100
+    pub api_limit_get_account_history_operations: u32 = 100
+    pub api_limit_get_account_history_by_operations: u32 = 100
+    pub api_limit_get_relative_account_history: u32 = 100
+    pub api_limit_get_market_history: u32 = 200
+    pub api_limit_get_trade_history: u32 = 100
+    pub api_limit_get_trade_history_by_sequence: u32 = 100
+    pub api_limit_get_liquidity_pool_history: u32 = 101
+    pub api_limit_get_top_markets: u32 = 100
+    pub api_limit_get_assets: u32 = 101
+    pub api_limit_get_asset_holders: u32 = 100
+    pub api_limit_get_key_references: u32 = 100
+    pub api_limit_get_full_accounts: u32 = 50
+    pub api_limit_get_full_accounts_lists: u32 = 500
+    pub api_limit_get_full_accounts_subscribe: u32 = 100
+    pub api_limit_get_top_voters: u32 = 200
+    pub api_limit_get_limit_orders: u32 = 300
+    pub api_limit_get_limit_orders_by_account: u32 = 101
+    pub api_limit_get_account_limit_orders: u32 = 101
+    pub api_limit_get_grouped_limit_orders: u32 = 101
+    pub api_limit_get_order_book: u32 = 50
+    pub api_limit_get_call_orders: u32 = 300
+    pub api_limit_get_settle_orders: u32 = 300
+    pub api_limit_get_collateral_bids: u32 = 100
+    pub api_limit_lookup_accounts: u32 = 1000
+    pub api_limit_lookup_witness_accounts: u32 = 1000
+    pub api_limit_lookup_committee_member_accounts: u32 = 1000
+    pub api_limit_lookup_vote_ids: u32 = 1000
+    pub api_limit_list_htlcs: u32 = 100
+    pub api_limit_get_htlc_by: u32 = 100
+    pub api_limit_get_withdraw_permissions_by_giver: u32 = 101
+    pub api_limit_get_withdraw_permissions_by_recipient: u32 = 101
+    pub api_limit_get_tickets: u32 = 101
+    pub api_limit_get_liquidity_pools: u32 = 101
+    pub api_limit_get_samet_funds: u32 = 101
+    pub api_limit_get_credit_offers: u32 = 101
+    pub api_limit_get_storage_info: u32 = 101
+}
+
+pub fn ApplicationOptions.get_default() -> ApplicationOptions { ApplicationOptions {} }
+
+pub struct ApiAccessInfo {
+    pub username: str = ""
+    pub password: str = ""
+    pub allowed_apis: Vec<str> = []
+}
+
+pub struct ApiAccess {
+    pub permission_map: Map<str, ApiAccessInfo> = Map.new()
+}
+
+pub struct Application {
+    pub options: ApplicationOptions = ApplicationOptions {}
+    pub database: bitshares.chain.Database = bitshares.chain.Database {}
+    pub plugins: Map<str, bool> = Map.new()
+    pub data_dir: str = ""
+    pub websocket_port: u32 = 8090
+    pub producing_blocks: bool = false
+    pub node_info: str = "BitShares node"
+    pub finished_syncing: bool = true
+    pub api_access: ApiAccess = ApiAccess {}
+}
+
+pub fn Application.new() -> Application { Application {} }
+
+pub fn Application.set_program_options(app: Application) -> () { let _ = app }
+pub fn Application.initialize(mut app: Application, data_dir: str, options: Map<str, str>) {
+    app.data_dir = data_dir.clone()
+    options.for_each { k, v => app.plugins.insert(k.clone(), v.len() > 0) }
+}
+pub fn Application.startup(app: Application) -> () { let _ = app }
+pub fn Application.enable_plugin(mut app: Application, name: str) { app.plugins.insert(name.clone(), true) }
+pub fn Application.is_plugin_enabled(app: Application, name: str) -> bool { app.plugins.lookup(name) ?? false }
+pub fn Application.p2p_node(app: Application) -> bitshares.net.Node { bitshares.net.Node {} }
+pub fn Application.chain_database(app: Application) -> bitshares.chain.Database { app.database.clone() }
+pub fn Application.get_websocket_port(app: Application) -> u32 { app.websocket_port }
+pub fn Application.set_api_limit(app: Application) -> () { let _ = app }
+pub fn Application.set_block_production(mut app: Application, producing: bool) { app.producing_blocks = producing }
+pub fn Application.get_api_access_info(app: Application, username: str) -> Option<ApiAccessInfo> { app.api_access.permission_map.lookup_str(username) }
+pub fn Application.set_api_access_info(mut app: Application, username: str, info: ApiAccessInfo) { app.api_access.permission_map.insert(username.clone(), info.clone()) }
+pub fn Application.is_finished_syncing(app: Application) -> bool { app.finished_syncing }
+pub fn Application.get_options(app: Application) -> ApplicationOptions { app.options.clone() }
+pub fn Application.get_node_info(app: Application) -> str { app.node_info.clone() }

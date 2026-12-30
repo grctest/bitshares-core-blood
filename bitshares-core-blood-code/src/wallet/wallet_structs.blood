@@ -1,0 +1,150 @@
+// Ported from graphene/wallet/wallet_structs.hpp
+namespace bitshares.wallet
+
+pub struct PlainKeys {
+    pub keys: Map<bitshares.protocol.PublicKey, str> = Map.new()
+    pub checksum: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+}
+
+pub struct BrainKeyInfo {
+    pub brain_priv_key: str = ""
+    pub wif_priv_key: str = ""
+    pub pub_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+}
+
+pub struct BlindConfirmationOutput {
+    pub label: str = ""
+    pub pub_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub decrypted_memo: bitshares.protocol.StealthConfirmationMemoData = bitshares.protocol.StealthConfirmationMemoData {}
+    pub confirmation: bitshares.protocol.StealthConfirmation = bitshares.protocol.StealthConfirmation {}
+    pub auth: bitshares.protocol.Authority = bitshares.protocol.Authority {}
+    pub confirmation_receipt: str = ""
+}
+
+pub struct BlindConfirmation {
+    pub trx: bitshares.protocol.SignedTransaction = bitshares.protocol.SignedTransaction {}
+    pub outputs: Vec<BlindConfirmationOutput> = []
+}
+
+pub struct BlindReceipt {
+    pub date: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub from_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub from_label: str = ""
+    pub to_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub to_label: str = ""
+    pub amount: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+    pub memo: str = ""
+    pub control_authority: bitshares.protocol.Authority = bitshares.protocol.Authority {}
+    pub data: bitshares.protocol.StealthConfirmationMemoData = bitshares.protocol.StealthConfirmationMemoData {}
+    pub used: bool = false
+    pub conf: bitshares.protocol.StealthConfirmation = bitshares.protocol.StealthConfirmation {}
+}
+
+pub struct KeyLabel {
+    pub label: str = ""
+    pub key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+}
+
+pub struct WalletData {
+    pub chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub my_accounts: Map<bitshares.protocol.ObjectId, bitshares.chain.AccountObject> = Map.new()
+    pub cipher_keys: Vec<u8> = []
+    pub extra_keys: Map<bitshares.protocol.ObjectId, Vec<bitshares.protocol.PublicKey>> = Map.new()
+    pub pending_account_registrations: Map<str, Vec<str>> = Map.new()
+    pub pending_witness_registrations: Map<str, str> = Map.new()
+    pub labeled_keys: Vec<KeyLabel> = []
+    pub blind_receipts: Vec<BlindReceipt> = []
+    pub ws_server: str = "ws://localhost:8090"
+    pub ws_user: str = ""
+    pub ws_password: str = ""
+}
+
+pub fn WalletData.my_account_ids(mut data: WalletData) -> Vec<bitshares.protocol.ObjectId> {
+    let ids: Vec<bitshares.protocol.ObjectId> = []
+    let keys = data.my_accounts.keys()
+    for k in keys { ids.push(k) }
+    ids
+}
+
+pub fn WalletData.update_account(mut data: WalletData, acct: bitshares.chain.AccountObject) -> bool {
+    let fresh = data.my_accounts.lookup(acct.id) is .None
+    data.my_accounts.insert(acct.id, acct.clone())
+    fresh
+}
+
+pub struct ExportedAccountKeys {
+    pub account_name: str = ""
+    pub encrypted_private_keys: Vec<Vec<u8>> = []
+    pub public_keys: Vec<bitshares.protocol.PublicKey> = []
+}
+
+pub struct ExportedKeys {
+    pub password_checksum: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub account_keys: Vec<ExportedAccountKeys> = []
+}
+
+pub struct ApprovalDelta {
+    pub active_approvals_to_add: Vec<str> = []
+    pub active_approvals_to_remove: Vec<str> = []
+    pub owner_approvals_to_add: Vec<str> = []
+    pub owner_approvals_to_remove: Vec<str> = []
+    pub key_approvals_to_add: Vec<str> = []
+    pub key_approvals_to_remove: Vec<str> = []
+}
+
+pub struct WorkerVoteDelta {
+    pub vote_for: Vec<bitshares.protocol.ObjectId> = []
+    pub vote_against: Vec<bitshares.protocol.ObjectId> = []
+    pub vote_abstain: Vec<bitshares.protocol.ObjectId> = []
+}
+
+pub struct SignedBlockWithInfo {
+    pub block: bitshares.protocol.SignedBlock = bitshares.protocol.SignedBlock {}
+    pub block_id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+    pub signing_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub transaction_ids: Vec<bitshares.protocol.Ripemd160> = []
+}
+
+pub struct VestingBalanceObjectWithInfo {
+    pub vbo: bitshares.chain.VestingBalanceObject = bitshares.chain.VestingBalanceObject {}
+    pub allowed_withdraw: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+    pub allowed_withdraw_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub struct SignedMessageMeta {
+    pub account: str = ""
+    pub memo_key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
+    pub block: u32 = 0
+    pub time: str = ""
+}
+
+pub struct SignedMessage {
+    pub message: str = ""
+    pub meta: SignedMessageMeta = SignedMessageMeta {}
+    pub signature: Option<bitshares.protocol.Signature> = .None
+}
+
+pub fn SignedMessage.digest(s: SignedMessage) -> bitshares.protocol.Sha256 {
+    let bytes = std.bytes.of_str(s.message)
+    for b in std.bytes.of_str(s.meta.account) { bytes.push(b) }
+    bitshares.protocol.Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+}
+
+pub struct OperationDetail {
+    pub memo: str = ""
+    pub description: str = ""
+    pub op: bitshares.chain.OperationHistoryObject = bitshares.chain.OperationHistoryObject {}
+}
+
+pub struct OperationDetailEx {
+    pub memo: str = ""
+    pub description: str = ""
+    pub op: bitshares.chain.OperationHistoryObject = bitshares.chain.OperationHistoryObject {}
+    pub transaction_id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+}
+
+pub struct AccountHistoryOperationDetail {
+    pub total_count: u32 = 0
+    pub result_count: u32 = 0
+    pub details: Vec<OperationDetailEx> = []
+}

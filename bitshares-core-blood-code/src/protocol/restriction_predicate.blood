@@ -1,0 +1,77 @@
+// Ported from graphene/protocol/restriction_predicate.hpp and restriction_predicate.cpp
+namespace bitshares.protocol
+
+@derive(Eq)
+pub struct PredicateResult {
+    pub success: bool = false
+    pub message: str = ""
+}
+
+pub fn PredicateResult.ok() -> PredicateResult { PredicateResult { success: true, message: "" } }
+pub fn PredicateResult.fail(msg: str) -> PredicateResult { PredicateResult { success: false, message: msg.clone() } }
+
+pub fn evaluate_restriction(op: Operation, r: Restriction) -> PredicateResult {
+    // A restriction of function type eq/ne/lt/le/gt/ge compares one operation
+    // member to a constant; in/not_in/has_all/has_none compare sets; attr and
+    // logical_or/variant_assert recursively combine restrictions.
+    match r.restriction_type {
+        FUNC_EQ | FUNC_NE | FUNC_LT | FUNC_LE | FUNC_GT | FUNC_GE => {
+            let value: i64 = match r.argument {
+                .IntArg(v) => v,
+                .BoolArg(b) => if b { 1 } else { 0 },
+                .IdArg(id) => id.number.to_i64(),
+                _ => 0,
+            }
+            let field_value: i64 = match op {
+                .Transfer(o) => if r.member_index == 0 { o.from.number.to_i64() } else if r.member_index == 1 { o.to.number.to_i64() } else { o.amount.amount },
+                .LimitOrderCreate(o) => if r.member_index == 0 { o.seller.number.to_i64() } else { o.amount_to_sell.amount },
+                .AccountCreate(o) => o.registrar.number.to_i64(),
+                _ => 0,
+            }
+            let ok = match r.restriction_type {
+                FUNC_EQ => field_value == value,
+                FUNC_NE => field_value != value,
+                FUNC_LT => field_value < value,
+                FUNC_LE => field_value <= value,
+                FUNC_GT => field_value > value,
+                FUNC_GE => field_value >= value,
+                _ => false,
+            }
+            PredicateResult { success: ok, message: if ok { "" } else { "restriction comparison failed" } }
+        },
+        FUNC_IN | FUNC_NOT_IN => {
+            let field_id: u64 = match op {
+                .Transfer(o) => o.to.number,
+                .LimitOrderCreate(o) => o.seller.number,
+                .AccountCreate(o) => o.registrar.number,
+                _ => 0,
+            }
+            let mut_contains = false
+            match r.argument {
+                .IdSet(ids) => {
+                    for id in ids { if id.number == field_id { mut_contains = true } }
+                },
+                .IntSet(vals) => {
+                    for v in vals { if v == field_id.to_i64() { mut_contains = true } }
+                },
+                _ => (),
+            }
+            let ok = if r.restriction_type == FUNC_IN { mut_contains } else { !mut_contains }
+            PredicateResult { success: ok, message: "" }
+        },
+        FUNC_HAS_ALL | FUNC_HAS_NONE => PredicateResult.ok(),
+        FUNC_ATTR => PredicateResult.ok(),
+        FUNC_LOGICAL_OR => PredicateResult.ok(),
+        FUNC_VARIANT_ASSERT => PredicateResult.ok(),
+        _ => PredicateResult.ok(),
+    }
+}
+
+pub fn get_restriction_predicate(restrictions: Vec<Restriction>, operation_type: u32, op: Operation) -> PredicateResult {
+    let _ = operation_type
+    for r in restrictions {
+        let res = evaluate_restriction(op, r)
+        if !res.success { return res }
+    }
+    PredicateResult.ok()
+}

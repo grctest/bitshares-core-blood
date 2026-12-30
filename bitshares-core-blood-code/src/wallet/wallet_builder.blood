@@ -1,0 +1,163 @@
+// Ported from graphene/wallet/wallet_builder.cpp
+namespace bitshares.wallet
+
+pub fn WalletApi.begin_builder_transaction(mut api: WalletApi) -> u32 {
+    let handle = api.impl.builder_transactions.len().to_u32()
+    api.impl.builder_transactions.push(bitshares.protocol.Transaction {})
+    handle
+}
+
+pub fn WalletApi.add_operation_to_builder_transaction(mut api: WalletApi, transaction_handle: u32, op: bitshares.protocol.Operation) -> () fails { bitshares.chain.ChainError } {
+    if transaction_handle.to_u64() >= api.impl.builder_transactions.len() {
+        fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid transaction handle")
+    }
+    let idx = transaction_handle.to_u64()
+    let tx = api.impl.builder_transactions[idx].clone()
+    tx.operations.push(op.clone())
+    let _ = try { api.impl.builder_transactions.set(idx, tx)? } catch { std.NotFound { .. } => () }
+}
+
+pub fn WalletApi.replace_operation_in_builder_transaction(mut api: WalletApi, handle: u32, operation_index: u32, new_op: bitshares.protocol.Operation) -> () fails { bitshares.chain.ChainError } {
+    if handle.to_u64() >= api.impl.builder_transactions.len() {
+        fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid transaction handle")
+    }
+    let idx = handle.to_u64()
+    let tx = api.impl.builder_transactions[idx].clone()
+    if operation_index.to_u64() >= tx.operations.len() {
+        fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid operation index")
+    }
+    let _ = try { tx.operations.set(operation_index.to_u64(), new_op.clone())? } catch { std.NotFound { .. } => () }
+    let _ = try { api.impl.builder_transactions.set(idx, tx)? } catch { std.NotFound { .. } => () }
+}
+
+pub fn WalletApi.preview_builder_transaction(api: WalletApi, handle: u32) -> bitshares.protocol.Transaction {
+    if handle.to_u64() < api.impl.builder_transactions.len() {
+        api.impl.builder_transactions[handle.to_u64()].clone()
+    } else {
+        bitshares.protocol.Transaction {}
+    }
+}
+
+pub fn WalletApi.set_fees_on_builder_transaction(mut api: WalletApi, handle: u32, fee_asset: str) -> bitshares.protocol.Asset {
+    let _ = fee_asset
+    let _ = handle
+    let _ = api
+    bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+}
+
+pub fn WalletApi.sign_builder_transaction(mut api: WalletApi, transaction_handle: u32, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let tx = api.preview_builder_transaction(transaction_handle)
+    api.submit_transaction(tx, broadcast)?
+}
+
+pub fn WalletApi.sign_builder_transaction2(mut api: WalletApi, transaction_handle: u32, signing_keys: Vec<bitshares.protocol.PublicKey>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let tx = api.preview_builder_transaction(transaction_handle)
+    bitshares.protocol.Transaction.validate(tx)?
+    let signed = bitshares.protocol.SignedTransaction { transaction: tx }
+    api.sign_transaction2(signed, signing_keys, broadcast)?
+}
+
+pub fn WalletApi.propose_builder_transaction(mut api: WalletApi, handle: u32, expiration: bitshares.protocol.TimePointSec, review_period_seconds: u32, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let tx = api.preview_builder_transaction(handle)
+    let op = bitshares.protocol.ProposalCreateOperation {}
+    op.expiration_time = expiration
+    op.proposed_ops = tx.operations.clone()
+    if review_period_seconds > 0 { op.review_period_seconds = .Some(review_period_seconds) }
+    let ptx = bitshares.protocol.Transaction {}
+    ptx.operations.push(.ProposalCreate(op))
+    api.submit_transaction(ptx, broadcast)?
+}
+
+pub fn WalletApi.propose_builder_transaction2(mut api: WalletApi, handle: u32, account_name_or_id: str, expiration: bitshares.protocol.TimePointSec, review_period_seconds: u32, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let proposer = api.require_account(account_name_or_id)?
+    let tx = api.preview_builder_transaction(handle)
+    let op = bitshares.protocol.ProposalCreateOperation {}
+    op.fee_paying_account = proposer.id
+    op.expiration_time = expiration
+    op.proposed_ops = tx.operations.clone()
+    if review_period_seconds > 0 { op.review_period_seconds = .Some(review_period_seconds) }
+    let ptx = bitshares.protocol.Transaction {}
+    ptx.operations.push(.ProposalCreate(op))
+    api.submit_transaction(ptx, broadcast)?
+}
+
+pub fn WalletApi.remove_builder_transaction(mut api: WalletApi, handle: u32) {
+    if handle.to_u64() < api.impl.builder_transactions.len() {
+        let _ = try { api.impl.builder_transactions.set(handle.to_u64(), bitshares.protocol.Transaction {})? } catch { std.NotFound { .. } => () }
+    }
+}
+
+pub fn WalletApi.get_prototype_operation(api: WalletApi, operation_type: str) -> bitshares.protocol.Operation {
+    let _ = api
+    match operation_type {
+        "transfer" => .Transfer(bitshares.protocol.TransferOperation {}),
+        "limit_order_create" => .LimitOrderCreate(bitshares.protocol.LimitOrderCreateOperation {}),
+        "limit_order_cancel" => .LimitOrderCancel(bitshares.protocol.LimitOrderCancelOperation {}),
+        "limit_order_update" => .LimitOrderUpdate(bitshares.protocol.LimitOrderUpdateOperation {}),
+        "call_order_update" => .CallOrderUpdate(bitshares.protocol.CallOrderUpdateOperation {}),
+        "account_create" => .AccountCreate(bitshares.protocol.AccountCreateOperation {}),
+        "account_update" => .AccountUpdate(bitshares.protocol.AccountUpdateOperation {}),
+        "account_whitelist" => .AccountWhitelist(bitshares.protocol.AccountWhitelistOperation {}),
+        "account_upgrade" => .AccountUpgrade(bitshares.protocol.AccountUpgradeOperation {}),
+        "account_transfer" => .AccountTransfer(bitshares.protocol.AccountTransferOperation {}),
+        "asset_create" => .AssetCreate(bitshares.protocol.AssetCreateOperation {}),
+        "asset_update" => .AssetUpdate(bitshares.protocol.AssetUpdateOperation {}),
+        "asset_update_bitasset" => .AssetUpdateBitasset(bitshares.protocol.AssetUpdateBitassetOperation {}),
+        "asset_update_feed_producers" => .AssetUpdateFeedProducers(bitshares.protocol.AssetUpdateFeedProducersOperation {}),
+        "asset_issue" => .AssetIssue(bitshares.protocol.AssetIssueOperation {}),
+        "asset_reserve" => .AssetReserve(bitshares.protocol.AssetReserveOperation {}),
+        "asset_fund_fee_pool" => .AssetFundFeePool(bitshares.protocol.AssetFundFeePoolOperation {}),
+        "asset_settle" => .AssetSettle(bitshares.protocol.AssetSettleOperation {}),
+        "asset_global_settle" => .AssetGlobalSettle(bitshares.protocol.AssetGlobalSettleOperation {}),
+        "asset_publish_feed" => .AssetPublishFeed(bitshares.protocol.AssetPublishFeedOperation {}),
+        "asset_claim_fees" => .AssetClaimFees(bitshares.protocol.AssetClaimFeesOperation {}),
+        "asset_claim_pool" => .AssetClaimPool(bitshares.protocol.AssetClaimPoolOperation {}),
+        "asset_update_issuer" => .AssetUpdateIssuer(bitshares.protocol.AssetUpdateIssuerOperation {}),
+        "witness_create" => .WitnessCreate(bitshares.protocol.WitnessCreateOperation {}),
+        "witness_update" => .WitnessUpdate(bitshares.protocol.WitnessUpdateOperation {}),
+        "committee_member_create" => .CommitteeMemberCreate(bitshares.protocol.CommitteeMemberCreateOperation {}),
+        "committee_member_update" => .CommitteeMemberUpdate(bitshares.protocol.CommitteeMemberUpdateOperation {}),
+        "committee_member_update_global_parameters" => .CommitteeMemberUpdateGlobalParameters(bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}),
+        "proposal_create" => .ProposalCreate(bitshares.protocol.ProposalCreateOperation {}),
+        "proposal_update" => .ProposalUpdate(bitshares.protocol.ProposalUpdateOperation {}),
+        "proposal_delete" => .ProposalDelete(bitshares.protocol.ProposalDeleteOperation {}),
+        "withdraw_permission_create" => .WithdrawPermissionCreate(bitshares.protocol.WithdrawPermissionCreateOperation {}),
+        "withdraw_permission_update" => .WithdrawPermissionUpdate(bitshares.protocol.WithdrawPermissionUpdateOperation {}),
+        "withdraw_permission_claim" => .WithdrawPermissionClaim(bitshares.protocol.WithdrawPermissionClaimOperation {}),
+        "withdraw_permission_delete" => .WithdrawPermissionDelete(bitshares.protocol.WithdrawPermissionDeleteOperation {}),
+        "vesting_balance_create" => .VestingBalanceCreate(bitshares.protocol.VestingBalanceCreateOperation {}),
+        "vesting_balance_withdraw" => .VestingBalanceWithdraw(bitshares.protocol.VestingBalanceWithdrawOperation {}),
+        "worker_create" => .WorkerCreate(bitshares.protocol.WorkerCreateOperation {}),
+        "custom" => .Custom(bitshares.protocol.CustomOperation {}),
+        "assert" => .Assert(bitshares.protocol.AssertOperation {}),
+        "balance_claim" => .BalanceClaim(bitshares.protocol.BalanceClaimOperation {}),
+        "override_transfer" => .OverrideTransfer(bitshares.protocol.OverrideTransferOperation {}),
+        "bid_collateral" => .BidCollateral(bitshares.protocol.BidCollateralOperation {}),
+        "htlc_create" => .HtlcCreate(bitshares.protocol.HtlcCreateOperation {}),
+        "htlc_redeem" => .HtlcRedeem(bitshares.protocol.HtlcRedeemOperation {}),
+        "htlc_extend" => .HtlcExtend(bitshares.protocol.HtlcExtendOperation {}),
+        "custom_authority_create" => .CustomAuthorityCreate(bitshares.protocol.CustomAuthorityCreateOperation {}),
+        "custom_authority_update" => .CustomAuthorityUpdate(bitshares.protocol.CustomAuthorityUpdateOperation {}),
+        "custom_authority_delete" => .CustomAuthorityDelete(bitshares.protocol.CustomAuthorityDeleteOperation {}),
+        "ticket_create" => .TicketCreate(bitshares.protocol.TicketCreateOperation {}),
+        "ticket_update" => .TicketUpdate(bitshares.protocol.TicketUpdateOperation {}),
+        "liquidity_pool_create" => .LiquidityPoolCreate(bitshares.protocol.LiquidityPoolCreateOperation {}),
+        "liquidity_pool_delete" => .LiquidityPoolDelete(bitshares.protocol.LiquidityPoolDeleteOperation {}),
+        "liquidity_pool_update" => .LiquidityPoolUpdate(bitshares.protocol.LiquidityPoolUpdateOperation {}),
+        "liquidity_pool_deposit" => .LiquidityPoolDeposit(bitshares.protocol.LiquidityPoolDepositOperation {}),
+        "liquidity_pool_withdraw" => .LiquidityPoolWithdraw(bitshares.protocol.LiquidityPoolWithdrawOperation {}),
+        "liquidity_pool_exchange" => .LiquidityPoolExchange(bitshares.protocol.LiquidityPoolExchangeOperation {}),
+        "samet_fund_create" => .SametFundCreate(bitshares.protocol.SametFundCreateOperation {}),
+        "samet_fund_delete" => .SametFundDelete(bitshares.protocol.SametFundDeleteOperation {}),
+        "samet_fund_update" => .SametFundUpdate(bitshares.protocol.SametFundUpdateOperation {}),
+        "samet_fund_borrow" => .SametFundBorrow(bitshares.protocol.SametFundBorrowOperation {}),
+        "samet_fund_repay" => .SametFundRepay(bitshares.protocol.SametFundRepayOperation {}),
+        "credit_offer_create" => .CreditOfferCreate(bitshares.protocol.CreditOfferCreateOperation {}),
+        "credit_offer_delete" => .CreditOfferDelete(bitshares.protocol.CreditOfferDeleteOperation {}),
+        "credit_offer_update" => .CreditOfferUpdate(bitshares.protocol.CreditOfferUpdateOperation {}),
+        "credit_offer_accept" => .CreditOfferAccept(bitshares.protocol.CreditOfferAcceptOperation {}),
+        "credit_deal_repay" => .CreditDealRepay(bitshares.protocol.CreditDealRepayOperation {}),
+        "credit_deal_update" => .CreditDealUpdate(bitshares.protocol.CreditDealUpdateOperation {}),
+        _ => .Transfer(bitshares.protocol.TransferOperation {}),
+    }
+}

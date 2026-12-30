@@ -1,0 +1,137 @@
+// Ported from graphene/protocol/fee_schedule.hpp, fee_schedule.cpp and fee_schedule_calc.cpp
+namespace bitshares.protocol
+
+/// Consolidated fee parameter record corresponding to one static_variant branch of
+/// graphaene::protocol::fee_parameters. Defaults mirror the C++ structs.
+@derive(Copy, Eq)
+pub struct FeeParameters {
+    pub tag: u8 = 0
+    pub fee: u64 = 0
+    pub basic_fee: u64 = 0
+    pub premium_fee: u64 = 0
+    pub price_per_kbyte: u32 = 0
+    pub price_per_byte: u32 = 0
+    pub price_per_output: u32 = 0
+    pub fee_per_day: u64 = 0
+    pub fee_per_kb: u64 = 0
+    pub membership_annual_fee: u64 = 0
+    pub membership_lifetime_fee: u64 = 0
+    pub symbol3: u64 = 0
+    pub symbol4: u64 = 0
+    pub long_symbol: u64 = 0
+}
+
+pub struct FeeSchedule {
+    pub parameters: Map<u8, FeeParameters> = Map.new()
+    pub scale: u32 = 10000
+}
+
+pub fn FeeSchedule.default_parameters() -> Map<u8, FeeParameters> {
+    let m: Map<u8, FeeParameters> = Map.new()
+    // Default schedule values ported from the operation fee_params_t defaults.
+    m.insert(0, FeeParameters { tag: 0, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: 10 * GRAPHENE_BLOCKCHAIN_PRECISION.to_u32() })
+    m.insert(1, FeeParameters { tag: 1, fee: 5 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(2, FeeParameters { tag: 2, fee: 0 })
+    m.insert(3, FeeParameters { tag: 3, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(5, FeeParameters { tag: 5, fee: 5 * GRAPHENE_BLOCKCHAIN_PRECISION, basic_fee: 5 * GRAPHENE_BLOCKCHAIN_PRECISION, premium_fee: 2000 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: GRAPHENE_BLOCKCHAIN_PRECISION.to_u32() })
+    m.insert(6, FeeParameters { tag: 6, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: GRAPHENE_BLOCKCHAIN_PRECISION.to_u32() })
+    m.insert(7, FeeParameters { tag: 7, fee: 300000 })
+    m.insert(8, FeeParameters { tag: 8, fee: 2000 * GRAPHENE_BLOCKCHAIN_PRECISION, membership_annual_fee: 2000 * GRAPHENE_BLOCKCHAIN_PRECISION, membership_lifetime_fee: 10000 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(9, FeeParameters { tag: 9, fee: 500 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(10, FeeParameters { tag: 10, symbol3: 500000 * GRAPHENE_BLOCKCHAIN_PRECISION, symbol4: 300000 * GRAPHENE_BLOCKCHAIN_PRECISION, long_symbol: 5000 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: 10 })
+    m.insert(11, FeeParameters { tag: 11, fee: 500 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: 10 })
+    m.insert(12, FeeParameters { tag: 12, fee: 500 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(13, FeeParameters { tag: 13, fee: 500 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(14, FeeParameters { tag: 14, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: GRAPHENE_BLOCKCHAIN_PRECISION.to_u32() })
+    m.insert(15, FeeParameters { tag: 15, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(16, FeeParameters { tag: 16, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(17, FeeParameters { tag: 17, fee: 100 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(18, FeeParameters { tag: 18, fee: 500 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(19, FeeParameters { tag: 19, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(20, FeeParameters { tag: 20, fee: 5000 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(21, FeeParameters { tag: 21, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(22, FeeParameters { tag: 22, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: 10 })
+    m.insert(23, FeeParameters { tag: 23, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: 10 })
+    m.insert(24, FeeParameters { tag: 24, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(25, FeeParameters { tag: 25, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(26, FeeParameters { tag: 26, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(27, FeeParameters { tag: 27, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: 10 })
+    m.insert(28, FeeParameters { tag: 28, fee: 0 })
+    m.insert(29, FeeParameters { tag: 29, fee: 5000 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(30, FeeParameters { tag: 30, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(31, FeeParameters { tag: 31, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(32, FeeParameters { tag: 32, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(33, FeeParameters { tag: 33, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(34, FeeParameters { tag: 34, fee: 5000 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(35, FeeParameters { tag: 35, fee: GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: 10 })
+    m.insert(36, FeeParameters { tag: 36, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(37, FeeParameters { tag: 37, fee: 0 })
+    m.insert(38, FeeParameters { tag: 38, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: 10 })
+    m.insert(39, FeeParameters { tag: 39, fee: 5 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_output: 5 * GRAPHENE_BLOCKCHAIN_PRECISION.to_u32() })
+    m.insert(40, FeeParameters { tag: 40, fee: 5 * GRAPHENE_BLOCKCHAIN_PRECISION, price_per_output: 5 * GRAPHENE_BLOCKCHAIN_PRECISION.to_u32() })
+    m.insert(41, FeeParameters { tag: 41, fee: 5 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(43, FeeParameters { tag: 43, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(45, FeeParameters { tag: 45, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(47, FeeParameters { tag: 47, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(48, FeeParameters { tag: 48, fee: 20 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(49, FeeParameters { tag: 49, fee: GRAPHENE_BLOCKCHAIN_PRECISION, fee_per_day: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(50, FeeParameters { tag: 50, fee: GRAPHENE_BLOCKCHAIN_PRECISION, fee_per_kb: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(52, FeeParameters { tag: 52, fee: GRAPHENE_BLOCKCHAIN_PRECISION, fee_per_day: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(54, FeeParameters { tag: 54, basic_fee: GRAPHENE_BLOCKCHAIN_PRECISION, price_per_byte: (GRAPHENE_BLOCKCHAIN_PRECISION / 10).to_u32() })
+    m.insert(55, FeeParameters { tag: 55, basic_fee: GRAPHENE_BLOCKCHAIN_PRECISION, price_per_byte: (GRAPHENE_BLOCKCHAIN_PRECISION / 10).to_u32() })
+    m.insert(56, FeeParameters { tag: 56, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(57, FeeParameters { tag: 57, fee: 50 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(58, FeeParameters { tag: 58, fee: 50 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(59, FeeParameters { tag: 59, fee: 50 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(60, FeeParameters { tag: 60, fee: 0 })
+    m.insert(61, FeeParameters { tag: 61, fee: GRAPHENE_BLOCKCHAIN_PRECISION / 10 })
+    m.insert(62, FeeParameters { tag: 62, fee: 5 * GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(63, FeeParameters { tag: 63, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(64, FeeParameters { tag: 64, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(65, FeeParameters { tag: 65, fee: 0 })
+    m.insert(66, FeeParameters { tag: 66, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(67, FeeParameters { tag: 67, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(68, FeeParameters { tag: 68, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(69, FeeParameters { tag: 69, fee: GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: GRAPHENE_BLOCKCHAIN_PRECISION.to_u32() })
+    m.insert(70, FeeParameters { tag: 70, fee: 0 })
+    m.insert(71, FeeParameters { tag: 71, fee: GRAPHENE_BLOCKCHAIN_PRECISION, price_per_kbyte: GRAPHENE_BLOCKCHAIN_PRECISION.to_u32() })
+    m.insert(72, FeeParameters { tag: 72, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(73, FeeParameters { tag: 73, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(75, FeeParameters { tag: 75, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(76, FeeParameters { tag: 76, fee: GRAPHENE_BLOCKCHAIN_PRECISION })
+    m.insert(77, FeeParameters { tag: 77, fee: (GRAPHENE_BLOCKCHAIN_PRECISION * 3) / 8 })
+    m
+}
+
+pub fn FeeSchedule.get_default() -> FeeSchedule {
+    FeeSchedule { parameters: FeeSchedule.default_parameters(), scale: 10000 }
+}
+
+pub fn FeeSchedule.zero_all_fees(mut s: FeeSchedule) {
+    let defaults = FeeSchedule.default_parameters()
+    let keys: Vec<u8> = []
+    defaults.for_each { k, _ => keys.push(k) }
+    for k in keys {
+        let p = defaults.get(k) ?? FeeParameters { tag: k }
+        s.parameters.insert(k, FeeParameters { tag: p.tag })
+    }
+    s.scale = 0
+}
+
+pub fn FeeSchedule.validate(s: FeeSchedule) -> () fails { AssertionFailed } {
+    if s.scale > GRAPHENE_100_PERCENT.to_u32() { fail AssertionFailed.new(ERR_FEE, "fee scale out of range") }
+}
+
+pub fn FeeSchedule.calculate_fee_core(s: FeeSchedule, op_tag: u8, op_fee: u64) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    let required_fee = op_fee
+    let scaled = if s.scale != GRAPHENE_100_PERCENT.to_u32() {
+        mul_div_floor(required_fee, s.scale.to_u64(), GRAPHENE_100_PERCENT)?
+    } else { required_fee }
+    if scaled > GRAPHENE_MAX_SHARE_SUPPLY.to_u64() { fail AssertionFailed.new(ERR_OVERFLOW, "scaled fee exceeds max supply") }
+    Asset.new(scaled.to_i64(), asset_id(0))
+}
+
+pub fn FeeSchedule.calculate_fee_asset(s: FeeSchedule, op_tag: u8, op_fee: u64, core_exchange_rate: Price) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    let base_fee = FeeSchedule.calculate_fee_core(s, op_tag, op_fee)?
+    Asset.mul_price_round_up(base_fee, core_exchange_rate)?
+}

@@ -1,0 +1,175 @@
+// Ported from graphene/chain/db_getter.cpp
+namespace bitshares.chain
+
+pub fn Database.get_core_dynamic_data(db: Database) -> AssetDynamicDataObject {
+    let core = db.get_core_asset()
+    db.asset_dynamic.lookup(core.dynamic_asset_data_id) ?? AssetDynamicDataObject {}
+}
+
+pub fn Database.get_global_properties(db: Database) -> GlobalPropertyObject {
+    db.global_property.clone()
+}
+
+pub fn Database.get_chain_properties(db: Database) -> ChainPropertyObject {
+    db.chain_property
+}
+
+pub fn Database.get_dynamic_global_properties(db: Database) -> DynamicGlobalPropertyObject {
+    db.dynamic_global_property
+}
+
+pub fn Database.get_node_properties(db: Database) -> NodePropertyObject {
+    db.node_properties
+}
+
+pub fn Database.block_interval(db: Database) -> u8 {
+    db.global_property.parameters.block_interval
+}
+
+/// Returns enabled custom authorities for `account` that are valid at `now`
+/// and whose operation type matches `operation_type`.
+pub fn Database.get_viable_custom_authorities(
+    db: Database,
+    account: bitshares.protocol.ObjectId,
+    operation_type: u32,
+    now: bitshares.protocol.TimePointSec
+) -> Vec<CustomAuthorityObject> {
+    let result: Vec<CustomAuthorityObject> = []
+    let ids = db.custom_authorities.keys()
+    for id in ids {
+        match db.custom_authorities.lookup(id) {
+            .Some(auth) => {
+                if auth.account == account
+                    && auth.operation_type == operation_type
+                    && auth.is_valid(now) {
+                    result.push(auth.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    result
+}
+
+pub fn Database.last_non_undoable_block_num(db: Database) -> u32 {
+    let undo_size = db.undo_db_size
+    let active = db.undo_db_active_sessions
+    let effective = if undo_size >= active { undo_size - active } else { 0 }
+    let head = db.head_block_num()
+    if head >= effective { head - effective } else { 0 }
+}
+
+pub fn Database.get_account_stats_by_owner(
+    db: Database,
+    owner: bitshares.protocol.ObjectId
+) -> Option<AccountStatisticsObject> {
+    let ids = db.account_stats.keys()
+    for id in ids {
+        match db.account_stats.lookup(id) {
+            .Some(s) => {
+                if s.owner == owner { return .Some(s) }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+pub fn Database.get_witness_schedule_object(db: Database) -> WitnessScheduleObject {
+    db.witness_schedule.clone()
+}
+
+/// Finds the limit order that represents an individual settlement fund for `a`.
+pub fn Database.find_settled_debt_order(
+    db: Database,
+    a: bitshares.protocol.ObjectId
+) -> Option<LimitOrderObject> {
+    let ids = db.limit_orders.keys()
+    for id in ids {
+        match db.limit_orders.lookup(id) {
+            .Some(order) => {
+                if order.is_settled_debt && order.receive_asset_id() == a {
+                    return .Some(order)
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Finds the call order with the lowest collateralization for the given
+/// bitasset. `_force_by_collateral_index` is accepted for API compatibility;
+/// the in-memory database always compares collateralization directly.
+pub fn Database.find_least_collateralized_short(
+    db: Database,
+    bitasset: AssetBitassetDataObject,
+    _force_by_collateral_index: bool
+) -> Option<CallOrderObject> {
+    let best: Option<CallOrderObject> = .None
+    let ids = db.call_orders.keys()
+    for id in ids {
+        match db.call_orders.lookup(id) {
+            .Some(order) => {
+                if order.debt_type() != bitasset.asset_id { continue }
+                match best {
+                    .Some(current) => {
+                        let oc = order.collateralization()
+                        let cc = current.collateralization()
+                        if bitshares.protocol.Price.cmp_price(oc, cc) == .Less {
+                            best = .Some(order)
+                        }
+                    },
+                    .None => { best = .Some(order) },
+                }
+            },
+            .None => (),
+        }
+    }
+    best
+}
+
+test "database getters expose genesis objects" {
+    let db = Database.new()
+    assert db.block_interval() == bitshares.protocol.GRAPHENE_DEFAULT_BLOCK_INTERVAL
+    assert db.get_core_asset().symbol == bitshares.protocol.GRAPHENE_SYMBOL
+    let core_dyn = db.get_core_dynamic_data()
+    assert core_dyn.id == db.get_core_asset().dynamic_asset_data_id
+    assert db.get_chain_properties().chain_id == db.get_chain_id()
+    assert db.get_dynamic_global_properties().head_block_number == 0
+    let stats = db.get_account_stats_by_owner(bitshares.protocol.account_id(0))
+    assert stats is .Some(_)
+    assert db.last_non_undoable_block_num() == 0
+}
+
+test "getters find least collateralized short" {
+    let db = Database.new()
+    let bitasset = AssetBitassetDataObject { asset_id: bitshares.protocol.asset_id(1) }
+    let o1 = CallOrderObject {
+        id: bitshares.protocol.ObjectId { number: 1 },
+        collateral: 300,
+        debt: 100,
+        call_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset { amount: 300, asset_id: bitshares.protocol.asset_id(0) },
+            quote: bitshares.protocol.Asset { amount: 100, asset_id: bitshares.protocol.asset_id(1) },
+        },
+    }
+    let o2 = CallOrderObject {
+        id: bitshares.protocol.ObjectId { number: 2 },
+        collateral: 200,
+        debt: 100,
+        call_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset { amount: 200, asset_id: bitshares.protocol.asset_id(0) },
+            quote: bitshares.protocol.Asset { amount: 100, asset_id: bitshares.protocol.asset_id(1) },
+        },
+    }
+    let o1_id = o1.id
+    let o2_id = o2.id
+    db.call_orders.insert(o1.id, o1)
+    db.call_orders.insert(o2.id, o2)
+    let least = db.find_least_collateralized_short(bitasset, true)
+    match least {
+        .Some(o) => assert o.id == o2_id,
+        .None => assert false,
+    }
+}

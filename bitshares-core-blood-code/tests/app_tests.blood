@@ -1,0 +1,61 @@
+namespace tests.app
+
+test "database api exposes chain state" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db)
+    let cp = api.get_chain_properties()
+    assert cp.id.is_null() == false
+    assert cp.chain_id.bytes.len() == 32
+    let gp = api.get_global_properties()
+    assert gp.parameters.block_interval == 5
+    let dgp = api.get_dynamic_global_properties()
+    assert dgp.head_block_number == 0
+    assert api.get_account_count() == 6
+    assert api.get_asset_count() == 1
+    let cfg = api.get_config()
+    assert (cfg.get_str("GRAPHENE_SYMBOL") ?? "") == "BTS"
+    let accs = api.get_accounts(["committee-account".clone()])
+    assert accs.len() == 1
+    assert accs[0] is .Some(_)
+    let full = api.get_full_accounts(["committee-account".clone()])
+    assert full.len() == 1
+    let assets = api.list_assets("", 10)
+    assert assets.len() == 1
+    assert assets[0].asset.symbol == "BTS"
+}
+
+test "application options and plugin lifecycle" {
+    let opts = bitshares.app.ApplicationOptions.get_default()
+    assert opts.api_limit_get_account_history == 100
+    assert opts.enable_subscribe_to_all == false
+    let app = bitshares.app.Application.new()
+    app.enable_plugin("witness")
+    assert app.is_plugin_enabled("witness")
+    assert !app.is_plugin_enabled("account_history")
+    app.set_block_production(true)
+    assert app.producing_blocks
+    let p = bitshares.app.PluginBase.new("test", "test plugin")
+    assert p.plugin_name() == "test"
+    p.plugin_initialize(Map.new())
+    assert p.initialized
+    p.plugin_startup()
+    assert p.started
+    p.plugin_shutdown()
+    assert !p.started
+}
+
+test "default logging configuration string is available" {
+    let cfg = bitshares.app.write_default_logging_config()
+    assert cfg.len() > 0
+    assert cfg.contains("[logger.default]")
+}
+
+test "app formatting helpers" {
+    assert bitshares.app.uint128_amount_to_string(123450, 5) == "1.23450"
+    assert bitshares.app.uint128_amount_to_string(-50000, 5) == "-0.50000"
+    let p = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(3, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(2, bitshares.protocol.asset_id(1)),
+    }
+    assert bitshares.app.price_to_string(p, 5, 5).len() > 0
+}

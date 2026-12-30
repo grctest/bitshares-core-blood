@@ -1,0 +1,39 @@
+// Ported from graphene/protocol/memo.hpp
+namespace bitshares.protocol
+
+pub struct MemoData {
+    pub from: PublicKey = PublicKey {}
+    pub to: PublicKey = PublicKey {}
+    pub nonce: u64 = 0
+    pub message: Vec<u8> = []
+}
+
+pub struct MemoMessage {
+    pub checksum: u32 = 0
+    pub text: str = ""
+}
+
+pub fn MemoMessage.new(checksum: u32, text: str) -> MemoMessage {
+    MemoMessage { checksum: checksum, text: text.clone() }
+}
+
+/// Serialized form: 4-byte little-endian checksum followed by UTF-8 text.
+pub fn MemoMessage.serialize(m: MemoMessage) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((m.checksum & 0xff).to_u8())
+    out.push(((m.checksum >> 8) & 0xff).to_u8())
+    out.push(((m.checksum >> 16) & 0xff).to_u8())
+    out.push(((m.checksum >> 24) & 0xff).to_u8())
+    for b in std.bytes.of_str(m.text) { out.push(b) }
+    out
+}
+
+pub fn MemoMessage.deserialize(data: [u8]) -> MemoMessage fails { std.Malformed } {
+    if data.len() < 4 { fail std.Malformed { at: data.len() } }
+    let checksum: u32 = data[0].to_u32()
+        | (data[1].to_u32() << 8)
+        | (data[2].to_u32() << 16)
+        | (data[3].to_u32() << 24)
+    let text = std.text.from_utf8(data[4..].to_vec())?
+    MemoMessage { checksum: checksum, text: text }
+}

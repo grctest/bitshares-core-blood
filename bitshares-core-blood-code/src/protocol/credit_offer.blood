@@ -1,0 +1,129 @@
+// Ported from graphene/protocol/credit_offer.hpp
+namespace bitshares.protocol
+
+pub const CDAR_NO_AUTO_REPAYMENT: u8 = 0
+pub const CDAR_ONLY_FULL_REPAYMENT: u8 = 1
+pub const CDAR_ALLOW_PARTIAL_REPAYMENT: u8 = 2
+pub const CDAR_TYPE_COUNT: u8 = 3
+
+pub struct CreditOfferCreateOperation {
+    pub fee: Asset = Asset {}
+    pub owner_account: ObjectId = ObjectId { number: 0 }
+    pub asset_type: ObjectId = ObjectId { number: 0 }
+    pub balance: i64 = 0
+    pub fee_rate: u32 = 0
+    pub max_duration_seconds: u32 = 0
+    pub min_deal_amount: i64 = 0
+    pub enabled: bool = false
+    pub auto_disable_time: TimePointSec = TimePointSec {}
+    pub acceptable_collateral: Vec<(ObjectId, Price)> = []
+    pub acceptable_borrowers: Vec<(ObjectId, i64)> = []
+}
+pub fn CreditOfferCreateOperation.fee_payer(op: CreditOfferCreateOperation) -> ObjectId { op.owner_account }
+pub fn CreditOfferCreateOperation.validate(op: CreditOfferCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.balance <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "balance must be positive") }
+    if op.min_deal_amount <= 0 || op.min_deal_amount > op.balance { fail AssertionFailed.new(ERR_VALIDATION, "invalid min deal amount") }
+    if op.fee_rate > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "fee rate too high") }
+    if op.max_duration_seconds > GRAPHENE_MAX_CREDIT_OFFER_SECS.to_u32() {
+        fail AssertionFailed.new(ERR_VALIDATION, "duration too long")
+    }
+    if op.acceptable_collateral.len() > 0 {
+        for c in op.acceptable_collateral {
+            Price.validate(c.1, false)?
+        }
+    }
+}
+pub fn CreditOfferCreateOperation.calculate_fee(op: CreditOfferCreateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    fee + calculate_data_fee(128 + op.acceptable_collateral.len() * 48 + op.acceptable_borrowers.len() * 16, price_per_kbyte.to_u64())
+}
+
+pub struct CreditOfferDeleteOperation {
+    pub fee: Asset = Asset {}
+    pub owner_account: ObjectId = ObjectId { number: 0 }
+    pub offer_id: ObjectId = ObjectId { number: 0 }
+}
+pub fn CreditOfferDeleteOperation.fee_payer(op: CreditOfferDeleteOperation) -> ObjectId { op.owner_account }
+pub fn CreditOfferDeleteOperation.validate(op: CreditOfferDeleteOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}
+
+pub struct CreditOfferUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub owner_account: ObjectId = ObjectId { number: 0 }
+    pub offer_id: ObjectId = ObjectId { number: 0 }
+    pub delta_amount: Option<Asset> = .None
+    pub fee_rate: Option<u32> = .None
+    pub max_duration_seconds: Option<u32> = .None
+    pub min_deal_amount: Option<i64> = .None
+    pub enabled: Option<bool> = .None
+    pub auto_disable_time: Option<TimePointSec> = .None
+    pub acceptable_collateral: Option<Vec<(ObjectId, Price)>> = .None
+    pub acceptable_borrowers: Option<Vec<(ObjectId, i64)>> = .None
+}
+pub fn CreditOfferUpdateOperation.fee_payer(op: CreditOfferUpdateOperation) -> ObjectId { op.owner_account }
+pub fn CreditOfferUpdateOperation.validate(op: CreditOfferUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.fee_rate is .Some(r) && r > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "fee rate too high") }
+    if op.max_duration_seconds is .Some(d) && d > GRAPHENE_MAX_CREDIT_OFFER_SECS.to_u32() {
+        fail AssertionFailed.new(ERR_VALIDATION, "duration too long")
+    }
+}
+pub fn CreditOfferUpdateOperation.calculate_fee(op: CreditOfferUpdateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    fee + calculate_data_fee(128, price_per_kbyte.to_u64())
+}
+
+pub struct CreditOfferAcceptOperation {
+    pub fee: Asset = Asset {}
+    pub borrower: ObjectId = ObjectId { number: 0 }
+    pub offer_id: ObjectId = ObjectId { number: 0 }
+    pub borrow_amount: Asset = Asset {}
+    pub collateral: Asset = Asset {}
+    pub max_fee_rate: u32 = 0
+    pub min_duration_seconds: u32 = 0
+    pub auto_repay: Option<u8> = .None
+}
+pub fn CreditOfferAcceptOperation.fee_payer(op: CreditOfferAcceptOperation) -> ObjectId { op.borrower }
+pub fn CreditOfferAcceptOperation.validate(op: CreditOfferAcceptOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.borrow_amount.amount <= 0 || op.collateral.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amounts must be positive") }
+    if op.max_fee_rate > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "max fee rate too high") }
+    if op.auto_repay is .Some(a) && a >= CDAR_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid auto repay type") }
+}
+
+pub struct CreditDealRepayOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub deal_id: ObjectId = ObjectId { number: 0 }
+    pub repay_amount: Asset = Asset {}
+    pub credit_fee: Asset = Asset {}
+}
+pub fn CreditDealRepayOperation.fee_payer(op: CreditDealRepayOperation) -> ObjectId { op.account }
+pub fn CreditDealRepayOperation.validate(op: CreditDealRepayOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.repay_amount.amount <= 0 || op.credit_fee.amount < 0 { fail AssertionFailed.new(ERR_VALIDATION, "invalid repay amounts") }
+}
+
+pub struct CreditDealExpiredOperation {
+    pub fee: Asset = Asset {}
+    pub deal_id: ObjectId = ObjectId { number: 0 }
+    pub offer_id: ObjectId = ObjectId { number: 0 }
+    pub offer_owner: ObjectId = ObjectId { number: 0 }
+    pub borrower: ObjectId = ObjectId { number: 0 }
+    pub unpaid_amount: Asset = Asset {}
+    pub collateral: Asset = Asset {}
+    pub fee_rate: u32 = 0
+}
+pub fn CreditDealExpiredOperation.fee_payer(op: CreditDealExpiredOperation) -> ObjectId { op.borrower }
+
+pub struct CreditDealUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub account: ObjectId = ObjectId { number: 0 }
+    pub deal_id: ObjectId = ObjectId { number: 0 }
+    pub auto_repay: u8 = 0
+}
+pub fn CreditDealUpdateOperation.fee_payer(op: CreditDealUpdateOperation) -> ObjectId { op.account }
+pub fn CreditDealUpdateOperation.validate(op: CreditDealUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.auto_repay >= CDAR_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid auto repay type") }
+}

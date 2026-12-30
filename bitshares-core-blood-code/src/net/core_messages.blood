@@ -1,0 +1,105 @@
+// Ported from graphene/net/core_messages.hpp and core_messages.cpp
+namespace bitshares.net
+
+@derive(Copy, Eq, Hash)
+pub struct ItemHash {
+    pub bytes: [u8; 20] = [0; 20]
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ItemId {
+    pub item_type: u32 = 0
+    pub item_hash: ItemHash = ItemHash {}
+}
+
+pub const TRX_MESSAGE_TYPE: u32 = 1000
+pub const BLOCK_MESSAGE_TYPE: u32 = 1001
+pub const ITEM_IDS_INVENTORY_MESSAGE_TYPE: u32 = 5001
+pub const BLOCKCHAIN_ITEM_IDS_INVENTORY_MESSAGE_TYPE: u32 = 5002
+pub const FETCH_BLOCKCHAIN_ITEM_IDS_MESSAGE_TYPE: u32 = 5003
+pub const FETCH_ITEMS_MESSAGE_TYPE: u32 = 5004
+pub const ITEM_NOT_AVAILABLE_MESSAGE_TYPE: u32 = 5005
+pub const HELLO_MESSAGE_TYPE: u32 = 5006
+pub const CONNECTION_ACCEPTED_MESSAGE_TYPE: u32 = 5007
+pub const CONNECTION_REJECTED_MESSAGE_TYPE: u32 = 5008
+pub const ADDRESS_REQUEST_MESSAGE_TYPE: u32 = 5009
+pub const ADDRESS_MESSAGE_TYPE: u32 = 5010
+pub const CLOSING_CONNECTION_MESSAGE_TYPE: u32 = 5011
+pub const CURRENT_TIME_REQUEST_MESSAGE_TYPE: u32 = 5012
+pub const CURRENT_TIME_REPLY_MESSAGE_TYPE: u32 = 5013
+pub const CHECK_FIREWALL_MESSAGE_TYPE: u32 = 5014
+pub const CHECK_FIREWALL_REPLY_MESSAGE_TYPE: u32 = 5015
+pub const GET_CURRENT_CONNECTIONS_REQUEST_MESSAGE_TYPE: u32 = 5016
+pub const GET_CURRENT_CONNECTIONS_REPLY_MESSAGE_TYPE: u32 = 5017
+
+pub const CORE_PROTOCOL_VERSION: u32 = GRAPHENE_NET_PROTOCOL_VERSION
+
+pub struct TrxMessage {
+    pub trx: bitshares.protocol.ProcessedTransaction = bitshares.protocol.ProcessedTransaction {}
+}
+
+pub struct BlockMessage {
+    pub block: bitshares.protocol.SignedBlock = bitshares.protocol.SignedBlock {}
+    pub block_id: bitshares.protocol.Ripemd160 = bitshares.protocol.Ripemd160 {}
+}
+
+pub struct ItemIdsInventoryMessage {
+    pub item_type: u32 = 0
+    pub item_hashes_available: Vec<ItemHash> = []
+}
+
+pub struct BlockchainItemIdsInventoryMessage {
+    pub total_remaining_item_count: u32 = 0
+    pub item_type: u32 = 0
+    pub item_hashes_available: Vec<ItemHash> = []
+}
+
+pub struct FetchBlockchainItemIdsMessage {
+    pub item_type: u32 = 0
+    pub blockchain_synopsis: Vec<ItemHash> = []
+}
+
+pub struct FetchItemsMessage {
+    pub item_type: u32 = 0
+    pub items_to_fetch: Vec<ItemHash> = []
+}
+
+pub struct ItemNotAvailableMessage {
+    pub requested_item: ItemId = ItemId {}
+}
+
+pub struct HelloMessage {
+    pub user_agent: str = ""
+    pub core_protocol_version: u32 = 0
+    pub inbound_address: u32 = 0
+    pub inbound_port: u16 = 0
+    pub outbound_port: u16 = 0
+    pub node_public_key: [u8; 33] = [0; 33]
+    pub signed_shared_secret: [u8; 65] = [0; 65]
+    pub chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+}
+
+pub struct ConnectionAcceptedMessage {
+    pub inbound_address: u32 = 0
+    pub inbound_port: u16 = 0
+    pub outbound_port: u16 = 0
+    pub node_public_key: [u8; 33] = [0; 33]
+    pub signed_shared_secret: [u8; 65] = [0; 65]
+}
+
+pub struct ConnectionRejectedMessage {
+    pub reason: str = ""
+    pub user_agent: str = ""
+    pub core_protocol_version: u32 = 0
+    pub chain_id: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+}
+
+pub struct AddressRequestMessage {}
+pub struct AddressMessage { pub addresses: Vec<str> = [] }
+pub struct ClosingConnectionMessage { pub reason: str = "" }
+pub struct CurrentTimeRequestMessage {}
+pub struct CurrentTimeReplyMessage { pub request_sent_time: u64 = 0, pub reply_sent_time: u64 = 0 }
+pub struct CheckFirewallMessage { pub token: str = "" }
+pub struct CheckFirewallReplyMessage { pub token: str = "" }
+pub struct GetCurrentConnectionsRequestMessage {}
+pub struct GetCurrentConnectionsReplyMessage { pub current_connections: Vec<str> = [] }

@@ -1,0 +1,72 @@
+namespace tests.plugins
+
+test "account history plugin tracks account opt-in" {
+    let p = bitshares.account_history.AccountHistoryPlugin.new()
+    p.plugin_initialize(Map.new())
+    assert p.initialized
+    assert p.is_tracked(bitshares.protocol.account_id(1))
+    p.tracked_accounts = [bitshares.protocol.account_id(1)]
+    assert p.is_tracked(bitshares.protocol.account_id(1))
+    assert !p.is_tracked(bitshares.protocol.account_id(2))
+    assert p.tracked_accounts().len() == 1
+}
+
+test "api helper indexes and grouped orders plugin" {
+    let idx = bitshares.api_helper_indexes.AmountInCollateralIndex {}
+    idx.in_collateral.insert(bitshares.protocol.asset_id(0), 600)
+    assert idx.get_amount_in_collateral(bitshares.protocol.asset_id(0)) == 600
+    let gp = bitshares.grouped_orders.GroupedOrdersPlugin {}
+    gp.plugin_initialize(Map.new())
+    assert gp.initialized
+    assert gp.plugin_name() == "grouped_orders"
+}
+
+test "custom operations storage map validation" {
+    let m = bitshares.custom_operations.AccountStorageMap {
+        remove: false,
+        catalog: "docs".clone(),
+        key_values: [("title", Option.Some("hello"))],
+    }
+    bitshares.custom_operations.AccountStorageMap.validate(m)?
+    let db = bitshares.chain.Database.new()
+    let ids = bitshares.custom_operations.CustomGenericEvaluator.do_apply(mut db, bitshares.protocol.account_id(1), m)
+    assert ids.len() == 1
+}
+
+test "debug witness and delayed node plugins" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.debug_witness.DebugApi.new(db)
+    api.debug_generate_blocks("key", 3)
+    assert api.blocks_generated == 3
+    assert api.db.head_block_num() == 3
+    let dp = bitshares.delayed_node.DelayedNodePlugin {}
+    dp.delay_block(bitshares.protocol.SignedBlock {})
+    assert dp.delayed_block_num == 1
+}
+
+test "es snapshot witness market history plugins" {
+    let es = bitshares.elasticsearch.ElasticsearchPlugin {}
+    es.plugin_initialize(Map.new())
+    es.plugin_startup()
+    assert es.is_running()
+    let es_objs = bitshares.es_objects.EsObjects {}
+    es_objs.include_object(bitshares.protocol.account_id(1))
+    assert es_objs.should_include(bitshares.protocol.account_id(1))
+    let snap = bitshares.snapshot.SnapshotPlugin {}
+    snap.plugin_initialize(Map.new())
+    assert snap.initialized
+    let mh = bitshares.market_history.MarketHistoryPlugin {}
+    mh.plugin_initialize(Map.new())
+    mh.plugin_startup()
+    assert mh.running
+    assert mh.get_market_history_buckets().contains(300)
+    let wp = bitshares.witness.WitnessPlugin {}
+    wp.plugin_initialize(Map.new())
+    wp.enable_production()
+    assert wp.production_enabled
+    wp.disable_production()
+    assert !wp.production_enabled
+    let tp = bitshares.template_plugin.TemplatePlugin {}
+    tp.plugin_initialize(Map.new())
+    assert tp.initialized
+}

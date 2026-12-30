@@ -1,0 +1,12 @@
+// Ported from graphene/chain/is_authorized_asset.cpp
+namespace bitshares.chain
+
+pub fn is_authorized_asset_id(db: Database, account_id: bitshares.protocol.ObjectId, asset_id: bitshares.protocol.ObjectId) -> bool {
+    match db.accounts.lookup(account_id) {
+        .Some(acct) => match db.assets.lookup(asset_id) {
+            .Some(asset) => is_authorized_asset(db, acct, asset),
+            .None => false,
+        },
+        .None => false,
+    }
+}

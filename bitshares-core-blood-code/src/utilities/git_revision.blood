@@ -1,0 +1,6 @@
+// Ported from graphene/utilities/git_revision.hpp
+namespace bitshares.utilities
+
+pub const GIT_REVISION_SHA: str = "bitshares-core-blood-port"
+pub const GIT_REVISION_UNIX_TIMESTAMP: u64 = 0
+pub const GIT_REVISION_DESCRIPTION: str = "bitshares-core-blood 0.1.0"

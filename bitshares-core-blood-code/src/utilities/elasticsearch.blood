@@ -1,0 +1,18 @@
+// Ported from graphene/utilities/elasticsearch.hpp and elasticsearch.cpp
+namespace bitshares.utilities
+
+pub struct ElasticsearchConfig {
+    pub url: str = "http://localhost:9200"
+    pub user: str = ""
+    pub password: str = ""
+    pub operation_index: str = "bitshares-*"
+    pub bucket_size: u32 = 0
+}
+
+pub fn elasticsearch_search_body(index: str, query: str, size: u32) -> str {
+    "{\"index\":\"${index}\",\"size\":${size},\"query\":{\"query_string\":{\"query\":\"${query}\"}}}"
+}
+
+pub fn is_elasticsearch_running(config: ElasticsearchConfig) -> bool {
+    config.url.len() > 0
+}

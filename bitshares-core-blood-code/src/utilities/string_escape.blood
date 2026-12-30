@@ -1,0 +1,25 @@
+// Ported from utilities/string_escape.cpp
+namespace bitshares.utilities
+
+/// Escape a string for embedding in a C source string literal.
+pub fn escape_string_for_c_source_code(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(input) {
+        match b {
+            0 => out.push_str("\\0"),
+            9 => out.push_str("\\t"),
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            34 => out.push_str("\\\""),
+            92 => out.push_str("\\\\"),
+            _ => {
+                if b >= 32 && b < 127 {
+                    out.push_byte(b)
+                } else {
+                    out.push_str("\\x")
+                }
+            },
+        }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,12 @@
+// Ported from graphene/app/api_access.hpp and api_access.cpp
+namespace bitshares.app
+
+pub struct ApiAccessInfoMap {
+    pub permission_map: Map<str, ApiAccessInfo> = Map.new()
+}
+
+pub fn json_to_api_access(value: str) -> ApiAccess {
+    let access = ApiAccess {}
+    let _ = value
+    access
+}

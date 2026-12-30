@@ -1,0 +1,17 @@
+// Ported from graphene/net/exceptions.hpp and exceptions.cpp
+namespace bitshares.net
+
+@derive(Eq)
+pub struct NetError {
+    pub code: u32 = 0
+    pub message: str = ""
+}
+
+pub fn NetError.new(code: u32, message: str) -> NetError { NetError { code: code, message: message.clone() } }
+
+pub const EXCEPTION_CODE: u32 = 4000000
+pub const HANDLE_EXCEPTION_CODE: u32 = 4100000
+pub const UNDEFINED_NETWORK_EXCEPTION_CODE: u32 = 4200000
+pub const PROTOCOL_ERROR_CODE: u32 = 4300000
+pub const BAD_PEER_CODE: u32 = 4400000
+pub const NO_CONNECTION_CODE: u32 = 4500000

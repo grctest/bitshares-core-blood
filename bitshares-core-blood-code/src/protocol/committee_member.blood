@@ -1,0 +1,35 @@
+// Ported from graphene/protocol/committee_member.hpp
+namespace bitshares.protocol
+
+pub struct CommitteeMemberCreateOperation {
+    pub fee: Asset = Asset {}
+    pub committee_member_account: ObjectId = ObjectId { number: 0 }
+    pub url: str = ""
+}
+pub fn CommitteeMemberCreateOperation.fee_payer(op: CommitteeMemberCreateOperation) -> ObjectId { op.committee_member_account }
+pub fn CommitteeMemberCreateOperation.validate(op: CommitteeMemberCreateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.url.len() > GRAPHENE_MAX_URL_LENGTH { fail AssertionFailed.new(ERR_VALIDATION, "url too long") }
+}
+
+pub struct CommitteeMemberUpdateOperation {
+    pub fee: Asset = Asset {}
+    pub committee_member: ObjectId = ObjectId { number: 0 }
+    pub committee_member_account: ObjectId = ObjectId { number: 0 }
+    pub new_url: Option<str> = .None
+}
+pub fn CommitteeMemberUpdateOperation.fee_payer(op: CommitteeMemberUpdateOperation) -> ObjectId { op.committee_member_account }
+pub fn CommitteeMemberUpdateOperation.validate(op: CommitteeMemberUpdateOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.new_url is .Some(u) && u.len() > GRAPHENE_MAX_URL_LENGTH { fail AssertionFailed.new(ERR_VALIDATION, "url too long") }
+}
+
+pub struct CommitteeMemberUpdateGlobalParametersOperation {
+    pub fee: Asset = Asset {}
+    pub new_parameters: ChainParameters = ChainParameters {}
+}
+pub fn CommitteeMemberUpdateGlobalParametersOperation.fee_payer(_op: CommitteeMemberUpdateGlobalParametersOperation) -> ObjectId { ObjectId { number: 0 } }
+pub fn CommitteeMemberUpdateGlobalParametersOperation.validate(op: CommitteeMemberUpdateGlobalParametersOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    ChainParameters.validate(op.new_parameters)?
+}

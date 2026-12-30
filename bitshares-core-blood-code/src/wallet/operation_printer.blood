@@ -1,0 +1,108 @@
+// Ported from graphene/wallet/operation_printer.hpp and operation_printer.cpp
+namespace bitshares.wallet
+
+pub fn operation_type_name(op_tag: u8) -> str {
+    match op_tag {
+        0 => "transfer",
+        1 => "limit_order_create",
+        2 => "limit_order_cancel",
+        3 => "call_order_update",
+        4 => "fill_order",
+        5 => "account_create",
+        6 => "account_update",
+        7 => "account_whitelist",
+        8 => "account_upgrade",
+        9 => "account_transfer",
+        10 => "asset_create",
+        11 => "asset_update",
+        12 => "asset_update_bitasset",
+        13 => "asset_update_feed_producers",
+        14 => "asset_issue",
+        15 => "asset_reserve",
+        16 => "asset_fund_fee_pool",
+        17 => "asset_settle",
+        18 => "asset_global_settle",
+        19 => "asset_publish_feed",
+        20 => "witness_create",
+        21 => "witness_update",
+        22 => "proposal_create",
+        23 => "proposal_update",
+        24 => "proposal_delete",
+        25 => "withdraw_permission_create",
+        26 => "withdraw_permission_update",
+        27 => "withdraw_permission_claim",
+        28 => "withdraw_permission_delete",
+        29 => "committee_member_create",
+        30 => "committee_member_update",
+        31 => "committee_member_update_global_parameters",
+        32 => "vesting_balance_create",
+        33 => "vesting_balance_withdraw",
+        34 => "worker_create",
+        35 => "custom",
+        36 => "assert",
+        37 => "balance_claim",
+        38 => "override_transfer",
+        39 => "transfer_to_blind",
+        40 => "blind_transfer",
+        41 => "transfer_from_blind",
+        42 => "asset_settle_cancel",
+        43 => "asset_claim_fees",
+        44 => "fba_distribute",
+        45 => "bid_collateral",
+        46 => "execute_bid",
+        47 => "asset_claim_pool",
+        48 => "asset_update_issuer",
+        49 => "htlc_create",
+        50 => "htlc_redeem",
+        51 => "htlc_redeemed",
+        52 => "htlc_extend",
+        53 => "htlc_refund",
+        54 => "custom_authority_create",
+        55 => "custom_authority_update",
+        56 => "custom_authority_delete",
+        57 => "ticket_create",
+        58 => "ticket_update",
+        59 => "liquidity_pool_create",
+        60 => "liquidity_pool_delete",
+        61 => "liquidity_pool_deposit",
+        62 => "liquidity_pool_withdraw",
+        63 => "liquidity_pool_exchange",
+        64 => "samet_fund_create",
+        65 => "samet_fund_delete",
+        66 => "samet_fund_update",
+        67 => "samet_fund_borrow",
+        68 => "samet_fund_repay",
+        69 => "credit_offer_create",
+        70 => "credit_offer_delete",
+        71 => "credit_offer_update",
+        72 => "credit_offer_accept",
+        73 => "credit_deal_repay",
+        74 => "credit_deal_expired",
+        75 => "liquidity_pool_update",
+        76 => "credit_deal_update",
+        77 => "limit_order_update",
+        _ => "unknown",
+    }
+}
+
+pub fn describe_operation(op: bitshares.protocol.Operation) -> str {
+    let name = operation_type_name(op.tag())
+    let payer = op.fee_payer()
+    let fee = op.fee()
+    "op ${name} by ${payer.to_string()} fee ${fee.amount} asset ${fee.asset_id.to_string()}"
+}
+
+pub fn describe_transaction(tx: bitshares.protocol.Transaction) -> str {
+    let out = ""
+    let i: u64 = 0
+    for op in tx.operations {
+        if i > 0 { out.push("; ") }
+        out.push(describe_operation(op.clone()))
+        i += 1
+    }
+    out
+}
+
+pub fn operation_is_virtual(op_tag: u8) -> bool {
+    op_tag == 4 || op_tag == 42 || op_tag == 44 || op_tag == 46 || op_tag == 51 || op_tag == 53 || op_tag == 74
+}

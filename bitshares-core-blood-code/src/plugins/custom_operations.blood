@@ -1,0 +1,60 @@
+// Ported from plugins/custom_operations
+namespace bitshares.custom_operations
+
+pub const CUSTOM_OPERATIONS_SPACE_ID: u8 = 7
+pub const CUSTOM_OPERATIONS_MAX_KEY_SIZE: u16 = 200
+pub const CUSTOM_OPERATIONS_ACCOUNT_MAP_TYPE: u8 = 0
+
+pub struct AccountStorageObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub catalog: str = ""
+    pub key: str = ""
+    pub value: Option<str> = .None
+}
+
+pub struct AccountStorageMap {
+    pub remove: bool = false
+    pub catalog: str = ""
+    pub key_values: Vec<(str, Option<str>)> = []
+}
+
+pub fn AccountStorageMap.validate(op: AccountStorageMap) -> () fails { bitshares.protocol.AssertionFailed } {
+    if op.catalog.len() > CUSTOM_OPERATIONS_MAX_KEY_SIZE.to_u64() {
+        fail bitshares.protocol.AssertionFailed.new(11, "catalog too large")
+    }
+    for kv in op.key_values {
+        if kv.0.len() > CUSTOM_OPERATIONS_MAX_KEY_SIZE.to_u64() {
+            fail bitshares.protocol.AssertionFailed.new(11, "key too large")
+        }
+    }
+}
+
+pub struct CustomGenericEvaluator {
+    pub account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+pub fn CustomGenericEvaluator.do_apply(mut db: bitshares.chain.Database, account: bitshares.protocol.ObjectId, o: AccountStorageMap) -> Vec<bitshares.protocol.ObjectId> {
+    let created: Vec<bitshares.protocol.ObjectId> = []
+    for kv in o.key_values {
+        let one = AccountStorageObject {}
+        one.id = db.next_id(CUSTOM_OPERATIONS_SPACE_ID, CUSTOM_OPERATIONS_ACCOUNT_MAP_TYPE)
+        one.account = account
+        one.catalog = o.catalog.clone()
+        one.key = kv.0.clone()
+        one.value = kv.1.clone()
+        let _ = one
+        created.push(one.id)
+    }
+    created
+}
+
+pub struct CustomOperationsPlugin {
+    pub initialized: bool = false
+}
+
+pub fn CustomOperationsPlugin.plugin_name(_p: CustomOperationsPlugin) -> str { "custom_operations" }
+pub fn CustomOperationsPlugin.plugin_description(_p: CustomOperationsPlugin) -> str { "Custom operations plugin" }
+pub fn CustomOperationsPlugin.plugin_initialize(mut p: CustomOperationsPlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
+pub fn CustomOperationsPlugin.plugin_startup(_p: CustomOperationsPlugin) -> () {}
+pub fn CustomOperationsPlugin.plugin_shutdown(_p: CustomOperationsPlugin) -> () {}

@@ -1,0 +1,21 @@
+// Ported from graphene/net/message.hpp and message.cpp
+namespace bitshares.net
+
+pub struct MessageHeader {
+    pub size: u32 = 0
+    pub msg_type: u32 = 0
+}
+
+pub struct Message {
+    pub header: MessageHeader = MessageHeader {}
+    pub data: Vec<u8> = []
+}
+
+pub fn Message.id(m: Message) -> ItemHash {
+    let d = std.hash.blake3(m.data.view_of())
+    let h = ItemHash {}
+    for i in 0..20 { h.bytes[i] = d[i] }
+    h
+}
+pub fn Message.msg_type(m: Message) -> u32 { m.header.msg_type }
+pub fn Message.size(m: Message) -> u32 { m.header.size }

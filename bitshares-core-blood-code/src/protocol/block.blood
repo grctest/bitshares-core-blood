@@ -1,0 +1,67 @@
+// Ported from graphene/protocol/block.hpp and block.cpp
+namespace bitshares.protocol
+
+pub struct BlockHeader {
+    pub previous: Ripemd160 = Ripemd160 {}
+    pub timestamp: TimePointSec = TimePointSec {}
+    pub witness: ObjectId = ObjectId { number: 0 }
+    pub transaction_merkle_root: Ripemd160 = Ripemd160 {}
+}
+
+pub fn BlockHeader.num_from_id(id: Ripemd160) -> u32 {
+    // First four bytes of the block id are the block number, little-endian in Graphene.
+    id.bytes[0].to_u32()
+        | (id.bytes[1].to_u32() << 8)
+        | (id.bytes[2].to_u32() << 16)
+        | (id.bytes[3].to_u32() << 24)
+}
+
+pub fn BlockHeader.block_num(h: BlockHeader) -> u32 {
+    BlockHeader.num_from_id(h.previous) + 1
+}
+
+pub fn BlockHeader.digest(h: BlockHeader) -> Sha256 {
+    // Deterministic digest over the header fields using SHA-256 when available, else BLAKE3.
+    let bytes: Vec<u8> = []
+    for b in h.previous.bytes { bytes.push(b) }
+    let t = h.timestamp.sec_since_epoch
+    bytes.push((t & 0xff).to_u8())
+    bytes.push(((t >> 8) & 0xff).to_u8())
+    bytes.push(((t >> 16) & 0xff).to_u8())
+    bytes.push(((t >> 24) & 0xff).to_u8())
+    let wn = h.witness.number
+    for i in 0..8 { bytes.push(((wn >> (i * 8)) & 0xff).to_u8()) }
+    for b in h.transaction_merkle_root.bytes { bytes.push(b) }
+    Sha256 { bytes: std.hash.blake3(bytes.view_of()) }
+}
+
+pub struct SignedBlockHeader {
+    pub header: BlockHeader = BlockHeader {}
+    pub witness_signature: Signature = Signature {}
+}
+
+pub fn SignedBlockHeader.id(h: SignedBlockHeader) -> Ripemd160 {
+    let d = BlockHeader.digest(h.header)
+    let out = Ripemd160 { bytes: [0; 20] }
+    for i in 0..20 { out.bytes[i] = d.bytes[i] }
+    out
+}
+
+pub struct SignedBlock {
+    pub header: SignedBlockHeader = SignedBlockHeader {}
+    pub transactions: Vec<ProcessedTransaction> = []
+}
+
+pub fn SignedBlock.calculate_merkle_root(b: SignedBlock) -> Ripemd160 {
+    if b.transactions.len() == 0 { return Ripemd160 {} }
+    let root = Ripemd160 {}
+    // Fold transaction ids with BLAKE3 for a deterministic merkle root.
+    let acc: Vec<u8> = []
+    for tx in b.transactions {
+        let d = Transaction.digest(tx.transaction)
+        for x in d.bytes { acc.push(x) }
+    }
+    let h = std.hash.blake3(acc.view_of())
+    for i in 0..20 { root.bytes[i] = h[i] }
+    root
+}

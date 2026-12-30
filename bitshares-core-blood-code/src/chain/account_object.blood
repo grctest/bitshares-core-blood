@@ -1,0 +1,137 @@
+// Ported from graphene/chain/account_object.hpp and account_object.cpp
+namespace bitshares.chain
+
+pub fn resolve_account_id(id: bitshares.protocol.ObjectId) -> bitshares.protocol.ObjectId { id }
+pub fn resolve_asset_id(id: bitshares.protocol.ObjectId) -> bitshares.protocol.ObjectId { id }
+
+pub struct AccountStatisticsObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub name: str = ""
+    pub most_recent_op: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub total_ops: u64 = 0
+    pub removed_ops: u64 = 0
+    pub total_core_in_orders: i64 = 0
+    pub total_core_inactive: i64 = 0
+    pub total_core_pob: i64 = 0
+    pub total_core_pol: i64 = 0
+    pub total_pob_value: i64 = 0
+    pub total_pol_value: i64 = 0
+    pub core_in_balance: i64 = 0
+    pub has_cashback_vb: bool = false
+    pub is_voting: bool = false
+    pub last_vote_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub vp_all: u64 = 0
+    pub vp_active: u64 = 0
+    pub vp_committee: u64 = 0
+    pub vp_witness: u64 = 0
+    pub vp_worker: u64 = 0
+    pub vote_tally_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub lifetime_fees_paid: i64 = 0
+    pub pending_fees: i64 = 0
+    pub pending_vested_fees: i64 = 0
+}
+
+pub fn AccountStatisticsObject.has_some_core_voting(s: AccountStatisticsObject) -> bool {
+    s.is_voting && (s.total_core_in_orders > 0 || s.core_in_balance > 0 || s.has_cashback_vb || s.total_core_pol > 0)
+}
+
+pub fn AccountStatisticsObject.has_pending_fees(s: AccountStatisticsObject) -> bool {
+    s.pending_fees > 0 || s.pending_vested_fees > 0
+}
+
+pub fn AccountStatisticsObject.need_maintenance(s: AccountStatisticsObject) -> bool {
+    s.has_some_core_voting() || s.has_pending_fees()
+}
+
+pub fn AccountStatisticsObject.pay_fee(mut s: AccountStatisticsObject, core_fee: i64, cashback_vesting_threshold: i64) {
+    if core_fee <= 0 { return }
+    s.lifetime_fees_paid += core_fee
+    if core_fee > cashback_vesting_threshold {
+        s.pending_fees += core_fee
+    } else {
+        s.pending_vested_fees += core_fee
+    }
+}
+
+pub struct AccountBalanceObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub owner: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub asset_type: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub balance: i64 = 0
+    pub maintenance_flag: bool = false
+}
+
+pub fn AccountBalanceObject.get_balance(b: AccountBalanceObject) -> bitshares.protocol.Asset {
+    bitshares.protocol.Asset { amount: b.balance, asset_id: b.asset_type }
+}
+
+pub fn AccountBalanceObject.adjust_balance(mut b: AccountBalanceObject, delta: bitshares.protocol.Asset) -> () fails { ChainError, std.Overflow } {
+    let next = b.balance.checked_add(delta.amount)?
+    if next < 0 { fail ChainError.new(3050000, "balance would become negative") }
+    b.balance = next
+}
+
+pub struct AccountObject {
+    pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub membership_expiration_date: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    pub registrar: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub referrer: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub lifetime_referrer: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub network_fee_percentage: u16 = 2000
+    pub lifetime_referrer_fee_percentage: u16 = 0
+    pub referrer_rewards_percentage: u16 = 0
+    pub name: str = ""
+    pub owner: bitshares.protocol.Authority = bitshares.protocol.Authority {}
+    pub active: bitshares.protocol.Authority = bitshares.protocol.Authority {}
+    pub options: bitshares.protocol.AccountOptions = bitshares.protocol.AccountOptions {}
+    pub num_committee_voted: u16 = 0
+    pub statistics: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub whitelisting_accounts: Vec<bitshares.protocol.ObjectId> = []
+    pub whitelisted_accounts: Vec<bitshares.protocol.ObjectId> = []
+    pub blacklisted_accounts: Vec<bitshares.protocol.ObjectId> = []
+    pub blacklisting_accounts: Vec<bitshares.protocol.ObjectId> = []
+    pub cashback_vb: Option<bitshares.protocol.ObjectId> = .None
+    pub owner_special_authority: bitshares.protocol.SpecialAuthority = .NoSpecial(bitshares.protocol.NoSpecialAuthority {})
+    pub active_special_authority: bitshares.protocol.SpecialAuthority = .NoSpecial(bitshares.protocol.NoSpecialAuthority {})
+    pub top_n_control_flags: u8 = 0
+    pub allowed_assets: Option<Vec<bitshares.protocol.ObjectId>> = .None
+    pub creation_block_num: u32 = 0
+    pub creation_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+}
+
+pub const TOP_N_CONTROL_OWNER: u8 = 1
+pub const TOP_N_CONTROL_ACTIVE: u8 = 2
+
+pub fn AccountObject.has_special_authority(a: AccountObject) -> bool {
+    let owner_special = match a.owner_special_authority { .TopHolders(_) => true, _ => false }
+    let active_special = match a.active_special_authority { .TopHolders(_) => true, _ => false }
+    owner_special || active_special
+}
+
+pub fn AccountObject.is_lifetime_member(a: AccountObject) -> bool {
+    a.membership_expiration_date.sec_since_epoch == 0xffffffff
+}
+
+pub fn AccountObject.is_basic_account(a: AccountObject, now: bitshares.protocol.TimePointSec) -> bool {
+    now.sec_since_epoch > a.membership_expiration_date.sec_since_epoch
+}
+
+pub fn AccountObject.is_annual_member(a: AccountObject, now: bitshares.protocol.TimePointSec) -> bool {
+    !a.is_lifetime_member() && !a.is_basic_account(now)
+}
+
+pub fn AccountObject.is_member(a: AccountObject, now: bitshares.protocol.TimePointSec) -> bool {
+    !a.is_basic_account(now)
+}
+
+test "account membership helpers" {
+    let a = AccountObject {}
+    let now = bitshares.protocol.TimePointSec { sec_since_epoch: 100 }
+    assert a.is_basic_account(now)
+    assert !a.is_member(now)
+    a.membership_expiration_date = bitshares.protocol.TimePointSec.maximum()
+    assert a.is_lifetime_member()
+    assert a.is_member(now)
+    assert !a.is_annual_member(now)
+}

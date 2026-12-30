@@ -1,0 +1,408 @@
+// Ported from graphene/chain/db_update.cpp
+namespace bitshares.chain
+
+pub fn Database.update_global_dynamic_data(
+    mut db: Database,
+    b: bitshares.protocol.SignedBlock,
+    missed_blocks: u32
+) -> () fails { ChainError } {
+    let block_num = bitshares.protocol.BlockHeader.block_num(b.header.header)
+    let dgp = db.dynamic_global_property
+    let mut_head = block_num
+    if mut_head == 1 {
+        dgp.recently_missed_count = 0
+    } else {
+        let has_checkpoint = false
+        let latest_cp: u32 = 0
+        let cp_keys = db.checkpoints.keys()
+        for k in cp_keys {
+            has_checkpoint = true
+            if k > latest_cp { latest_cp = k }
+        }
+        if has_checkpoint && latest_cp >= block_num {
+            dgp.recently_missed_count = 0
+        } else if missed_blocks != 0 {
+            dgp.recently_missed_count += bitshares.chain.GRAPHENE_RECENTLY_MISSED_COUNT_INCREMENT * missed_blocks
+        } else if dgp.recently_missed_count > bitshares.chain.GRAPHENE_RECENTLY_MISSED_COUNT_INCREMENT {
+            dgp.recently_missed_count -= bitshares.chain.GRAPHENE_RECENTLY_MISSED_COUNT_DECREMENT
+        } else if dgp.recently_missed_count > 0 {
+            dgp.recently_missed_count -= 1
+        }
+    }
+
+    dgp.head_block_number = block_num
+    dgp.head_block_id = bitshares.protocol.SignedBlockHeader.id(b.header)
+    dgp.time = b.header.header.timestamp
+    dgp.current_witness = b.header.header.witness
+
+    if missed_blocks >= 128 {
+        dgp.recent_slots_filled_hi = 0
+        dgp.recent_slots_filled_lo = 0
+    } else {
+        let rs = bitshares.protocol.U128 { hi: dgp.recent_slots_filled_hi, lo: dgp.recent_slots_filled_lo }
+        let shifted = bitshares.protocol.U128.add(bitshares.protocol.U128.shl1(rs), bitshares.protocol.U128.from_u64(1))
+        let v = shifted
+        let k: u32 = 0
+        while k < missed_blocks {
+            v = bitshares.protocol.U128.shl1(v)
+            k += 1
+        }
+        dgp.recent_slots_filled_hi = v.hi
+        dgp.recent_slots_filled_lo = v.lo
+    }
+    dgp.current_aslot = dgp.current_aslot.wrapping_add(missed_blocks.to_u64()).wrapping_add(1)
+
+    let dgp_head = dgp.head_block_number
+    let dgp_lirb = dgp.last_irreversible_block_num
+    db.dynamic_global_property = dgp
+    db.current_block_num = block_num
+
+    if (db.node_properties.skip_flags & SKIP_UNDO_HISTORY_CHECK) == 0 {
+        let span = if dgp_head >= dgp_lirb {
+            (dgp_head - dgp_lirb).to_u64()
+        } else { 0 }
+        if span >= GRAPHENE_MAX_UNDO_HISTORY {
+            fail ChainError.new(UNDO_DATABASE_EXCEPTION, "The database does not have enough undo history to support a blockchain with so many missed blocks")
+        }
+        db.undo_db_size = (span + 1).to_u32()
+    }
+}
+
+pub fn Database.update_signing_witness(
+    mut db: Database,
+    signing_witness: bitshares.protocol.ObjectId,
+    new_block: bitshares.protocol.SignedBlock
+) {
+    let dpo = db.dynamic_global_property
+    let gpo = db.global_property
+    let witness_pay = if gpo.parameters.witness_pay_per_block < dpo.witness_budget {
+        gpo.parameters.witness_pay_per_block
+    } else {
+        dpo.witness_budget
+    }
+    dpo.witness_budget -= witness_pay
+    let new_block_aslot = dpo.current_aslot
+        .wrapping_add(db.get_slot_at_time(new_block.header.header.timestamp).to_u64())
+    db.dynamic_global_property = dpo
+
+    db.deposit_witness_pay(signing_witness, witness_pay)
+
+    match db.witnesses.lookup(signing_witness) {
+        .Some(wit) => {
+            wit.last_aslot = new_block_aslot
+            wit.last_confirmed_block_num = bitshares.protocol.BlockHeader.block_num(new_block.header.header)
+            db.witnesses.insert(signing_witness, wit)
+        },
+        .None => (),
+    }
+}
+
+pub fn Database.update_last_irreversible_block(mut db: Database) {
+    let active = db.global_property.active_witnesses
+    let n = active.len()
+    if n == 0 { return }
+    let confirmed: Vec<u32> = []
+    for wid in active {
+        let w = db.witnesses.lookup(wid) ?? WitnessObject {}
+        let v = w.last_confirmed_block_num
+        confirmed.push(v)
+    }
+    confirmed.sort_by { a, b => a.cmp(b) }
+    let offset = ((bitshares.protocol.GRAPHENE_100_PERCENT - bitshares.protocol.GRAPHENE_IRREVERSIBLE_THRESHOLD) * n) / bitshares.protocol.GRAPHENE_100_PERCENT
+    let idx = if offset < n { offset } else { n - 1 }
+    let new_lib = confirmed[idx]
+    let dpo = db.dynamic_global_property
+    if new_lib > dpo.last_irreversible_block_num {
+        dpo.last_irreversible_block_num = new_lib
+        db.dynamic_global_property = dpo
+        db.last_irreversible_block_num = new_lib
+    }
+}
+
+pub fn Database.clear_expired_transactions(mut db: Database) {
+    let now = db.head_block_time()
+    let ids = db.transaction_history.keys()
+    for id in ids {
+        match db.transaction_history.lookup(id) {
+            .Some(t) => {
+                if t.trx.transaction.expiration.sec_since_epoch < now.sec_since_epoch {
+                    let _ = db.transaction_history.remove(id)
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn Database.clear_expired_proposals(mut db: Database) {
+    let now = db.head_block_time()
+    let ids = db.proposals.keys()
+    for id in ids {
+        match db.proposals.lookup(id) {
+            .Some(p) => {
+                if p.expiration_time.sec_since_epoch <= now.sec_since_epoch {
+                    let _ = db.proposals.remove(id)
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn Database.clear_expired_orders(mut db: Database) {
+    let now = db.head_block_time()
+    let ids = db.limit_orders.keys()
+    for id in ids {
+        match db.limit_orders.lookup(id) {
+            .Some(order) => {
+                if order.expiration.sec_since_epoch <= now.sec_since_epoch {
+                    let _ = try { db.adjust_balance(order.seller, order.amount_for_sale())? } catch { _ => () }
+                    let _ = db.limit_orders.remove(id)
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn Database.update_withdraw_permissions(mut db: Database) {
+    let now = db.head_block_time()
+    let ids = db.withdraw_permissions.keys()
+    for id in ids {
+        match db.withdraw_permissions.lookup(id) {
+            .Some(perm) => {
+                if perm.expiration.sec_since_epoch <= now.sec_since_epoch {
+                    let _ = db.withdraw_permissions.remove(id)
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn Database.clear_expired_htlcs(mut db: Database) {
+    let now = db.head_block_time()
+    let ids = db.htlc_objects.keys()
+    for id in ids {
+        match db.htlc_objects.lookup(id) {
+            .Some(htlc) => {
+                if htlc.conditions.expiration.sec_since_epoch <= now.sec_since_epoch {
+                    let amount = bitshares.protocol.Asset {
+                        amount: htlc.transfer.amount,
+                        asset_id: htlc.transfer.asset_id,
+                    }
+                    let _ = try { db.adjust_balance(htlc.transfer.from, amount)? } catch { _ => () }
+                    let _ = db.htlc_objects.remove(id)
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn Database.update_bitasset_current_feed(
+    mut db: Database,
+    bitasset_id: bitshares.protocol.ObjectId,
+    skip_median_update: bool
+) {
+    let bitasset = match db.asset_bitasset.lookup(bitasset_id) {
+        .Some(b) => b,
+        .None => return,
+    }
+    if !skip_median_update {
+        bitasset.update_median_feeds(
+            db.head_block_time(),
+            db.dynamic_global_property.next_maintenance_time
+        )
+        bitasset.current_feed = bitasset.median_feed.clone()
+    } else {
+        // Without a median refresh the derived feed is the median feed itself.
+        if bitshares.protocol.Price.eq_price(
+            bitasset.current_feed.feed.settlement_price,
+            bitasset.median_feed.feed.settlement_price
+        ) {
+            return
+        }
+        bitasset.current_feed.feed.settlement_price = bitasset.median_feed.feed.settlement_price
+    }
+    db.asset_bitasset.insert(bitasset_id, bitasset)
+}
+
+pub fn Database.update_expired_feeds(mut db: Database) {
+    let head_time = db.head_block_time()
+    let ids = db.asset_bitasset.keys()
+    for id in ids {
+        match db.asset_bitasset.lookup(id) {
+            .Some(b) => {
+                if b.feed_is_expired(head_time) {
+                    let was_feed_cer_updated = b.feed_cer_updated
+                    db.update_bitasset_current_feed(id, false)
+                    let updated = db.asset_bitasset.lookup(id) ?? b
+                    if was_feed_cer_updated || updated.feed_cer_updated {
+                        match db.assets.lookup(updated.asset_id) {
+                            .Some(asset) => {
+                                if !bitshares.protocol.Price.eq_price(
+                                    asset.options.core_exchange_rate,
+                                    updated.current_feed.feed.core_exchange_rate
+                                ) {
+                                    asset.options.core_exchange_rate = updated.current_feed.feed.core_exchange_rate
+                                    db.assets.insert(asset.id, asset)
+                                }
+                            },
+                            .None => (),
+                        }
+                        let reset = db.asset_bitasset.lookup(id) ?? updated
+                        reset.asset_cer_updated = false
+                        reset.feed_cer_updated = false
+                        db.asset_bitasset.insert(id, reset)
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn Database.update_core_exchange_rates(mut db: Database) {
+    let ids = db.asset_bitasset.keys()
+    for id in ids {
+        match db.asset_bitasset.lookup(id) {
+            .Some(b) => {
+                if !b.asset_cer_updated && !b.feed_cer_updated { continue }
+                match db.assets.lookup(b.asset_id) {
+                    .Some(asset) => {
+                        if !bitshares.protocol.Price.eq_price(
+                            asset.options.core_exchange_rate,
+                            b.current_feed.feed.core_exchange_rate
+                        ) {
+                            asset.options.core_exchange_rate = b.current_feed.feed.core_exchange_rate
+                            db.assets.insert(asset.id, asset)
+                        }
+                    },
+                    .None => (),
+                }
+                let reset = b
+                reset.asset_cer_updated = false
+                reset.feed_cer_updated = false
+                db.asset_bitasset.insert(id, reset)
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn Database.update_maintenance_flag(mut db: Database, new_maintenance_flag: bool) {
+    let dpo = db.dynamic_global_property
+    let mask = ~DYNAMIC_FLAG_MAINTENANCE
+    if new_maintenance_flag {
+        dpo.dynamic_flags = (dpo.dynamic_flags & mask) | DYNAMIC_FLAG_MAINTENANCE
+    } else {
+        dpo.dynamic_flags = dpo.dynamic_flags & mask
+    }
+    db.dynamic_global_property = dpo
+}
+
+pub fn Database.update_credit_offers_and_deals(mut db: Database) {
+    let head_time = db.head_block_time()
+
+    // Auto-disable offers whose auto_disable_time has arrived.
+    let offer_ids = db.credit_offers.keys()
+    for id in offer_ids {
+        match db.credit_offers.lookup(id) {
+            .Some(offer) => {
+                if offer.enabled && offer.auto_disable_time.sec_since_epoch <= head_time.sec_since_epoch {
+                    offer.enabled = false
+                    db.credit_offers.insert(id, offer)
+                }
+            },
+            .None => (),
+        }
+    }
+
+    // Expire deals whose latest_repay_time has arrived.
+    let deal_ids = db.credit_deals.keys()
+    for id in deal_ids {
+        match db.credit_deals.lookup(id) {
+            .Some(deal) => {
+                if deal.latest_repay_time.sec_since_epoch > head_time.sec_since_epoch { continue }
+                // Update offer balance.
+                match db.credit_offers.lookup(deal.offer_id) {
+                    .Some(offer) => {
+                        offer.total_balance -= deal.debt_amount
+                        db.credit_offers.insert(offer.id, offer)
+                    },
+                    .None => (),
+                }
+                // Update deal summary.
+                let summary_ids = db.credit_deal_summaries.keys()
+                for sid in summary_ids {
+                    match db.credit_deal_summaries.lookup(sid) {
+                        .Some(summary) => {
+                            if summary.offer_id == deal.offer_id && summary.borrower == deal.borrower {
+                                if summary.total_debt_amount == deal.debt_amount {
+                                    let _ = db.credit_deal_summaries.remove(sid)
+                                } else {
+                                    summary.total_debt_amount -= deal.debt_amount
+                                    db.credit_deal_summaries.insert(sid, summary)
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                let _ = try { db.adjust_balance(deal.offer_owner, bitshares.protocol.Asset.new(deal.collateral_amount, deal.collateral_asset))? } catch { _ => () }
+                let _ = db.credit_deals.remove(id)
+            },
+            .None => (),
+        }
+    }
+}
+
+test "global dynamic data update tracks missed blocks" {
+    let db = Database.new()
+    let block = bitshares.protocol.SignedBlock {}
+    db.update_global_dynamic_data(block, 0)?
+    assert db.head_block_num() == 1
+    assert db.dynamic_global_property.recently_missed_count == 0
+    assert db.dynamic_global_property.current_aslot == 1
+
+    let block2 = bitshares.protocol.SignedBlock {}
+    block2.header.header.previous.bytes[0] = 1
+    db.update_global_dynamic_data(block2, 2)?
+    assert db.head_block_num() == 2
+    assert db.dynamic_global_property.recently_missed_count == 8
+    assert db.dynamic_global_property.current_aslot == 4
+}
+
+test "last irreversible block tracks witness confirmations" {
+    let db = Database.new()
+    let a = bitshares.protocol.ObjectId { number: 10 }
+    let b = bitshares.protocol.ObjectId { number: 11 }
+    let c = bitshares.protocol.ObjectId { number: 12 }
+    db.global_property.active_witnesses = [a, b, c]
+    db.witnesses.insert(a, WitnessObject { id: a, last_confirmed_block_num: 100 })
+    db.witnesses.insert(b, WitnessObject { id: b, last_confirmed_block_num: 120 })
+    db.witnesses.insert(c, WitnessObject { id: c, last_confirmed_block_num: 90 })
+    db.update_last_irreversible_block()
+    // offset = (10000-7000)*3/10000 = 0 => min confirmed block 90.
+    assert db.last_irreversible_block_num == 90
+}
+
+test "expired cleanup removes transactions proposals orders htlcs" {
+    let db = Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let th = TransactionHistoryObject {}
+    th.id = bitshares.protocol.ObjectId { number: 1 }
+    th.trx.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 500 }
+    db.transaction_history.insert(th.id, th)
+    let prop = ProposalObject { id: bitshares.protocol.ObjectId { number: 2 }, expiration_time: bitshares.protocol.TimePointSec { sec_since_epoch: 900 } }
+    db.proposals.insert(prop.id, prop)
+    let perm = WithdrawPermissionObject { id: bitshares.protocol.ObjectId { number: 3 }, expiration: bitshares.protocol.TimePointSec { sec_since_epoch: 800 } }
+    db.withdraw_permissions.insert(perm.id, perm)
+    db.clear_expired_transactions()
+    db.clear_expired_proposals()
+    db.update_withdraw_permissions()
+    assert db.transaction_history.len() == 0
+    assert db.proposals.len() == 0
+    assert db.withdraw_permissions.len() == 0
+}

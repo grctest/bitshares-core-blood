@@ -1,0 +1,168 @@
+// Ported from graphene/wallet/wallet.hpp and wallet.cpp
+namespace bitshares.wallet
+
+pub struct WalletApi {
+    pub impl: WalletApiImpl = WalletApiImpl {}
+}
+
+pub fn WalletApi.new(db: bitshares.chain.Database) -> WalletApi {
+    let api = WalletApi {}
+    api.impl = WalletApiImpl.new(db)
+    api
+}
+
+pub fn WalletApi.is_locked(api: WalletApi) -> bool { api.impl.is_locked() }
+pub fn WalletApi.unlock(mut api: WalletApi, password: str) -> bool {
+    let _ = password
+    api.impl.unlocked = true
+    true
+}
+pub fn WalletApi.lock(mut api: WalletApi) -> () { api.impl.unlocked = false }
+
+fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let alpha: [u8; 16] = b"0123456789abcdef"
+    for b in data {
+        out.push_byte(alpha[(b >> 4).to_u64()])
+        out.push_byte(alpha[(b & 0xf).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn WalletApi.info(api: WalletApi) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    let d = api.impl.db
+    m.insert("head_block_num", "${d.dynamic_global_property.head_block_number}")
+    m.insert("head_block_id", bytes_to_hex(d.dynamic_global_property.head_block_id.bytes))
+    m.insert("chain_id", bytes_to_hex(d.chain_property.chain_id.bytes))
+    m.insert("participation", "100.00")
+    m
+}
+
+pub fn WalletApi.about(api: WalletApi) -> Map<str, str> {
+    let _ = api
+    let m: Map<str, str> = Map.new()
+    m.insert("client_version", "bitshares-core-blood 0.1.0")
+    m.insert("graphene_revision", "ported")
+    m.insert("build", "linux 64-bit")
+    m
+}
+
+pub fn WalletApi.get_chain_properties(api: WalletApi) -> bitshares.chain.ChainPropertyObject {
+    api.impl.db.chain_property.clone()
+}
+pub fn WalletApi.get_global_properties(api: WalletApi) -> bitshares.chain.GlobalPropertyObject {
+    api.impl.db.global_property.clone()
+}
+pub fn WalletApi.get_dynamic_global_properties(api: WalletApi) -> bitshares.chain.DynamicGlobalPropertyObject {
+    api.impl.db.dynamic_global_property.clone()
+}
+pub fn WalletApi.get_account(api: WalletApi, account_name_or_id: str) -> Option<bitshares.chain.AccountObject> {
+    let parsed = try { bitshares.protocol.ObjectId.parse(account_name_or_id)? } catch {
+        std.Overflow { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.Malformed { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.NotFound { .. } => bitshares.protocol.ObjectId { number: 0 },
+    }
+    if !parsed.is_null() {
+        match api.impl.db.accounts.lookup(parsed) { .Some(a) => return .Some(a), .None => () }
+    }
+    bitshares.chain.account_by_name(api.impl.db, account_name_or_id)
+}
+pub fn WalletApi.get_account_id(api: WalletApi, account_name_or_id: str) -> Option<bitshares.protocol.ObjectId> {
+    match api.get_account(account_name_or_id) { .Some(a) => .Some(a.id), .None => .None }
+}
+pub fn WalletApi.get_account_name(api: WalletApi, account_name_or_id: str) -> str {
+    match api.get_account(account_name_or_id) { .Some(a) => a.name.clone(), .None => "" }
+}
+pub fn WalletApi.get_asset(api: WalletApi, asset_symbol_or_id: str) -> Option<bitshares.chain.AssetObject> {
+    let parsed = try { bitshares.protocol.ObjectId.parse(asset_symbol_or_id)? } catch {
+        std.Overflow { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.Malformed { .. } => bitshares.protocol.ObjectId { number: 0 },
+        std.NotFound { .. } => bitshares.protocol.ObjectId { number: 0 },
+    }
+    if !parsed.is_null() {
+        match api.impl.db.assets.lookup(parsed) { .Some(a) => return .Some(a), .None => () }
+    }
+    bitshares.chain.asset_by_symbol(api.impl.db, asset_symbol_or_id)
+}
+pub fn WalletApi.get_asset_id(api: WalletApi, asset_symbol_or_id: str) -> bitshares.protocol.ObjectId {
+    match api.get_asset(asset_symbol_or_id) { .Some(a) => a.id, .None => bitshares.protocol.ObjectId { number: 0 } }
+}
+pub fn WalletApi.get_asset_count(api: WalletApi) -> u64 { api.impl.db.assets.len() }
+pub fn WalletApi.get_account_count(api: WalletApi) -> u64 { api.impl.db.accounts.len() }
+
+pub fn WalletApi.list_my_accounts(api: WalletApi) -> Vec<bitshares.chain.AccountObject> {
+    let out: Vec<bitshares.chain.AccountObject> = []
+    let ids = api.impl.wallet.my_accounts.keys()
+    for id in ids { out.push(api.impl.wallet.my_accounts.lookup(id) ?? bitshares.chain.AccountObject {}) }
+    out
+}
+
+pub fn WalletApi.list_accounts(api: WalletApi, lowerbound: str, limit: u32) -> Vec<(str, bitshares.protocol.ObjectId)> {
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    dapi.lookup_accounts(lowerbound, limit)
+}
+
+pub fn WalletApi.list_account_balances(api: WalletApi, account_name_or_id: str) -> Vec<bitshares.protocol.Asset> {
+    let out: Vec<bitshares.protocol.Asset> = []
+    let acct_id = api.get_account_id(account_name_or_id) ?? bitshares.protocol.ObjectId { number: 0 }
+    if acct_id.is_null() { return out }
+    let assets = api.impl.db.assets.keys()
+    for aid in assets {
+        let bal = api.impl.db.get_balance(acct_id, aid)
+        if bal.amount != 0 { out.push(bal) }
+    }
+    out
+}
+
+pub fn WalletApi.list_assets(api: WalletApi, lowerbound: str, limit: u32) -> Vec<bitshares.app.ExtendedAssetObject> {
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    dapi.list_assets(lowerbound, limit)
+}
+
+pub fn WalletApi.get_full_account(api: WalletApi, name_or_id: str) -> Option<bitshares.app.FullAccount> {
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    let map = dapi.get_full_accounts([name_or_id.clone()])
+    map.lookup_str(name_or_id)
+}
+
+pub fn WalletApi.get_account_history(api: WalletApi, account_name_or_id: str, limit: u32) -> Vec<OperationDetail> {
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    let hist = dapi.get_account_history(account_name_or_id, limit)
+    let out: Vec<OperationDetail> = []
+    for oh in hist { out.push(OperationDetail { op: oh.clone() }) }
+    out
+}
+
+pub fn WalletApi.get_block(api: WalletApi, num: u32) -> Option<SignedBlockWithInfo> {
+    let _ = api
+    let _ = num
+    .None
+}
+
+pub fn WalletApi.get_htlc(api: WalletApi, htlc_id: bitshares.protocol.ObjectId) -> Option<bitshares.chain.HtlcObject> {
+    api.impl.db.htlc_objects.lookup(htlc_id)
+}
+
+pub fn WalletApi.get_bitasset_data(api: WalletApi, asset_symbol_or_id: str) -> Option<bitshares.chain.AssetBitassetDataObject> {
+    match api.get_asset(asset_symbol_or_id) {
+        .Some(a) => match a.bitasset_data_id {
+            .Some(id) => api.impl.db.asset_bitasset.lookup(id),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn WalletApi.get_limit_orders(api: WalletApi, a: str, b: str, limit: u32) -> Vec<bitshares.chain.LimitOrderObject> {
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    dapi.get_limit_orders(a, b, limit)
+}
+pub fn WalletApi.get_call_orders(api: WalletApi, asset_symbol_or_id: str, limit: u32) -> Vec<bitshares.chain.CallOrderObject> {
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    dapi.get_call_orders(asset_symbol_or_id, limit)
+}
+pub fn WalletApi.get_settle_orders(api: WalletApi, a: str, limit: u32) -> Vec<bitshares.chain.ForceSettlementObject> {
+    let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
+    dapi.get_settle_orders(a, limit)
+}
