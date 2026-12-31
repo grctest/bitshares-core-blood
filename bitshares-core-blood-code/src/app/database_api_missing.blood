@@ -779,16 +779,18 @@ pub fn DatabaseApi.lookup_witness_accounts(api: DatabaseApi, lower_bound_name: s
 }
 
 pub fn DatabaseApi.set_block_applied_callback(mut api: DatabaseApi, callback: u64) -> () {
-    let _ = callback
+    api.block_applied_callbacks.push(callback)
     api.block_applied_events = true
 }
 
 pub fn DatabaseApi.set_pending_transaction_callback(mut api: DatabaseApi, callback: u64) -> () {
-    let _ = callback
+    api.pending_transaction_callbacks.push(callback)
     api.pending_transaction_events = true
 }
 
 pub fn DatabaseApi.set_subscribe_callback(mut api: DatabaseApi, callback: u64, notify_remove_create: bool) -> () {
+    let _ = notify_remove_create
+    api.subscribe_callbacks.push(callback)
     api.subscribed_events = true
 }
 
@@ -805,11 +807,10 @@ pub fn DatabaseApi.unsubscribe_from_market(mut api: DatabaseApi, a: str, b: str)
 }
 
 pub fn DatabaseApi.validate_transaction(mut api: DatabaseApi, trx: bitshares.protocol.SignedTransaction) -> bitshares.protocol.ProcessedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    bitshares.protocol.Transaction.validate(trx.transaction)?
-    let processed = bitshares.protocol.ProcessedTransaction {}
-    processed.transaction = trx.transaction.clone()
-    processed.signatures = trx.signatures.clone()
-    let _ = api
+    if !bitshares.app.verify_signed_transaction(api.db, trx.clone()) {
+        fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "transaction authority verification failed")
+    }
+    let processed = api.db.apply_signed_transaction(trx.clone(), false)?
     processed
 }
 

@@ -82,6 +82,7 @@ pub fn CallOrderUpdateOperation.fee_payer(op: CallOrderUpdateOperation) -> Objec
 pub fn CallOrderUpdateOperation.validate(op: CallOrderUpdateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.delta_collateral.amount == 0 && op.delta_debt.amount == 0 { fail AssertionFailed.new(ERR_VALIDATION, "no update") }
+    if op.delta_collateral.asset_id == op.delta_debt.asset_id { fail AssertionFailed.new(ERR_VALIDATION, "collateral and debt asset must differ") }
 }
 
 pub struct FillOrderOperation {
@@ -112,7 +113,7 @@ pub fn BidCollateralOperation.fee_payer(op: BidCollateralOperation) -> ObjectId 
 pub fn BidCollateralOperation.validate(op: BidCollateralOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.additional_collateral.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "collateral must be positive") }
-    if op.debt_covered.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "debt must be positive") }
+    if op.debt_covered.amount < 0 { fail AssertionFailed.new(ERR_VALIDATION, "debt must not be negative") }
 }
 
 pub struct ExecuteBidOperation {

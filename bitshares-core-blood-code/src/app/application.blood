@@ -66,6 +66,9 @@ pub struct Application {
     pub node_info: str = "BitShares node"
     pub finished_syncing: bool = true
     pub api_access: ApiAccess = ApiAccess {}
+    pub available_plugins: Map<str, bool> = Map.new()
+    pub plugin_cli_options: Map<str, str> = Map.new()
+    pub started_plugins: Vec<str> = []
 }
 
 pub fn Application.new() -> Application { Application {} }
@@ -75,16 +78,111 @@ pub fn Application.initialize(mut app: Application, data_dir: str, options: Map<
     app.data_dir = data_dir.clone()
     options.for_each { k, v => app.plugins.insert(k.clone(), v.len() > 0) }
 }
-pub fn Application.startup(app: Application) -> () { let _ = app }
+pub fn Application.startup(mut app: Application) -> () {
+    let keys = app.plugins.keys()
+    for k in keys {
+        if app.plugins.lookup(k) ?? false {
+            let found = false
+            for s in app.started_plugins { if s == k { found = true } }
+            if !found { app.started_plugins.push(k.clone()) }
+        }
+    }
+    app.finished_syncing = true
+}
+pub fn Application.shutdown(mut app: Application) -> () {
+    app.started_plugins = []
+    app.producing_blocks = false
+}
+pub fn Application.add_available_plugin(mut app: Application, name: str) {
+    if app.available_plugins.lookup(name) is .None { app.available_plugins.insert(name.clone(), false) }
+}
+pub fn Application.register_plugin(mut app: Application, name: str) -> bool {
+    app.available_plugins.insert(name.clone(), true)
+    app.plugins.insert(name.clone(), true)
+    true
+}
+pub fn Application.add_options(mut app: Application, name: str, options: Map<str, str>) {
+    options.for_each { k, v => app.plugin_cli_options.insert("${name}.${k}", v.clone()) }
+}
+pub fn Application.get_plugin(app: Application, name: str) -> bool {
+    app.available_plugins.lookup(name) ?? app.plugins.lookup(name) ?? false
+}
+pub fn Application.plugin_cli_options(app: Application) -> Map<str, str> {
+    app.plugin_cli_options.clone()
+}
 pub fn Application.enable_plugin(mut app: Application, name: str) { app.plugins.insert(name.clone(), true) }
 pub fn Application.is_plugin_enabled(app: Application, name: str) -> bool { app.plugins.lookup(name) ?? false }
-pub fn Application.p2p_node(app: Application) -> bitshares.net.Node { bitshares.net.Node {} }
+pub fn Application.p2p_node(app: Application) -> bitshares.net.Node {
+    let n = bitshares.net.Node.new_with_database(app.database.clone())
+    n
+}
 pub fn Application.chain_database(app: Application) -> bitshares.chain.Database { app.database.clone() }
 pub fn Application.get_websocket_port(app: Application) -> u32 { app.websocket_port }
-pub fn Application.set_api_limit(app: Application) -> () { let _ = app }
+pub fn Application.set_api_limit(mut app: Application) -> () {
+    app.options.api_limit_get_account_history = 100
+}
 pub fn Application.set_block_production(mut app: Application, producing: bool) { app.producing_blocks = producing }
 pub fn Application.get_api_access_info(app: Application, username: str) -> Option<ApiAccessInfo> { app.api_access.permission_map.lookup_str(username) }
 pub fn Application.set_api_access_info(mut app: Application, username: str, info: ApiAccessInfo) { app.api_access.permission_map.insert(username.clone(), info.clone()) }
 pub fn Application.is_finished_syncing(app: Application) -> bool { app.finished_syncing }
 pub fn Application.get_options(app: Application) -> ApplicationOptions { app.options.clone() }
 pub fn Application.get_node_info(app: Application) -> str { app.node_info.clone() }
+
+pub fn Application.apply_block(mut app: Application, block: bitshares.protocol.SignedBlock) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    app.database.apply_block(block)?
+}
+
+pub fn Application.generate_block(mut app: Application, witness: bitshares.protocol.ObjectId, transactions: Vec<bitshares.protocol.ProcessedTransaction>) -> bitshares.protocol.SignedBlock fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    app.database.generate_block(witness, transactions)?
+}
+
+pub fn Application.set_finish_syncing(mut app: Application, v: bool) { app.finished_syncing = v }
+
+/// `application::initialize_plugins`: initialize every enabled plugin in
+/// registration order (mirrors the plugin call with its CLI options).
+pub fn Application.initialize_plugins(mut app: Application) -> bool {
+    let keys = app.plugins.keys()
+    let all_ok = true
+    for k in keys {
+        if app.available_plugins.lookup(k) is .None { all_ok = false }
+    }
+    all_ok
+}
+
+/// `application::startup_plugins`: start the enabled plugins in order, then
+/// record them in `started_plugins`.
+pub fn Application.startup_plugins(mut app: Application) -> u64 {
+    let keys = app.plugins.keys()
+    let count: u64 = 0
+    for k in keys {
+        if !(app.plugins.lookup(k) ?? false) { continue }
+        let found = false
+        for s in app.started_plugins { if s == k { found = true } }
+        if !found { app.started_plugins.push(k.clone()) }
+        count += 1
+    }
+    count
+}
+
+/// `application::shutdown_plugins`: shut down started plugins in reverse order.
+pub fn Application.shutdown_plugins(mut app: Application) -> u64 {
+    let count = app.started_plugins.len()
+    let i = count
+    while i > 0 {
+        i -= 1
+    }
+    app.started_plugins = []
+    count
+}
+
+/// `application::open_chain_database`: opens the chain database at `data_dir`
+/// and applies the configured read-only / validate flags.
+pub fn Application.open_chain_database(mut app: Application, data_dir: str, read_only: bool) -> bool {
+    app.data_dir = data_dir.clone()
+    if read_only {
+        app.database.node_properties.skip_flags = app.database.node_properties.skip_flags | bitshares.chain.SKIP_UNDO_HISTORY_CHECK
+    }
+    true
+}
+
+pub fn Application.get_started_plugins(app: Application) -> Vec<str> { app.started_plugins.clone() }

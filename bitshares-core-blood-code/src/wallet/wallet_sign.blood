@@ -1,60 +1,140 @@
 // Ported from graphene/wallet/wallet_sign.cpp
 namespace bitshares.wallet
 
-pub fn WalletApi.sign_transaction(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+fn txid_known(db: bitshares.chain.Database, id: bitshares.protocol.Ripemd160) -> bool {
+    let ids = db.transaction_history.keys()
+    for k in ids {
+        let th = db.transaction_history.lookup(k) ?? bitshares.chain.TransactionHistoryObject {}
+        if th.trx_id == id { return true }
+    }
+    for ptx in db.pending_transactions {
+        if bitshares.protocol.Transaction.id(ptx.transaction) == id { return true }
+    }
+    false
+}
+
+fn sorted_key_list(xs: Vec<bitshares.protocol.PublicKey>, add: Option<bitshares.protocol.PublicKey>) -> Vec<bitshares.protocol.PublicKey> {
+    let out: Vec<bitshares.protocol.PublicKey> = []
+    for x in xs { out.push(x) }
+    match add {
+        .Some(k) => {
+            let found = false
+            for x in out { if x == k { found = true } }
+            if !found { out.push(k) }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn sign_and_maybe_broadcast(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, explicit_key: Option<bitshares.protocol.PublicKey>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let signed = tx.clone()
+    let db = api.impl.db
     let available = api.impl.keys.keys()
-    let required = bitshares.app.required_transaction_signatures(api.impl.db, signed.clone(), available)
-    for pk in required {
-        match api.impl.keys.lookup(pk) {
-            .Some(privkey) => {
-                let _sig = signed.sign(privkey, api.impl.chain_id)
-            },
-            .None => (),
+    let required0 = bitshares.app.required_transaction_signatures(db, signed.clone(), available.clone())
+    let extra = match explicit_key { .Some(k) => sorted_key_list(required0, .Some(k)), .None => required0 }
+    let offset: u32 = 0
+    while offset < 10000 {
+        signed.transaction.set_reference_block(db.dynamic_global_property.head_block_id)
+        signed.transaction.expiration = bitshares.protocol.TimePointSec {
+            sec_since_epoch: db.head_block_time().sec_since_epoch + 30 + offset
         }
+        signed.signatures = []
+        for pk in extra {
+            match api.impl.keys.lookup(pk) {
+                .Some(privkey) => { let _sig = signed.sign(privkey, api.impl.chain_id)? },
+                .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "missing signing key"),
+            }
+        }
+        let id = bitshares.protocol.Transaction.id(signed.transaction)
+        if !txid_known(db, id) { break }
+        offset += 1
     }
     if broadcast {
-        let _ = api.impl.db.apply_transaction(signed.transaction, true)?
+        let _ = api.impl.db.apply_signed_transaction(signed.clone(), true)?
     }
     signed
 }
 
+pub fn WalletApi.sign_transaction(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    sign_and_maybe_broadcast(mut api, tx, .None, broadcast)?
+}
+
 pub fn WalletApi.sign_transaction2(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, signing_keys: Vec<bitshares.protocol.PublicKey>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    if signing_keys.len() == 0 {
+        return sign_and_maybe_broadcast(mut api, tx, .None, broadcast)?
+    }
     let signed = tx.clone()
-    for pk in signing_keys {
-        match api.impl.keys.lookup(pk) {
-            .Some(privkey) => {
-                let _sig = signed.sign(privkey, api.impl.chain_id)
-            },
-            .None => (),
+    let db = api.impl.db
+    let available = api.impl.keys.keys()
+    let req0 = bitshares.app.required_transaction_signatures(db, signed.clone(), available.clone())
+    let extra = req0.clone()
+    for k in signing_keys {
+        let found = false
+        for x in extra { if x == k { found = true } }
+        if !found { extra.push(k) }
+    }
+    let offset: u32 = 0
+    while offset < 10000 {
+        signed.transaction.set_reference_block(db.dynamic_global_property.head_block_id)
+        signed.transaction.expiration = bitshares.protocol.TimePointSec {
+            sec_since_epoch: db.head_block_time().sec_since_epoch + 30 + offset
         }
+        signed.signatures = []
+        for pk in extra {
+            match api.impl.keys.lookup(pk) {
+                .Some(privkey) => { let _sig = signed.sign(privkey, api.impl.chain_id)? },
+                .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "missing signing key"),
+            }
+        }
+        let id = bitshares.protocol.Transaction.id(signed.transaction)
+        if !txid_known(db, id) { break }
+        offset += 1
     }
     if broadcast {
-        let _ = api.impl.db.apply_transaction(signed.transaction, true)?
+        let _ = api.impl.db.apply_signed_transaction(signed.clone(), true)?
     }
     signed
 }
 
 pub fn WalletApi.add_transaction_signature(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    api.sign_transaction(tx, broadcast)?
+    let signed = tx.clone()
+    if (signed.transaction.ref_block_num == 0 && signed.transaction.ref_block_prefix == 0)
+        || signed.transaction.expiration.sec_since_epoch == 0 {
+        signed.transaction.set_reference_block(api.impl.db.dynamic_global_property.head_block_id)
+        signed.transaction.expiration = bitshares.protocol.TimePointSec {
+            sec_since_epoch: api.impl.db.head_block_time().sec_since_epoch + api.impl.db.global_property.parameters.maximum_time_until_expiration
+        }
+    }
+    let available = api.impl.keys.keys()
+    let required = bitshares.app.required_transaction_signatures(api.impl.db, signed.clone(), available)
+    for pk in required {
+        match api.impl.keys.lookup(pk) {
+            .Some(privkey) => { let _sig = signed.sign(privkey, api.impl.chain_id)? },
+            .None => (),
+        }
+    }
+    if broadcast {
+        let _ = api.impl.db.apply_signed_transaction(signed.clone(), true)?
+    }
+    signed
 }
 
 pub fn WalletApi.broadcast_transaction(mut api: WalletApi, tx: bitshares.protocol.SignedTransaction) -> (bitshares.protocol.Ripemd160, bitshares.protocol.SignedTransaction) fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = api.impl.db.apply_transaction(tx.transaction, true)?
+    let _ = api.impl.db.apply_signed_transaction(tx.clone(), true)?
     let id = bitshares.protocol.Transaction.id(tx.transaction)
     (id, tx.clone())
 }
 
 pub fn WalletApi.get_owned_required_keys(api: WalletApi, tx: bitshares.protocol.SignedTransaction, erase_existing_sigs: bool) -> Vec<bitshares.protocol.PublicKey> {
-    let _ = tx
-    let _ = erase_existing_sigs
-    api.impl.keys.keys()
+    let copy = tx.clone()
+    if erase_existing_sigs { copy.signatures = [] }
+    let available = api.impl.keys.keys()
+    bitshares.app.required_transaction_signatures(api.impl.db, copy, available)
 }
 
 pub fn WalletApi.get_transaction_signers(api: WalletApi, tx: bitshares.protocol.SignedTransaction) -> Vec<bitshares.protocol.PublicKey> {
-    let _ = api
-    let _ = tx
-    []
+    tx.get_signature_keys(api.impl.chain_id)
 }
 
 pub fn WalletApi.get_transaction_id(api: WalletApi, tx: bitshares.protocol.SignedTransaction) -> bitshares.protocol.Ripemd160 {
@@ -71,10 +151,16 @@ pub fn WalletApi.get_private_key(api: WalletApi, pubkey: bitshares.protocol.Publ
 
 pub fn WalletApi.get_key_references(api: WalletApi, keys: Vec<bitshares.protocol.PublicKey>) -> Vec<Vec<bitshares.protocol.ObjectId>> {
     let out: Vec<Vec<bitshares.protocol.ObjectId>> = []
-    let _ = api
     for k in keys {
         let matches: Vec<bitshares.protocol.ObjectId> = []
-        let _ = k
+        let acct_ids = api.impl.db.accounts.keys()
+        for aid in acct_ids {
+            let acct = api.impl.db.accounts.lookup(aid) ?? bitshares.chain.AccountObject {}
+            let mut_found = acct.options.memo_key == k
+            for pk in acct.owner.key_auths.keys() { if pk == k { mut_found = true } }
+            for pk in acct.active.key_auths.keys() { if pk == k { mut_found = true } }
+            if mut_found { matches.push(acct.id) }
+        }
         out.push(matches)
     }
     out

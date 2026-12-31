@@ -15,8 +15,7 @@ pub fn Database.generate_block(
     block.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: next_time }
     block.header.header.witness = witness_id
     block.transactions = transactions.clone()
-    // Apply transactions and advance head state.
-    block.header.header.previous = db.dynamic_global_property.head_block_id
+    block.header.header.transaction_merkle_root = bitshares.protocol.SignedBlock.calculate_merkle_root(block)
     block.header.witness_signature = bitshares.protocol.Signature {}
     let block_id = bitshares.protocol.SignedBlockHeader.id(block.header)
     db.current_block_num += 1
@@ -27,10 +26,14 @@ pub fn Database.generate_block(
     dgp.time = block.header.header.timestamp
     dgp.current_witness = witness_id
     dgp.current_aslot += 1
+    let new_head_num = dgp.head_block_number
     db.dynamic_global_property = dgp
     for ptx in block.transactions {
-        let _ = db.apply_transaction(ptx.transaction, true)?
+        let signed = bitshares.protocol.SignedTransaction { transaction: ptx.transaction.clone(), signatures: ptx.signatures.clone() }
+        let _ = db.apply_signed_transaction(signed, true)?
     }
+    db.create_block_summary(block_id, new_head_num)
+    db.block_database.store(block_id, block)
     if db.maintenance_due() { db.process_maintenance()? }
     block
 }

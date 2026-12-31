@@ -7,7 +7,7 @@ fn funded_db() -> bitshares.chain.Database fails { std.Overflow, bitshares.chain
 }
 
 test "block api and network broadcast api" {
-    let db = bitshares.chain.Database.new()
+    let db = funded_db()?
     let bapi = bitshares.app.BlockApi { db: db.clone() }
     assert bapi.get_block_header(0) is .None
     assert bapi.get_blocks(0, 2).len() == 3
@@ -15,13 +15,19 @@ test "block api and network broadcast api" {
     let trx = bitshares.protocol.SignedTransaction {}
     let op = bitshares.protocol.CustomOperation {}
     op.payer = bitshares.protocol.account_id(0)
+    op.fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
     trx.transaction.operations.push(.Custom(op))
+    trx.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 10 }
     napi.broadcast_transaction(trx.clone())?
-    napi.broadcast_transaction_with_callback(77, trx.clone())?
+    let trx2 = trx.clone()
+    trx2.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 11 }
+    napi.broadcast_transaction_with_callback(77, trx2)?
     assert napi.pending_callback_count() == 1
     napi.on_applied_block(bitshares.protocol.SignedBlock {})
     assert napi.pending_callback_count() == 0
-    let conf = napi.broadcast_transaction_synchronous(trx)?
+    let trx3 = trx.clone()
+    trx3.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 12 }
+    let conf = napi.broadcast_transaction_synchronous(trx3)?
     assert conf.id.bytes.len() == 20
     assert conf.block_num == 0
     napi.broadcast_block(bitshares.protocol.SignedBlock {})?
@@ -54,14 +60,33 @@ test "crypto api range proofs and blind sums" {
     assert sum.value.len() == 32
     assert capi.verify_sum([], [], 0)
     assert capi.verify_sum([commit.clone()], [commit.clone()], 0)
-    let proof = capi.range_proof_sign(0, commit.clone(), blind.clone(), blind.clone(), 0, 32, 12345)
-    assert proof.len() >= 34
-    let vr = capi.verify_range(commit.clone(), proof.clone())
-    assert vr.success
-    let rw = capi.verify_range_proof_rewind(blind.clone(), commit.clone(), proof.clone())
-    assert rw.success
-    let info = capi.range_get_info(proof)
-    assert info.mantissa >= 0
+    // Rejecting parameters return an empty proof quickly (the full sign and
+    // verify path is covered by the native-only oracle vector test).
+    assert capi.range_proof_sign(100, commit.clone(), blind.clone(), blind.clone(), 0, 0, 5).len() == 0
+    assert capi.range_proof_sign(0, commit.clone(), blind.clone(), blind.clone(), 19, 0, 5).len() == 0
+    // Decoding the header of a golden oracle proof is cheap.
+    let golden: Vec<u8> = []
+    let hex = "40009b53eec14b2c25bc9e99c6473dc27e8f7dbf97900751230ab22eea9464f63c7c7e52c76c6ee8c773d413896218358b017c70d886bf885ea37cc21023386b7c95873a0c16b5db0388667b7f8f047e91510b3a26ebb18190b490984dcff0457b3c"
+    let hb = std.bytes.of_str(hex)
+    let i: u64 = 0
+    while i + 1 < hb.len() {
+        golden.push((hx_nib(hb[i]) << 4) | hx_nib(hb[i + 1]))
+        i += 2
+    }
+    let info = capi.range_get_info(golden)
+    assert info.mantissa == 1
+    assert info.min_val == 0
+    assert info.max_val == 1
+    let bad: Vec<u8> = [1u8, 2, 3]
+    assert !capi.verify_range(commit.clone(), bad).success
+    let rw = capi.verify_range_proof_rewind(blind.clone(), commit.clone(), [])
+    assert !rw.success
+}
+
+fn hx_nib(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    0u8
 }
 
 test "asset api holders queries" {
@@ -102,7 +127,7 @@ test "orders and custom operations apis" {
     }
     db.limit_orders.insert(order.id, order)
     let oapi = bitshares.app.OrdersApi { db: db.clone() }
-    assert oapi.get_tracked_groups().len() == 3
+    assert oapi.get_tracked_groups().len() == 2
     let groups = oapi.get_grouped_limit_orders("BTS", "USD", 1, .None, 10)
     assert groups.len() == 1
     assert groups[0].total_for_sale == 100

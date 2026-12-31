@@ -231,7 +231,7 @@ fn check_transaction_authorities(
             .Some(acc) => {
                 let active = acc.active.clone()
                 if checker_check_auth(mut st, db, active, 0) { ok = true }
-                if !ok {
+                if !ok && st.allow_owner {
                     let owner = acc.owner.clone()
                     if checker_check_auth(mut st, db, owner, 0) { ok = true }
                 }

@@ -1,0 +1,432 @@
+// Ported from graphene/chain/asset_evaluator.cpp (detail::check_* hardfork checks)
+// and graphene/chain/htlc_evaluator.cpp (detail::check_htlc_*).
+namespace bitshares.chain
+
+
+/// TODO review and remove after hf_1774.
+pub fn check_asset_options_hf_1774(block_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.AssetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_CORE_1774_TIME {
+        if options.extensions.reward_percent is .Some(r) {
+            if r >= bitshares.protocol.GRAPHENE_100_PERCENT.to_u16() {
+                fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                    "Asset extension reward percent must be less than 100% till HARDFORK_1774_TIME!")
+            }
+        }
+    }
+}
+
+/// HF_REMOVABLE: removable after BSIP74 hardfork date passes.
+pub fn check_bitasset_options_hf_bsip74(block_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.BitassetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_CORE_BSIP74_TIME {
+        if options.extensions.margin_call_fee_ratio is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "A BitAsset's MCFR cannot be set before Hardfork BSIP74")
+        }
+    }
+}
+
+/// Taker fees should not be set until activation of BSIP81.
+pub fn check_asset_options_hf_bsip81(block_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.AssetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_BSIP_81_TIME {
+        if options.extensions.taker_fee_percent is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Taker fee percent should not be defined before HARDFORK_BSIP_81_TIME")
+        }
+    }
+}
+
+/// New issuer permissions should not be set until activation of BSIP_48_75.
+pub fn check_asset_options_hf_bsip_48_75(block_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.AssetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_BSIP_48_75_TIME {
+        if (options.issuer_permissions & (~bitshares.protocol.ASSET_ISSUER_PERMISSION_ENABLE_BITS_MASK)) != 0 {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "New asset issuer permission bits should not be set before HARDFORK_BSIP_48_75_TIME")
+        }
+    }
+}
+
+/// New bitasset params should not be set until activation of BSIP_48_75.
+pub fn check_bitasset_options_hf_bsip_48_75(block_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.BitassetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_BSIP_48_75_TIME {
+        if options.extensions.maintenance_collateral_ratio is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Maintenance collateral ratio should not be defined by asset owner before HARDFORK_BSIP_48_75_TIME")
+        }
+        if options.extensions.maximum_short_squeeze_ratio is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Maximum short squeeze ratio should not be defined by asset owner before HARDFORK_BSIP_48_75_TIME")
+        }
+    }
+}
+
+/// New asset_update extensions should not be set until activation of BSIP_48_75.
+pub fn check_asset_update_extensions_hf_bsip_48_75(block_time: bitshares.protocol.TimePointSec, op: bitshares.protocol.AssetUpdateOperation) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_BSIP_48_75_TIME {
+        if op.new_precision is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "new_precision should not be set before HARDFORK_BSIP_48_75_TIME")
+        }
+        if op.skip_core_exchange_rate is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "skip_core_exchange_rate should not be set before HARDFORK_BSIP_48_75_TIME")
+        }
+    }
+}
+
+/// New asset_publish_feed extensions should not be set until activation of BSIP_77.
+pub fn check_asset_publish_feed_extensions_hf_bsip77(block_time: bitshares.protocol.TimePointSec, op: bitshares.protocol.AssetPublishFeedOperation) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_BSIP_77_TIME {
+        if op.initial_collateral_ratio is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Initial collateral ratio should not be defined before HARDFORK_BSIP_77_TIME")
+        }
+    }
+}
+
+/// ICR should not be set until activation of BSIP77.
+pub fn check_bitasset_options_hf_bsip77(block_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.BitassetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_BSIP_77_TIME {
+        if options.extensions.initial_collateral_ratio is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Initial collateral ratio should not be defined before HARDFORK_BSIP_77_TIME")
+        }
+    }
+}
+
+/// HF_REMOVABLE: FSFP cannot be set before BSIP87.
+pub fn check_bitasset_options_hf_bsip87(block_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.BitassetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_CORE_BSIP87_TIME {
+        if options.extensions.force_settle_fee_percent is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "A BitAsset's FSFP cannot be set before Hardfork BSIP87")
+        }
+    }
+}
+
+/// HF_REMOVABLE: Collateral-denominated fees are not yet active.
+pub fn check_asset_claim_fees_hardfork_87_74_collatfee(block_time: bitshares.protocol.TimePointSec, op: bitshares.protocol.AssetClaimFeesOperation) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_CORE_BSIP_87_74_COLLATFEE_TIME {
+        if op.claim_from_asset_id is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Collateral-denominated fees are not yet active and therefore cannot be claimed.")
+        }
+    }
+}
+
+/// HF_REMOVABLE: 'disable_collateral_bidding' permission bit gated by core-2281.
+pub fn check_asset_options_hf_core2281(next_maint_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.AssetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if next_maint_time.sec_since_epoch <= HARDFORK_CORE_2281_TIME {
+        if (options.issuer_permissions & bitshares.protocol.ASSET_FLAG_DISABLE_COLLATERAL_BIDDING) != 0 {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "New asset issuer permission bit 'disable_collateral_bidding' should not be set before Hardfork core-2281")
+        }
+    }
+}
+
+/// HF_REMOVABLE: 'disable_bsrm_update' permission bit gated by core-2467.
+pub fn check_asset_options_hf_core2467(next_maint_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.AssetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if next_maint_time.sec_since_epoch <= HARDFORK_CORE_2467_TIME {
+        if (options.issuer_permissions & bitshares.protocol.ASSET_FLAG_DISABLE_BSRM_UPDATE) != 0 {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "New asset issuer permission bit 'disable_bsrm_update' should not be set before Hardfork core-2467")
+        }
+    }
+}
+
+/// HF_REMOVABLE: black_swan_response_method gated by core-2467.
+pub fn check_bitasset_opts_hf_core2467(next_maint_time: bitshares.protocol.TimePointSec, options: bitshares.protocol.BitassetOptions) -> () fails { bitshares.protocol.AssertionFailed } {
+    if next_maint_time.sec_since_epoch <= HARDFORK_CORE_2467_TIME {
+        if options.extensions.black_swan_response_method is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "A BitAsset's black swan response method cannot be set before Hardfork core-2467")
+        }
+    }
+}
+
+/// BSIP64 gating of HTLC memo field and HASH160 preimage type.
+pub fn check_htlc_create_hf_bsip64(block_time: bitshares.protocol.TimePointSec, op: bitshares.protocol.HtlcCreateOperation,
+    asset_is_transfer_restricted: bool, asset_issuer: bitshares.protocol.ObjectId) -> () fails { bitshares.protocol.AssertionFailed } {
+    if block_time.sec_since_epoch < HARDFORK_CORE_BSIP64_TIME {
+        if op.memo is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Memo unavailable until after HARDFORK BSIP64")
+        }
+        match op.preimage_hash {
+            .Hash160(_) => fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "HASH160 unavailable until after HARDFORK BSIP64"),
+            _ => (),
+        }
+    } else {
+        if asset_is_transfer_restricted && !(op.from == asset_issuer || op.to == asset_issuer) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Asset cannot be transferred.")
+        }
+    }
+}
+
+/// BSIP64 preimage-size check (single premine size compatible with both forks).
+pub fn check_htlc_redeem_hf_bsip64(block_time: bitshares.protocol.TimePointSec, op: bitshares.protocol.HtlcRedeemOperation,
+    htlc_preimage_size: u16) -> () fails { bitshares.protocol.AssertionFailed } {
+    if htlc_preimage_size > 0u16 || block_time.sec_since_epoch < HARDFORK_CORE_BSIP64_TIME {
+        if op.preimage.len() != htlc_preimage_size.to_u64() {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "Preimage size mismatch.")
+        }
+    }
+}
+
+fn covers_expecting_fail<E>(r: Result<(), E>) -> bool {
+    match r {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+test "hardfork checks gate asset options by time" {
+    let before = bitshares.protocol.TimePointSec { sec_since_epoch: 1500000000 }
+    let after = bitshares.protocol.TimePointSec { sec_since_epoch: 1700000000 }
+
+    // reward_percent < 100% before HF_1774
+    let bad = bitshares.protocol.AssetOptions {}
+    bad.extensions.reward_percent = .Some(bitshares.protocol.GRAPHENE_100_PERCENT.to_u16())
+    assert covers_expecting_fail(try { check_asset_options_hf_1774(before, bad)? })
+    bad.extensions.reward_percent = .Some(9999)
+    check_asset_options_hf_1774(before, bad)?
+    check_asset_options_hf_1774(after, bad)?
+
+    // taker_fee_percent gated until BSIP81
+    let too = bitshares.protocol.AssetOptions {}
+    too.extensions.taker_fee_percent = .Some(100)
+    assert covers_expecting_fail(try { check_asset_options_hf_bsip81(before, too)? })
+    check_asset_options_hf_bsip81(after, too)?
+
+    // issuer permission new bits gated until BSIP_48_75
+    let perms = bitshares.protocol.AssetOptions {}
+    perms.issuer_permissions = bitshares.protocol.ASSET_FLAG_DISABLE_MCR_UPDATE
+    assert covers_expecting_fail(try { check_asset_options_hf_bsip_48_75(before, perms)? })
+    check_asset_options_hf_bsip_48_75(after, perms)?
+
+    // bitasset MCR/MSSR gated
+    let bo = bitshares.protocol.BitassetOptions {}
+    bo.extensions.maintenance_collateral_ratio = .Some(1750)
+    assert covers_expecting_fail(try { check_bitasset_options_hf_bsip_48_75(before, bo)? })
+    check_bitasset_options_hf_bsip_48_75(after, bo)?
+
+    // MCFR gated by BSIP74
+    let bo2 = bitshares.protocol.BitassetOptions {}
+    bo2.extensions.margin_call_fee_ratio = .Some(100)
+    assert covers_expecting_fail(try { check_bitasset_options_hf_bsip74(before, bo2)? })
+    check_bitasset_options_hf_bsip74(after, bo2)?
+
+    // ICR gated by BSIP77
+    let bo3 = bitshares.protocol.BitassetOptions {}
+    bo3.extensions.initial_collateral_ratio = .Some(2000)
+    assert covers_expecting_fail(try { check_bitasset_options_hf_bsip77(before, bo3)? })
+    check_bitasset_options_hf_bsip77(after, bo3)?
+
+    // FSFP gated by BSIP87
+    let bo4 = bitshares.protocol.BitassetOptions {}
+    bo4.extensions.force_settle_fee_percent = .Some(100)
+    assert covers_expecting_fail(try { check_bitasset_options_hf_bsip87(before, bo4)? })
+    check_bitasset_options_hf_bsip87(after, bo4)?
+
+    // core-2281 / core-2467 next maintenance time gating
+    let p2 = bitshares.protocol.AssetOptions {}
+    p2.issuer_permissions = bitshares.protocol.ASSET_FLAG_DISABLE_COLLATERAL_BIDDING
+    assert covers_expecting_fail(try { check_asset_options_hf_core2281(before, p2)? })
+    check_asset_options_hf_core2281(after, p2)?
+    let p3 = bitshares.protocol.AssetOptions {}
+    p3.issuer_permissions = bitshares.protocol.ASSET_FLAG_DISABLE_BSRM_UPDATE
+    assert covers_expecting_fail(try { check_asset_options_hf_core2467(before, p3)? })
+    check_asset_options_hf_core2467(after, p3)?
+    let bo5 = bitshares.protocol.BitassetOptions {}
+    bo5.extensions.black_swan_response_method = .Some(1)
+    assert covers_expecting_fail(try { check_bitasset_opts_hf_core2467(before, bo5)? })
+    check_bitasset_opts_hf_core2467(after, bo5)?
+}
+
+test "hardfork htlc bsip64 checks" {
+    let before = bitshares.protocol.TimePointSec { sec_since_epoch: 1500000000 }
+    let after = bitshares.protocol.TimePointSec { sec_since_epoch: 1700000000 }
+    let op = bitshares.protocol.HtlcCreateOperation {
+        from: bitshares.protocol.account_id(1),
+        to: bitshares.protocol.account_id(2),
+        preimage_hash: .Hash160(bitshares.protocol.HtlcAlgoHash160 {}),
+    }
+    assert covers_expecting_fail(try { check_htlc_create_hf_bsip64(before, op, false, bitshares.protocol.account_id(3))? })
+    check_htlc_create_hf_bsip64(after, op, false, bitshares.protocol.account_id(3))?
+    // restricted asset: sender/recipient must include issuer after the fork
+    assert covers_expecting_fail(try { check_htlc_create_hf_bsip64(after, op, true, bitshares.protocol.account_id(3))? })
+    let op_ok = bitshares.protocol.HtlcCreateOperation {
+        from: bitshares.protocol.account_id(3),
+        to: bitshares.protocol.account_id(2),
+        preimage_hash: .Sha256(bitshares.protocol.HtlcAlgoSha256 {}),
+    }
+    check_htlc_create_hf_bsip64(after, op_ok, true, bitshares.protocol.account_id(3))?
+
+    let redeem = bitshares.protocol.HtlcRedeemOperation { preimage: [1u8, 2, 3] }
+    check_htlc_redeem_hf_bsip64(after, redeem, 3)?
+    assert covers_expecting_fail(try { check_htlc_redeem_hf_bsip64(after, redeem, 4)? })
+}
+
+/// Mirror of `proposal_operation_hardfork_visitor` in proposal_evaluator.cpp.
+/// Returns an error when a proposed operation uses a feature whose hardfork
+/// has not yet activated.
+pub fn proposal_operation_hardfork_check(
+    op: bitshares.protocol.Operation,
+    block_time: bitshares.protocol.TimePointSec,
+    next_maintenance_time: bitshares.protocol.TimePointSec
+) -> () fails { bitshares.protocol.AssertionFailed } {
+    match op {
+        .LimitOrderUpdate(_) => {
+            if block_time.sec_since_epoch < HARDFORK_CORE_1604_TIME {
+                fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                    "Operation is not enabled yet")
+            }
+        },
+        .LimitOrderCreate(o) => {
+            if block_time.sec_since_epoch < HARDFORK_CORE_2535_TIME {
+                if o.on_fill is .Some(_) {
+                    fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                        "The on_fill extension is not allowed until the core-2535 hardfork")
+                }
+            }
+        },
+        .AssetCreate(v) => {
+            check_asset_options_hf_1774(block_time, v.common_options)?
+            check_asset_options_hf_bsip_48_75(block_time, v.common_options)?
+            check_asset_options_hf_bsip81(block_time, v.common_options)?
+            check_asset_options_hf_core2281(next_maintenance_time, v.common_options)?
+            check_asset_options_hf_core2467(next_maintenance_time, v.common_options)?
+            match v.bitasset_opts {
+                .Some(bo) => {
+                    check_bitasset_options_hf_bsip_48_75(block_time, bo)?
+                    check_bitasset_options_hf_bsip74(block_time, bo)?
+                    check_bitasset_options_hf_bsip77(block_time, bo)?
+                    check_bitasset_options_hf_bsip87(block_time, bo)?
+                    check_bitasset_opts_hf_core2467(next_maintenance_time, bo)?
+                },
+                .None => (),
+            }
+            if hardfork_core_2281_passed(next_maintenance_time) {
+                bitshares.protocol.AssetOptions.validate_flags(v.common_options, v.bitasset_opts is .Some(_), true)?
+            } else if hardfork_bsip_48_75_passed(block_time) {
+                bitshares.protocol.AssetOptions.validate_flags(v.common_options, v.bitasset_opts is .Some(_), false)?
+            }
+        },
+        .AssetUpdate(v) => {
+            check_asset_options_hf_1774(block_time, v.new_options)?
+            check_asset_options_hf_bsip_48_75(block_time, v.new_options)?
+            check_asset_options_hf_bsip81(block_time, v.new_options)?
+            check_asset_options_hf_core2281(next_maintenance_time, v.new_options)?
+            check_asset_options_hf_core2467(next_maintenance_time, v.new_options)?
+            check_asset_update_extensions_hf_bsip_48_75(block_time, v)?
+            if hardfork_core_2281_passed(next_maintenance_time) {
+                bitshares.protocol.AssetOptions.validate_flags(v.new_options, true, true)?
+            } else if hardfork_bsip_48_75_passed(block_time) {
+                bitshares.protocol.AssetOptions.validate_flags(v.new_options, true, false)?
+            }
+        },
+        .AssetUpdateBitasset(v) => {
+            check_bitasset_options_hf_bsip_48_75(block_time, v.new_options)?
+            check_bitasset_options_hf_bsip74(block_time, v.new_options)?
+            check_bitasset_options_hf_bsip77(block_time, v.new_options)?
+            check_bitasset_options_hf_bsip87(block_time, v.new_options)?
+            check_bitasset_opts_hf_core2467(next_maintenance_time, v.new_options)?
+        },
+        .AssetClaimFees(v) => {
+            check_asset_claim_fees_hardfork_87_74_collatfee(block_time, v)?
+        },
+        .AssetPublishFeed(v) => {
+            check_asset_publish_feed_extensions_hf_bsip77(block_time, v)?
+        },
+        .CommitteeMemberUpdateGlobalParameters(v) => {
+            check_global_parameters_hf(block_time, v.new_parameters)?
+        },
+        _ => (),
+    }
+}
+
+/// Port of the `committee_member_update_global_parameters_operation` branch of
+/// proposal_operation_hardfork_visitor: blocks fee/extension entries that would
+/// require a future hardfork.
+pub fn check_global_parameters_hf(block_time: bitshares.protocol.TimePointSec,
+    params: bitshares.protocol.ChainParameters) -> () fails { bitshares.protocol.AssertionFailed } {
+    let fees = params.current_fees.parameters
+    if block_time.sec_since_epoch < HARDFORK_CORE_1468_TIME {
+        if params.extensions.updatable_htlc_options is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to set HTLC options before hardfork 1468")
+        }
+        if fees.contains(49) || fees.contains(50) || fees.contains(52) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to set fees for HTLC operations before hardfork 1468")
+        }
+    }
+    if block_time.sec_since_epoch < HARDFORK_CORE_1604_TIME {
+        if fees.contains(77) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Cannot set fees for limit_order_update_operation before its hardfork time")
+        }
+    }
+    if block_time.sec_since_epoch < HARDFORK_BSIP_40_TIME {
+        if params.extensions.custom_authority_options is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to set Custom Authority Options before hardfork BSIP 40")
+        }
+        if fees.contains(54) || fees.contains(55) || fees.contains(56) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to define fees for custom authority operations prior to hardfork BSIP 40")
+        }
+    }
+    if block_time.sec_since_epoch < HARDFORK_BSIP_85_TIME {
+        if params.extensions.maker_fee_discount_percent is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to set maker_fee_discount_percent before hardfork BSIP 85")
+        }
+    }
+    if block_time.sec_since_epoch < HARDFORK_BSIP_86_TIME {
+        if params.extensions.market_fee_network_percent is .Some(_) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to set market_fee_network_percent before hardfork BSIP 86")
+        }
+    }
+    if block_time.sec_since_epoch < HARDFORK_CORE_2103_TIME {
+        if fees.contains(57) || fees.contains(58) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to define fees for ticket operations prior to hardfork 2103")
+        }
+    }
+    if block_time.sec_since_epoch < HARDFORK_LIQUIDITY_POOL_TIME {
+        if fees.contains(59) || fees.contains(60) || fees.contains(61) || fees.contains(62) || fees.contains(63) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to define fees for liquidity pool operations prior to the LP hardfork")
+        }
+    }
+    if block_time.sec_since_epoch < HARDFORK_CORE_2351_TIME {
+        if fees.contains(64) || fees.contains(65) || fees.contains(66) || fees.contains(67) || fees.contains(68) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to define fees for samet fund operations prior to the core-2351 hardfork")
+        }
+    }
+    if block_time.sec_since_epoch < HARDFORK_CORE_2362_TIME {
+        if fees.contains(69) || fees.contains(70) || fees.contains(71) || fees.contains(72) || fees.contains(73) || fees.contains(74) {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "Unable to define fees for credit offer operations prior to the core-2362 hardfork")
+        }
+    }
+}
+
+test "proposal hardfork gating rejects future operations" {
+    let before = bitshares.protocol.TimePointSec { sec_since_epoch: 1500000000 }
+    let after = bitshares.protocol.TimePointSec { sec_since_epoch: 1800000000 }
+    let gp = bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}
+    gp.new_parameters.current_fees.parameters.insert(77, bitshares.protocol.FeeParameters { tag: 77 })
+    let op = bitshares.protocol.Operation.CommitteeMemberUpdateGlobalParameters(gp)
+    assert covers_expecting_fail(try { proposal_operation_hardfork_check(op, before, before)? })
+    proposal_operation_hardfork_check(op, after, after)?
+
+    let lo = bitshares.protocol.LimitOrderCreateOperation {}
+    lo.on_fill = .Some([])
+    let op2 = bitshares.protocol.Operation.LimitOrderCreate(lo)
+    assert covers_expecting_fail(try { proposal_operation_hardfork_check(op2, before, before)? })
+}

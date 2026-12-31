@@ -13,8 +13,11 @@ pub struct CliWalletConfig {
 pub fn run_cli(config: CliWalletConfig) -> u8 {
     let db = bitshares.chain.Database.new()
     let api = bitshares.wallet.WalletApi.new(db)
-    let _ = api
-    let _ = config
+    api.impl.wallet.ws_server = config.ws_server.clone()
+    api.impl.wallet.ws_user = config.ws_user.clone()
+    api.impl.wallet.ws_password = config.ws_password.clone()
+    api.impl.wallet_filename = config.wallet_file.clone()
+    if config.daemon { let _ = api } else { let _ = api }
     0
 }
 

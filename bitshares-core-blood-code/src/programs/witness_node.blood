@@ -13,9 +13,15 @@ pub fn run_node(config: WitnessNodeConfig) -> u8 {
     let app = bitshares.app.Application.new()
     app.options.has_api_helper_indexes_plugin = true
     app.options.has_market_history_plugin = true
-    let db = bitshares.chain.Database.new()
-    let _ = db
-    let _ = config
+    let opts: Map<str, str> = Map.new()
+    for p in config.enable_plugins { opts.insert(p.clone(), "true".clone()) }
+    opts.insert("data-dir", config.data_dir.clone())
+    app.initialize(config.data_dir.clone(), opts)
+    for p in config.enable_plugins { app.enable_plugin(p.clone()) }
+    app.startup()
+    let node = app.p2p_node()
+    node.listen(1776)
+    app.set_block_production(!config.trust_node)
     0
 }
 

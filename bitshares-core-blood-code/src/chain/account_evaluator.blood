@@ -15,6 +15,12 @@ pub fn apply_account_create(mut db: Database, op: bitshares.protocol.AccountCrea
     if (account_by_name(db, op.name)) is .Some(_) {
         fail ChainError.new(ACCOUNT_CREATE_AUTH_ACCOUNT_NOT_FOUND, "Account '${op.name}' already exists")
     }
+    verify_authority_accounts(db, op.owner)?
+    verify_authority_accounts(db, op.active)?
+    match op.owner_special_authority { .Some(sa) => evaluate_special_authority(db, sa)?, .None => () }
+    match op.active_special_authority { .Some(sa) => evaluate_special_authority(db, sa)?, .None => () }
+    match op.buyback_options { .Some(bb) => evaluate_buyback_account_options(db, bb)?, .None => () }
+    verify_account_votes(db, op.options)?
     let acc = AccountObject {}
     acc.id = db.next_id(1, bitshares.protocol.ACCOUNT_OBJECT_TYPE)
     acc.registrar = op.registrar
@@ -57,12 +63,34 @@ pub fn apply_account_create(mut db: Database, op: bitshares.protocol.AccountCrea
     db.accounts.insert(acc.id, acc)
     db.account_stats.insert(stat.id, stat)
     db.dynamic_global_property.accounts_registered_this_interval += 1
+    let params = db.global_property.parameters.clone()
+    let regs = db.dynamic_global_property.accounts_registered_this_interval
+    if params.accounts_per_fee_scale > 0 && regs % params.accounts_per_fee_scale.to_u32() == 0
+        && params.account_fee_scale_bitshifts != 0 {
+        let fees = params.current_fees.clone()
+        let p5 = fees.parameter(5)
+        let shift = params.account_fee_scale_bitshifts & 63
+        p5.basic_fee = p5.basic_fee << shift.to_u32()
+        fees.parameters.insert(5, p5)
+        db.global_property.parameters.current_fees = fees
+    }
+    let special_owner = match op.owner_special_authority { .Some(_) => true, .None => false }
+    let special_active = match op.active_special_authority { .Some(_) => true, .None => false }
+    if special_owner || special_active {
+        let sa = SpecialAuthorityObject {}
+        sa.id = db.next_id(2, IMPL_SPECIAL_AUTHORITY_TYPE)
+        sa.account = acc_id
+        db.special_authorities.insert(sa.id, sa)
+    }
     match op.buyback_options {
         .Some(bb) => {
             let buyback = BuybackObject {}
             buyback.id = db.next_id(2, IMPL_BUYBACK_TYPE)
             buyback.asset_to_buy = bb.asset_to_buy
             db.buybacks.insert(buyback.id, buyback)
+            let asset_to_buy = db.require_asset(bb.asset_to_buy)?
+            asset_to_buy.buyback_account = .Some(acc_id)
+            db.assets.insert(asset_to_buy.id, asset_to_buy)
         },
         .None => (),
     }
@@ -71,7 +99,13 @@ pub fn apply_account_create(mut db: Database, op: bitshares.protocol.AccountCrea
 
 pub fn apply_account_update(mut db: Database, op: bitshares.protocol.AccountUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.AccountUpdateOperation.validate(op)?
+    match op.owner { .Some(o) => verify_authority_accounts(db, o)?, .None => () }
+    match op.active { .Some(a) => verify_authority_accounts(db, a)?, .None => () }
+    match op.owner_special_authority { .Some(sa) => evaluate_special_authority(db, sa)?, .None => () }
+    match op.active_special_authority { .Some(sa) => evaluate_special_authority(db, sa)?, .None => () }
+    match op.new_options { .Some(o) => verify_account_votes(db, o)?, .None => () }
     let acc = db.require_account(op.account)?
+    let sa_before = acc.has_special_authority()
     match op.owner {
         .Some(o) => acc.owner = o.clone(),
         .None => (),
@@ -91,14 +125,30 @@ pub fn apply_account_update(mut db: Database, op: bitshares.protocol.AccountUpda
         .None => (),
     }
     match op.owner_special_authority {
-        .Some(sa) => acc.owner_special_authority = sa.clone(),
+        .Some(sa) => { acc.owner_special_authority = sa.clone(); acc.top_n_control_flags = 0 },
         .None => (),
     }
     match op.active_special_authority {
-        .Some(sa) => acc.active_special_authority = sa.clone(),
+        .Some(sa) => { acc.active_special_authority = sa.clone(); acc.top_n_control_flags = 0 },
         .None => (),
     }
     db.accounts.insert(acc.id, acc)
+    let acc_after = db.require_account(op.account)?
+    let sa_after = acc_after.has_special_authority()
+    if sa_before && !sa_after {
+        let sa_ids = db.special_authorities.keys()
+        for sid in sa_ids {
+            match db.special_authorities.lookup(sid) {
+                .Some(sao) => { if sao.account == op.account { let _ = db.special_authorities.remove(sid) } },
+                .None => (),
+            }
+        }
+    } else if !sa_before && sa_after {
+        let sao = SpecialAuthorityObject {}
+        sao.id = db.next_id(2, IMPL_SPECIAL_AUTHORITY_TYPE)
+        sao.account = op.account
+        db.special_authorities.insert(sao.id, sao)
+    }
     bitshares.protocol.OperationResult.VoidResult
 }
 
@@ -106,6 +156,9 @@ pub fn apply_account_whitelist(mut db: Database, op: bitshares.protocol.AccountW
     bitshares.protocol.AccountWhitelistOperation.validate(op)?
     let authorizing = db.require_account(op.authorizing_account)?
     let target = db.require_account(op.account_to_list)?
+    if !db.global_property.parameters.allow_non_member_whitelists && !authorizing.is_lifetime_member() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "The authorizing account must be a lifetime member.")
+    }
     let is_white = (op.new_listing & 1) != 0
     let is_black = (op.new_listing & 2) != 0
     // Update target's whitelisting/blacklisting sets.
@@ -143,13 +196,23 @@ pub fn apply_account_upgrade(mut db: Database, op: bitshares.protocol.AccountUpg
     bitshares.protocol.AccountUpgradeOperation.validate(op)?
     let acc = db.require_account(op.account_to_upgrade)?
     if acc.is_lifetime_member() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "account is already a lifetime member") }
+    let now = db.head_block_time()
     if op.upgrade_to_lifetime_member {
         acc.membership_expiration_date = bitshares.protocol.TimePointSec.maximum()
+        acc.referrer = acc.id
+        acc.registrar = acc.id
+        acc.lifetime_referrer = acc.id
+        acc.lifetime_referrer_fee_percentage = (bitshares.protocol.GRAPHENE_100_PERCENT.to_u16() - acc.network_fee_percentage)
     } else {
-        let base = if acc.membership_expiration_date.sec_since_epoch > db.head_block_time().sec_since_epoch {
-            acc.membership_expiration_date.sec_since_epoch
-        } else { db.head_block_time().sec_since_epoch }
-        acc.membership_expiration_date = bitshares.protocol.TimePointSec { sec_since_epoch: base + 365 * 86400 }
+        if acc.is_annual_member(now) {
+            if acc.membership_expiration_date.sec_since_epoch - now.sec_since_epoch >= 3650 * 86400 {
+                fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "May not extend annual membership more than a decade into the future.")
+            }
+            acc.membership_expiration_date.sec_since_epoch += 365 * 86400
+        } else {
+            acc.referrer = acc.id
+            acc.membership_expiration_date = bitshares.protocol.TimePointSec { sec_since_epoch: now.sec_since_epoch + 365 * 86400 }
+        }
     }
     db.accounts.insert(acc.id, acc)
     bitshares.protocol.OperationResult.VoidResult
@@ -173,23 +236,49 @@ pub fn apply_balance_claim(mut db: Database, op: bitshares.protocol.BalanceClaim
         .Some(b) => b,
         .None => fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "balance object not found"),
     }
+    let pts_c = bitshares.protocol.Address.from_pts_address(bitshares.protocol.PtsAddress.from_public_key(op.balance_owner_key, true, 56))
+    let pts_u = bitshares.protocol.Address.from_pts_address(bitshares.protocol.PtsAddress.from_public_key(op.balance_owner_key, false, 56))
+    let pts_c0 = bitshares.protocol.Address.from_pts_address(bitshares.protocol.PtsAddress.from_public_key(op.balance_owner_key, true, 0))
+    let pts_u0 = bitshares.protocol.Address.from_pts_address(bitshares.protocol.PtsAddress.from_public_key(op.balance_owner_key, false, 0))
+    let owner_ok = balance.owner == pts_c || balance.owner == pts_u || balance.owner == pts_c0 || balance.owner == pts_u0
+        || bitshares.protocol.public_key_matches_address(op.balance_owner_key, balance.owner)
+    if !owner_ok { fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "Balance owner key mismatch") }
     if balance.balance.asset_id != op.total_claimed.asset_id { fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "asset mismatch") }
-    if balance.balance.amount < op.total_claimed.amount { fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "invalid claim amount") }
     let _to = db.require_account(op.deposit_to_account)?
-    db.adjust_balance(op.deposit_to_account, op.total_claimed)?
-    let remaining = balance.balance.amount - op.total_claimed.amount
-    if remaining == 0 {
-        let _ = db.balance_objects.remove(op.balance_to_claim)
+    let now = db.head_block_time()
+    let is_vesting = balance.is_vesting_balance()
+    if is_vesting {
+        if balance.available(now).amount < op.total_claimed.amount {
+            fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "invalid claim amount")
+        }
+        if now.sec_since_epoch - balance.last_claim_date.sec_since_epoch < 86400 {
+            fail ChainError.new(BALANCE_CLAIM_CLAIMED_TOO_OFTEN, "Genesis vesting balances may not be claimed more than once per day.")
+        }
+        if op.total_claimed.amount < balance.balance.amount {
+            let upd = balance.clone()
+            upd.balance.amount -= op.total_claimed.amount
+            upd.last_claim_date = now
+            db.balance_objects.insert(op.balance_to_claim, upd)
+        } else {
+            let _ = db.balance_objects.remove(op.balance_to_claim)
+        }
     } else {
-        balance.balance.amount = remaining
-        db.balance_objects.insert(op.balance_to_claim, balance)
+        if balance.balance.amount != op.total_claimed.amount {
+            fail ChainError.new(BALANCE_CLAIM_INVALID_CLAIM_AMOUNT, "invalid claim amount")
+        }
+        let _ = db.balance_objects.remove(op.balance_to_claim)
     }
+    db.adjust_balance(op.deposit_to_account, op.total_claimed)?
     bitshares.protocol.OperationResult.VoidResult
 }
 
 pub fn apply_assert(mut db: Database, op: bitshares.protocol.AssertOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let _payer = db.require_account(op.fee_paying_account)?
+    if (db.node_properties.skip_flags & SKIP_ASSERT_EVALUATION) != 0 { return bitshares.protocol.OperationResult.VoidResult }
+    let max_opcode = db.global_property.parameters.max_predicate_opcode
+    let idx: u32 = 0
     for pred in op.predicates {
+        if idx >= max_opcode.to_u32() { fail ChainError.new(ERR_VALIDATION_CODE, "predicate opcode out of range") }
         match pred {
             .AccountNameEqLit(p) => {
                 let acct = db.require_account(p.account_id)?
@@ -199,8 +288,15 @@ pub fn apply_assert(mut db: Database, op: bitshares.protocol.AssertOperation) ->
                 let asset = db.require_asset(p.asset_id)?
                 if asset.symbol != p.symbol { fail ChainError.new(ERR_VALIDATION_CODE, "asset symbol predicate failed") }
             },
-            .BlockId(_) => (),
+            .BlockId(p) => {
+                let bn = bitshares.protocol.BlockHeader.num_from_id(p.id) & 0xffff
+                match db.block_summaries.lookup(bn) {
+                    .Some(bs) => { if bs.block_id.bytes != p.id.bytes { fail ChainError.new(ERR_VALIDATION_CODE, "block id predicate failed") } },
+                    .None => fail ChainError.new(ERR_VALIDATION_CODE, "block id predicate failed"),
+                }
+            },
         }
+        idx += 1
     }
     bitshares.protocol.OperationResult.VoidResult
 }
@@ -235,4 +331,34 @@ pub fn apply_asset_settle_cancel(mut db: Database, op: bitshares.protocol.AssetS
 pub fn apply_execute_bid(mut db: Database, op: bitshares.protocol.ExecuteBidOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let _acct = db.require_account(op.bidder)?
     bitshares.protocol.OperationResult.VoidResult
+}
+
+
+pub fn verify_authority_accounts(db: Database, a: bitshares.protocol.Authority) -> () fails { ChainError } {
+    let max_membership = db.global_property.parameters.maximum_authority_membership
+    if max_membership != 0 && a.num_auths() > max_membership.to_u64() {
+        fail ChainError.new(ACCOUNT_CREATE_MAX_AUTH_EXCEEDED, "Maximum authority membership exceeded")
+    }
+    let ids = a.account_auths.keys()
+    for id in ids {
+        let exists = db.accounts.lookup(id) is .Some(_)
+        if !exists { fail ChainError.new(ACCOUNT_CREATE_AUTH_ACCOUNT_NOT_FOUND, "Account specified in authority does not exist") }
+    }
+}
+
+pub fn verify_account_votes(db: Database, options: bitshares.protocol.AccountOptions) -> () fails { ChainError } {
+    let params = db.global_property.parameters
+    if options.num_witness > params.maximum_witness_count {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Voted for more witnesses than currently allowed")
+    }
+    if options.num_committee > params.maximum_committee_count {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Voted for more committee members than currently allowed")
+    }
+    if db.accounts.lookup(options.voting_account) is .None {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Invalid proxy account specified.")
+    }
+    let max_vote_id = db.global_property.next_available_vote_id
+    for v in options.votes {
+        if v.instance() >= max_vote_id { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not vote for vote id which does not exist.") }
+    }
 }

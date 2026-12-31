@@ -41,6 +41,7 @@ pub struct AccountOptions {
     pub num_witness: u16 = 0
     pub num_committee: u16 = 0
     pub votes: Vec<VoteId> = []
+    pub extensions: Vec<u8> = []
 }
 
 pub fn AccountOptions.is_voting(o: AccountOptions) -> bool {
@@ -93,11 +94,15 @@ pub struct AccountCreateOperation {
 
 pub fn AccountCreateOperation.fee_payer(op: AccountCreateOperation) -> ObjectId { op.registrar }
 
+fn account_create_packed_size(op: AccountCreateOperation) -> u64 {
+    let w = Writer.new()
+    w.write_account_create_operation(op)
+    w.finish().len()
+}
+
 pub fn AccountCreateOperation.calculate_fee(op: AccountCreateOperation, basic_fee: u64, premium_fee: u64, price_per_kbyte: u32) -> u64 {
     let core_fee_required: u64 = if is_cheap_name(op.name) { basic_fee } else { premium_fee }
-    // account creation payload includes authorities and options; approximate packed bytes with fixed data charge
-    let payload_bytes: u64 = 128 + op.name.len()
-    core_fee_required + calculate_data_fee(payload_bytes, price_per_kbyte.to_u64())
+    core_fee_required + calculate_data_fee(account_create_packed_size(op), price_per_kbyte.to_u64())
 }
 
 pub fn AccountCreateOperation.validate(op: AccountCreateOperation) -> () fails { AssertionFailed } {
@@ -111,6 +116,8 @@ pub fn AccountCreateOperation.validate(op: AccountCreateOperation) -> () fails {
     if op.owner.is_impossible() { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "impossible owner threshold") }
     if op.active.is_impossible() { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "impossible active threshold") }
     AccountOptions.validate(op.options)?
+    if op.owner_special_authority is .Some(sa) { validate_special_authority(sa)? }
+    if op.active_special_authority is .Some(sa) { validate_special_authority(sa)? }
     if op.buyback_options is .Some(bb) {
         if op.owner_special_authority is .Some(_) { fail AssertionFailed.new(ERR_VALIDATION, "buyback cannot have special authority") }
         if op.active_special_authority is .Some(_) { fail AssertionFailed.new(ERR_VALIDATION, "buyback cannot have special authority") }
@@ -139,9 +146,15 @@ pub fn AccountUpdateOperation.is_owner_update(op: AccountUpdateOperation) -> boo
     (op.owner is .Some(_)) || (op.owner_special_authority is .Some(_))
 }
 
+fn account_update_packed_size(op: AccountUpdateOperation) -> u64 {
+    let w = Writer.new()
+    w.write_account_update_operation(op)
+    w.finish().len()
+}
+
 pub fn AccountUpdateOperation.calculate_fee(op: AccountUpdateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
     if op.new_options is .Some(_) {
-        fee + calculate_data_fee(128, price_per_kbyte.to_u64())
+        fee + calculate_data_fee(account_update_packed_size(op), price_per_kbyte.to_u64())
     } else {
         fee
     }
@@ -165,6 +178,8 @@ pub fn AccountUpdateOperation.validate(op: AccountUpdateOperation) -> () fails {
         if a.is_impossible() { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "impossible active threshold") }
     }
     if op.new_options is .Some(o) { AccountOptions.validate(o)? }
+    if op.owner_special_authority is .Some(sa) { validate_special_authority(sa)? }
+    if op.active_special_authority is .Some(sa) { validate_special_authority(sa)? }
 }
 
 pub struct AccountWhitelistOperation {

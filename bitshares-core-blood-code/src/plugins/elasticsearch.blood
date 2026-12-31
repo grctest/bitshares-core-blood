@@ -96,3 +96,15 @@ pub fn ElasticsearchPlugin.enqueue_operation(mut p: ElasticsearchPlugin, db: bit
 }
 
 pub fn ElasticsearchPlugin.indexed_count(p: ElasticsearchPlugin) -> u64 { p.indexed_operations.len() }
+
+pub fn ElasticsearchPlugin.plugin_set_program_options(p: ElasticsearchPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("elasticsearch-node", "".clone()); m.insert("elasticsearch-url", "".clone()); m }
+pub fn ElasticsearchPlugin.cleanup(p: ElasticsearchPlugin) -> () { let _ = p }
+pub fn ElasticsearchPlugin.on_applied_block(mut p: ElasticsearchPlugin, db: bitshares.chain.Database) {
+    let ids = db.operation_history.keys()
+    for id in ids {
+        match db.operation_history.lookup(id) {
+            .Some(oh) => { if !oh.is_virtual { p.enqueue_operation(db, oh) } },
+            .None => (),
+        }
+    }
+}

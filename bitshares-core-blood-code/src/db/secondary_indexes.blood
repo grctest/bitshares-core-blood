@@ -1,0 +1,288 @@
+// Secondary database indexes ported from graphene/chain/index.hpp:
+// account_member_index, balances_by_account_index and required_approval_index.
+namespace bitshares.db
+
+/// Maps an account (or witness/committee id) to the accounts that reference it.
+/// Mirrors `graphene::chain::account_member_index`.
+pub struct AccountMemberIndex {
+    /// account id -> accounts whose active/owner authority names it
+    pub account_to_account_members: Map<bitshares.protocol.ObjectId, Vec<bitshares.protocol.ObjectId>> = Map.new()
+    /// witness/committee member id -> accounts that vote for it
+    pub account_to_witness_members: Map<bitshares.protocol.ObjectId, Vec<bitshares.protocol.ObjectId>> = Map.new()
+}
+
+pub fn AccountMemberIndex.new() -> AccountMemberIndex { AccountMemberIndex {} }
+
+fn copy_default_oid() -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: 0 } }
+
+fn ami_push_unique(mut list: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    for x in list { if x == id { return } }
+    list.push(id)
+}
+
+fn ami_remove_from(mut list: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == id {
+            let _ = list.remove(i) ?? copy_default_oid()
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// `account_member_index::add(account_object)`.
+pub fn AccountMemberIndex.add_account(
+    mut idx: AccountMemberIndex,
+    acct: bitshares.chain.AccountObject
+) -> () {
+    let members: Vec<bitshares.protocol.ObjectId> = []
+    for a in acct.active.account_auths.keys() { ami_push_unique(mut members, a) }
+    for a in acct.owner.account_auths.keys() { ami_push_unique(mut members, a) }
+    for m in members {
+        let existing = idx.account_to_account_members.lookup(m) ?? []
+        ami_push_unique(mut existing, acct.id)
+        idx.account_to_account_members.insert(m, existing)
+    }
+    // Voting relations: `votes` holds witness/committee/worker vote ids whose
+    // content is the referenced object's id.
+    let voted: Vec<bitshares.protocol.ObjectId> = []
+    for v in acct.options.votes {
+        ami_push_unique(mut voted, vote_target_id(v))
+    }
+    for m in voted {
+        let existing = idx.account_to_witness_members.lookup(m) ?? []
+        ami_push_unique(mut existing, acct.id)
+        idx.account_to_witness_members.insert(m, existing)
+    }
+}
+
+/// `account_member_index::remove(account_object)`.
+pub fn AccountMemberIndex.remove_account(
+    mut idx: AccountMemberIndex,
+    acct: bitshares.chain.AccountObject
+) -> () {
+    let members: Vec<bitshares.protocol.ObjectId> = []
+    for a in acct.active.account_auths.keys() { ami_push_unique(mut members, a) }
+    for a in acct.owner.account_auths.keys() { ami_push_unique(mut members, a) }
+    for m in members {
+        match idx.account_to_account_members.lookup(m) {
+            .Some(list) => {
+                let l = list
+                ami_remove_from(mut l, acct.id)
+                idx.account_to_account_members.insert(m, l)
+            },
+            .None => (),
+        }
+    }
+    let voted: Vec<bitshares.protocol.ObjectId> = []
+    for v in acct.options.votes {
+        ami_push_unique(mut voted, vote_target_id(v))
+    }
+    for m in voted {
+        match idx.account_to_witness_members.lookup(m) {
+            .Some(list) => {
+                let l = list
+                ami_remove_from(mut l, acct.id)
+                idx.account_to_witness_members.insert(m, l)
+            },
+            .None => (),
+        }
+    }
+}
+
+/// `account_member_index::update(account_object)` (remove then re-add).
+pub fn AccountMemberIndex.update_account(
+    mut idx: AccountMemberIndex,
+    acct: bitshares.chain.AccountObject
+) -> () {
+    idx.remove_account(acct.clone())
+    idx.add_account(acct)
+}
+
+/// Accounts that list `member` in their authorities.
+pub fn AccountMemberIndex.get_member_accounts(
+    idx: AccountMemberIndex,
+    member: bitshares.protocol.ObjectId
+) -> Vec<bitshares.protocol.ObjectId> {
+    idx.account_to_account_members.lookup(member) ?? []
+}
+
+/// Accounts that vote for the given witness/committee member object.
+pub fn AccountMemberIndex.get_voting_accounts(
+    idx: AccountMemberIndex,
+    member: bitshares.protocol.ObjectId
+) -> Vec<bitshares.protocol.ObjectId> {
+    idx.account_to_witness_members.lookup(member) ?? []
+}
+
+/// Extract the object id a `VoteId` refers to (the vote content is
+/// `type << 56 | instance` style; the low 48 bits hold the instance).
+fn vote_target_id(v: bitshares.protocol.VoteId) -> bitshares.protocol.ObjectId {
+    bitshares.protocol.ObjectId { number: v.content.to_u64() & 0x0000ffffffffffffu64 }
+}
+
+/// Maps an account to the asset ids it holds a non-zero balance for.
+/// Mirrors `graphene::chain::balances_by_account_index`.
+pub struct BalancesByAccountIndex {
+    pub balances: Map<bitshares.protocol.ObjectId, Vec<bitshares.protocol.ObjectId>> = Map.new()
+}
+
+pub fn BalancesByAccountIndex.new() -> BalancesByAccountIndex { BalancesByAccountIndex {} }
+
+fn bba_push_unique(mut list: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    for x in list { if x == id { return } }
+    list.push(id)
+}
+
+fn bba_remove_from(mut list: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == id {
+            let _ = list.remove(i) ?? copy_default_oid()
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn BalancesByAccountIndex.add(
+    mut idx: BalancesByAccountIndex,
+    owner: bitshares.protocol.ObjectId,
+    asset_id: bitshares.protocol.ObjectId
+) -> () {
+    let list = idx.balances.lookup(owner) ?? []
+    bba_push_unique(mut list, asset_id)
+    idx.balances.insert(owner, list)
+}
+
+pub fn BalancesByAccountIndex.remove(
+    mut idx: BalancesByAccountIndex,
+    owner: bitshares.protocol.ObjectId,
+    asset_id: bitshares.protocol.ObjectId
+) -> () {
+    match idx.balances.lookup(owner) {
+        .Some(list) => {
+            let l = list
+            bba_remove_from(mut l, asset_id)
+            idx.balances.insert(owner, l)
+        },
+        .None => (),
+    }
+}
+
+pub fn BalancesByAccountIndex.get_balance_ids(
+    idx: BalancesByAccountIndex,
+    owner: bitshares.protocol.ObjectId
+) -> Vec<bitshares.protocol.ObjectId> {
+    idx.balances.lookup(owner) ?? []
+}
+
+/// Maps a proposal to the account approvals it still needs.
+/// Mirrors `graphene::chain::required_approval_index`.
+pub struct RequiredApprovalIndex {
+    /// account id -> proposals that require this account's approval
+    pub account_to_required_approvals: Map<bitshares.protocol.ObjectId, Vec<bitshares.protocol.ObjectId>> = Map.new()
+}
+
+pub fn RequiredApprovalIndex.new() -> RequiredApprovalIndex { RequiredApprovalIndex {} }
+
+fn rai_push_unique(mut list: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    for x in list { if x == id { return } }
+    list.push(id)
+}
+
+fn rai_remove_from(mut list: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == id {
+            let _ = list.remove(i) ?? copy_default_oid()
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn RequiredApprovalIndex.add_proposal(
+    mut idx: RequiredApprovalIndex,
+    p: bitshares.chain.ProposalObject
+) -> () {
+    for a in p.required_active_approvals {
+        let list = idx.account_to_required_approvals.lookup(a) ?? []
+        rai_push_unique(mut list, p.id)
+        idx.account_to_required_approvals.insert(a, list)
+    }
+    for a in p.required_owner_approvals {
+        let list = idx.account_to_required_approvals.lookup(a) ?? []
+        rai_push_unique(mut list, p.id)
+        idx.account_to_required_approvals.insert(a, list)
+    }
+}
+
+pub fn RequiredApprovalIndex.remove_proposal(
+    mut idx: RequiredApprovalIndex,
+    p: bitshares.chain.ProposalObject
+) -> () {
+    for a in p.required_active_approvals {
+        match idx.account_to_required_approvals.lookup(a) {
+            .Some(list) => {
+                let l = list
+                rai_remove_from(mut l, p.id)
+                idx.account_to_required_approvals.insert(a, l)
+            },
+            .None => (),
+        }
+    }
+    for a in p.required_owner_approvals {
+        match idx.account_to_required_approvals.lookup(a) {
+            .Some(list) => {
+                let l = list
+                rai_remove_from(mut l, p.id)
+                idx.account_to_required_approvals.insert(a, l)
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn RequiredApprovalIndex.get_proposals(
+    idx: RequiredApprovalIndex,
+    account: bitshares.protocol.ObjectId
+) -> Vec<bitshares.protocol.ObjectId> {
+    idx.account_to_required_approvals.lookup(account) ?? []
+}
+
+test "account member index tracks authority members" {
+    let idx = AccountMemberIndex.new()
+    let acct = bitshares.chain.AccountObject {}
+    acct.id = bitshares.protocol.account_id(5)
+    acct.active.weight_threshold = 1
+    acct.active.add_account_authority(bitshares.protocol.account_id(7), 1)
+    acct.owner.weight_threshold = 1
+    acct.owner.add_account_authority(bitshares.protocol.account_id(8), 1)
+    idx.add_account(acct.clone())
+    let m7 = idx.get_member_accounts(bitshares.protocol.account_id(7))
+    assert m7.len() == 1
+    assert m7[0] == bitshares.protocol.account_id(5)
+    assert idx.get_member_accounts(bitshares.protocol.account_id(8)).len() == 1
+    idx.remove_account(acct)
+    assert idx.get_member_accounts(bitshares.protocol.account_id(7)).len() == 0
+}
+
+test "required approval and balances indexes" {
+    let ridx = RequiredApprovalIndex.new()
+    let p = bitshares.chain.ProposalObject {}
+    p.id = bitshares.protocol.ObjectId { number: 100 }
+    p.required_active_approvals = [bitshares.protocol.account_id(3)]
+    ridx.add_proposal(p.clone())
+    assert ridx.get_proposals(bitshares.protocol.account_id(3)).len() == 1
+    ridx.remove_proposal(p)
+    assert ridx.get_proposals(bitshares.protocol.account_id(3)).len() == 0
+
+    let bidx = BalancesByAccountIndex.new()
+    bidx.add(bitshares.protocol.account_id(1), bitshares.protocol.asset_id(0))
+    bidx.add(bitshares.protocol.account_id(1), bitshares.protocol.asset_id(0))
+    assert bidx.get_balance_ids(bitshares.protocol.account_id(1)).len() == 1
+    bidx.remove(bitshares.protocol.account_id(1), bitshares.protocol.asset_id(0))
+    assert bidx.get_balance_ids(bitshares.protocol.account_id(1)).len() == 0
+}

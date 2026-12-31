@@ -1,4 +1,4 @@
-// Ported from graphene/protocol/memo.hpp
+// Ported from graphene/protocol/memo.hpp and memo.cpp
 namespace bitshares.protocol
 
 pub struct MemoData {
@@ -36,4 +36,193 @@ pub fn MemoMessage.deserialize(data: [u8]) -> MemoMessage fails { std.Malformed 
         | (data[3].to_u32() << 24)
     let text = std.text.from_utf8(data[4..].to_vec())?
     MemoMessage { checksum: checksum, text: text }
+}
+
+/// Length of the encrypted payload text for a plaintext of `n` bytes: the
+/// 4-byte checksum header plus the message, PKCS#7 padded to 16 bytes.
+fn memo_plain_len(n: u64) -> u64 {
+    (n + 4) / 16 * 16 + 16
+}
+
+fn memo_hex_of(bytes: [u8]) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    let d = std.bytes.of_str(digits)
+    for b in bytes {
+        out.push(std.text.from_utf8([d[(b >> 4).to_u64()], d[(b & 15).to_u64()]]) ?? "")
+    }
+    out
+}
+
+/// `sha512(to_string(nonce) + hex(shared_secret))` as fc computes it.
+fn memo_nonce_plus_secret(nonce: u64, secret: [u8; 64]) -> [u8; 64] {
+    let material = "${nonce}"
+    material.push(memo_hex_of(secret))
+    sha512(std.bytes.of_str(material))
+}
+
+/// `fc::ecc::private_key::get_shared_secret(pub)` = sha512 of the 32-byte x
+/// coordinate of `privkey * pub`.
+pub fn memo_shared_secret(priv_bytes: [u8; 32], pub_key: PublicKey) -> Option<[u8; 64]> {
+    match secp256k1_shared_secret(priv_bytes, pub_key) {
+        .Some(shared) => .Some(sha512(shared)),
+        .None => .None,
+    }
+}
+
+fn memo_checksum(msg: str) -> u32 {
+    let digest = std.crypto.sha256(std.bytes.of_str(msg).view_of())
+    digest[0].to_u32() | (digest[1].to_u32() << 8) | (digest[2].to_u32() << 16) | (digest[3].to_u32() << 24)
+}
+
+fn memo_encrypt(material: [u8; 64], plain: [u8]) -> Vec<u8> {
+    // fc::aes_encrypt uses AES-256-CBC with a PKCS#7 pad; the key is the
+    // first 32 bytes of the sha512 material, the IV the next 16.
+    let key: [u8; 32] = [0u8; 32]
+    let iv: [u8; 16] = [0u8; 16]
+    for i in 0..32u64 { key[i] = material[i] }
+    for i in 0..16u64 { iv[i] = material[32 + i] }
+    let c = try { AesCipher.new(key)? } catch { std.Malformed { .. } => AesCipher {} }
+    c.cbc_encrypt_pkcs7(iv, plain)
+}
+
+fn memo_decrypt(material: [u8; 64], cipher: [u8]) -> Option<Vec<u8>> {
+    let key: [u8; 32] = [0u8; 32]
+    let iv: [u8; 16] = [0u8; 16]
+    for i in 0..32u64 { key[i] = material[i] }
+    for i in 0..16u64 { iv[i] = material[32 + i] }
+    let c = try { AesCipher.new(key)? } catch { std.Malformed { .. } => AesCipher {} }
+    let plain = try { c.cbc_decrypt_pkcs7(iv, cipher)? } catch { std.Malformed { .. } => return .None }
+    .Some(plain)
+}
+
+/// `memo_data::set_message`. With a custom nonce, `nonce` is used verbatim;
+/// with a zero nonce a deterministic value derived from the private key is
+/// used (8 bits of entropy in the high byte, low 56 bits of a counter).
+pub fn MemoData.set_message(mut m: MemoData, privkey: PrivateKey, pub_key: PublicKey, msg: str, custom_nonce: u64) -> () fails { AssertionFailed } {
+    let null_priv = PrivateKey {}
+    let null_pub = PublicKey {}
+    if privkey != null_priv && pub_key != null_pub {
+        m.from = match secp256k1_public_key(privkey.bytes) {
+            .Some(k) => k,
+            .None => fail AssertionFailed.new(ERR_INVALID_OPERATION, "invalid private key for memo"),
+        }
+        m.to = pub_key
+        if custom_nonce == 0 {
+            let entropy_bytes = sha224(std.bytes.of_str("nonce"))
+            let entropy: u64 = entropy_bytes[0].to_u64()
+            m.nonce = ((entropy << 56) & 0xff00000000000000u64)
+                | ((privkey.bytes[0].to_u64() << 48) & 0x00ffffffffffffffu64)
+        } else {
+            m.nonce = custom_nonce
+        }
+        let secret = match memo_shared_secret(privkey.bytes, pub_key) {
+            .Some(s) => s,
+            .None => fail AssertionFailed.new(ERR_INVALID_OPERATION, "unable to derive memo shared secret"),
+        }
+        let material = memo_nonce_plus_secret(m.nonce, secret)
+        let text = MemoMessage { checksum: memo_checksum(msg), text: msg.clone() }.serialize()
+        m.message = memo_encrypt(material, text.view_of())
+    } else {
+        let text = MemoMessage { checksum: 0, text: msg.clone() }.serialize()
+        m.message = text
+    }
+}
+
+/// `memo_data::get_message`.
+pub fn MemoData.get_message(m: MemoData, privkey: PrivateKey, pub_key: PublicKey) -> str fails { AssertionFailed } {
+    let null_pub = PublicKey {}
+    if m.from != null_pub {
+        let secret = match memo_shared_secret(privkey.bytes, pub_key) {
+            .Some(s) => s,
+            .None => fail AssertionFailed.new(ERR_INVALID_OPERATION, "unable to derive memo shared secret"),
+        }
+        let material = memo_nonce_plus_secret(m.nonce, secret)
+        let plain = match memo_decrypt(material, m.message.view_of()) {
+            .Some(p) => p,
+            .None => fail AssertionFailed.new(ERR_INVALID_OPERATION, "unable to decrypt memo"),
+        }
+        let result = try {
+            MemoMessage.deserialize(plain.view_of())?
+        } catch {
+            std.Malformed { .. } => fail AssertionFailed.new(ERR_INVALID_OPERATION, "malformed memo message"),
+        }
+        if result.checksum != memo_checksum(result.text) {
+            fail AssertionFailed.new(ERR_INVALID_OPERATION, "memo checksum mismatch")
+        }
+        result.text
+    } else {
+        try {
+            MemoMessage.deserialize(m.message.view_of())?.text
+        } catch {
+            std.Malformed { .. } => fail AssertionFailed.new(ERR_INVALID_OPERATION, "malformed memo message"),
+        }
+    }
+}
+
+test "memo set and get round trips with encryption" {
+    // a valid secret key: 1
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 1
+    let privkey = PrivateKey { bytes: sk }
+    let pub_opt = secp256k1_public_key(sk)
+    let pubk = match pub_opt { .Some(k) => k, .None => PublicKey {} }
+    assert pubk != PublicKey {}
+    let m = MemoData {}
+    m.set_message(privkey, pubk, "hello memo", 42)?
+    assert m.from == pubk
+    assert m.to == pubk
+    assert m.nonce == 42
+    assert m.message.len() > 0
+    let back = m.get_message(privkey, pubk)?
+    assert back == "hello memo"
+}
+
+test "memo plaintext branch when keys are null" {
+    let m = MemoData {}
+    m.set_message(PrivateKey {}, PublicKey {}, "plain text", 0)?
+    let null_pub = PublicKey {}
+    assert m.from == null_pub
+    assert m.get_message(PrivateKey {}, null_pub)? == "plain text"
+    assert m.message.len() == 4 + 10
+}
+
+fn memo_hex_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let hi = memo_hex_nibble(b[i])
+        let lo = memo_hex_nibble(b[i + 1])
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+fn memo_hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    0u8
+}
+
+/// Golden vector cross-checked against Node's ECDH + AES-256-CBC:
+/// alice priv = 1, bob priv = 2, nonce = 42, message = "hello memo".
+test "memo encryption matches the fc reference vector" {
+    let alice: [u8; 32] = [0; 32]
+    alice[31] = 1
+    let bob_pub = match secp256k1_public_key([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]) {
+        .Some(k) => k,
+        .None => fail AssertionFailed.new(ERR_INVALID_OPERATION, "bad key"),
+    }
+    let m = MemoData {}
+    m.set_message(PrivateKey { bytes: alice }, bob_pub, "hello memo", 42)?
+    let alice_pub_hex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    let expected_from = memo_hex_str(alice_pub_hex)
+    assert m.from.bytes.len() == 33
+    for i in 0..33u64 { assert m.from.bytes[i] == expected_from[i] }
+    let expected_ct = memo_hex_str("90c16a00e6e401a59a56e5949bf77acc")
+    assert m.message.len() == expected_ct.len()
+    for i in 0..expected_ct.len() { assert m.message[i] == expected_ct[i] }
+    assert m.get_message(PrivateKey { bytes: [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] }, m.from)? == "hello memo"
 }

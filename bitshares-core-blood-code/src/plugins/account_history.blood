@@ -97,3 +97,47 @@ pub fn AccountHistoryPlugin.should_keep(p: AccountHistoryPlugin, id: bitshares.p
     let limit = if p.is_extended(id) { p.extended_max_ops_per_account } else { p.max_ops_per_account }
     limit == 0 || current_count <= limit
 }
+
+pub fn AccountHistoryPlugin.plugin_set_program_options(p: AccountHistoryPlugin) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("track-account", "comma separated account ids".clone())
+    m.insert("partial-operations", "keep partial operations".clone())
+    m.insert("max-ops-per-account", "maximum operations per account".clone())
+    m
+}
+pub fn AccountHistoryPlugin.cleanup(p: AccountHistoryPlugin) -> () { let _ = p }
+pub fn AccountHistoryPlugin.on_applied_block(mut p: AccountHistoryPlugin, mut db: bitshares.chain.Database) {
+    let ids = db.account_history.keys()
+    let to_remove: Vec<bitshares.protocol.ObjectId> = []
+    for id in ids {
+        let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+        if !p.is_tracked(ah.account) { to_remove.push(id) }
+    }
+    if p.max_ops_per_account > 0 || p.extended_max_ops_per_account > 0 {
+        let by_acct: Map<bitshares.protocol.ObjectId, Vec<(u64, bitshares.protocol.ObjectId)>> = Map.new()
+        let ids2 = db.account_history.keys()
+        for id in ids2 {
+            let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+            let list = by_acct.lookup(ah.account) ?? []
+            list.push((ah.sequence, id))
+            by_acct.insert(ah.account, list)
+        }
+        let accounts = by_acct.keys()
+        for acct in accounts {
+            let list = by_acct.lookup(acct) ?? []
+            list.sort_by { a, b => a.0.cmp(b.0) }
+            let limit = if p.is_extended(acct) && p.extended_max_ops_per_account > 0 {
+                p.extended_max_ops_per_account
+            } else { p.max_ops_per_account }
+            if limit > 0 && list.len() > limit {
+                let excess = list.len() - limit
+                let i: u64 = 0
+                while i < excess && i < list.len() {
+                    to_remove.push(list[i].1)
+                    i += 1
+                }
+            }
+        }
+    }
+    for rid in to_remove { let _ = db.account_history.remove(rid) }
+}

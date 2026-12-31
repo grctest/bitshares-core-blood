@@ -45,9 +45,17 @@ pub struct WithdrawPermissionClaimOperation {
     pub memo: Option<MemoData> = .None
 }
 pub fn WithdrawPermissionClaimOperation.fee_payer(op: WithdrawPermissionClaimOperation) -> ObjectId { op.withdraw_to_account }
+fn withdraw_memo_packed_size(memo: MemoData) -> u64 {
+    let w = Writer.new()
+    w.write_memo_data(memo)
+    w.finish().len()
+}
+
 pub fn WithdrawPermissionClaimOperation.calculate_fee(op: WithdrawPermissionClaimOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    let memo_len: u64 = match op.memo { .Some(m) => m.message.len(), .None => 0 }
-    fee + calculate_data_fee(memo_len, price_per_kbyte.to_u64())
+    if op.memo is .Some(m) {
+        return fee + calculate_data_fee(1 + withdraw_memo_packed_size(m), price_per_kbyte.to_u64())
+    }
+    fee
 }
 pub fn WithdrawPermissionClaimOperation.validate(op: WithdrawPermissionClaimOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
@@ -63,4 +71,5 @@ pub struct WithdrawPermissionDeleteOperation {
 pub fn WithdrawPermissionDeleteOperation.fee_payer(op: WithdrawPermissionDeleteOperation) -> ObjectId { op.withdraw_from_account }
 pub fn WithdrawPermissionDeleteOperation.validate(op: WithdrawPermissionDeleteOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.withdraw_from_account == op.authorized_account { fail AssertionFailed.new(ERR_VALIDATION, "withdraw_from_account and authorized_account must differ") }
 }

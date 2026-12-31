@@ -5,5 +5,5 @@ pub fn get_egenesis_chain_id() -> bitshares.protocol.Sha256 { bitshares.protocol
 pub fn compute_egenesis_json() -> str { "" }
 pub fn get_egenesis_json_hash() -> bitshares.protocol.Sha256 {
     let empty: [u8; 0] = []
-    bitshares.protocol.Sha256 { bytes: std.hash.blake3(empty) }
+    bitshares.protocol.Sha256 { bytes: std.crypto.sha256(empty) }
 }

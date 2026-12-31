@@ -10,3 +10,7 @@ pub fn TemplatePlugin.plugin_description(_p: TemplatePlugin) -> str { "Template 
 pub fn TemplatePlugin.plugin_initialize(mut p: TemplatePlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
 pub fn TemplatePlugin.plugin_startup(_p: TemplatePlugin) -> () {}
 pub fn TemplatePlugin.plugin_shutdown(_p: TemplatePlugin) -> () {}
+
+pub fn TemplatePlugin.plugin_set_program_options(p: TemplatePlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("template-plugin", "".clone()); m.insert("plugins", "".clone()); m }
+pub fn TemplatePlugin.cleanup(p: TemplatePlugin) -> () { let _ = p }
+pub fn TemplatePlugin.on_applied_block(p: TemplatePlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }

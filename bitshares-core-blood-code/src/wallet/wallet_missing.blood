@@ -15,8 +15,10 @@ pub fn WalletApi.account_store_map(mut api: WalletApi, account: str, catalog: st
     let acct = api.require_account(account)?
     let op = bitshares.protocol.CustomOperation {}
     op.payer = acct.id
+    op.fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
     op.id = 0
-    op.data = std.bytes.of_str(catalog.clone())
+    let map = bitshares.custom_operations.AccountStorageMap { remove: is_to_remove, catalog: catalog.clone(), key_values: key_values.clone() }
+    op.data = bitshares.custom_operations.AccountStorageMap.encode(map)
     let tx = bitshares.protocol.Transaction {}
     tx.operations.push(.Custom(op))
     let signed = api.submit_transaction(tx, broadcast)?
@@ -52,7 +54,25 @@ pub fn WalletApi.blind_history(api: WalletApi, key_or_account: str) -> Vec<Blind
 }
 
 pub fn WalletApi.get_blind_balances(api: WalletApi, key_or_label: str) -> Vec<bitshares.protocol.Asset> {
-    []
+    let out: Vec<bitshares.protocol.Asset> = []
+    let key = api.get_public_key(key_or_label)
+    let ids = api.impl.db.blinded_balances.keys()
+    for id in ids {
+        let b = api.impl.db.blinded_balances.lookup(id) ?? bitshares.chain.BlindedBalanceObject {}
+        let matches = match key {
+            .Some(k) => {
+                let ok = false
+                for ak in b.owner.key_auths.keys() { if ak == k { ok = true } }
+                ok
+            },
+            .None => false,
+        }
+        if matches {
+            let amt = api.impl.db.get_balance(bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_TEMP_ACCOUNT), b.asset_id)
+            out.push(bitshares.protocol.Asset.new(amt.amount, b.asset_id))
+        }
+    }
+    out
 }
 
 pub fn WalletApi.get_blind_accounts(api: WalletApi) -> Map<str, bitshares.protocol.PublicKey> {
@@ -132,9 +152,17 @@ pub fn WalletApi.blind_transfer_help(mut api: WalletApi, from_key_or_label: str,
     let op = bitshares.protocol.BlindTransferOperation {}
     op.fee = bitshares.protocol.Asset.new(0, asset.id)
     op.inputs.push(inp)
+    let amt_asset = asset.amount_from_string(amount)?
+    let blind = bitshares.protocol.BlindFactor {}
+    let rand = std.crypto.sha256(std.bytes.of_str("blind:${from_key_or_label}:${to_key_or_label}:${amount}").view_of())
+    for i in 0..32u64 { blind.value[i] = rand[i] }
+    let capi = bitshares.app.CryptoApi {}
     let out = bitshares.protocol.BlindOutput {}
-    out.commitment = bitshares.protocol.Commitment {}
-    out.owner = bitshares.protocol.Authority {}
+    out.commitment = capi.blind(blind, amt_asset.amount.to_u64())
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 1
+    auth.key_auths.insert(_to_key, 1)
+    out.owner = auth
     op.outputs.push(out)
     let tx = bitshares.protocol.Transaction {}
     tx.operations.push(.BlindTransfer(op))
@@ -155,6 +183,7 @@ pub fn WalletApi.transfer_to_blind(mut api: WalletApi, from_account_name_or_id: 
     op.from = from_acct.id
     let total: i64 = 0
     let out_meta: Vec<BlindConfirmationOutput> = []
+    let counter: u64 = 0
     for pair in to_amounts {
         let amt = asset.amount_from_string(pair.1)?
         total += amt.amount
@@ -162,14 +191,23 @@ pub fn WalletApi.transfer_to_blind(mut api: WalletApi, from_account_name_or_id: 
             .Some(k) => k,
             .None => bitshares.protocol.PublicKey {},
         }
+        let blind = bitshares.protocol.BlindFactor {}
+        let rand = std.crypto.sha256(std.bytes.of_str("blind:${pair.0}:${pair.1}:${counter}").view_of())
+        for i in 0..32u64 { blind.value[i] = rand[i] }
+        let capi = bitshares.app.CryptoApi {}
         let bo = bitshares.protocol.BlindOutput {}
-        bo.commitment = bitshares.protocol.Commitment {}
-        bo.owner = bitshares.protocol.Authority {}
+        bo.commitment = capi.blind(blind, amt.amount.to_u64())
+        let auth = bitshares.protocol.Authority {}
+        auth.weight_threshold = 1
+        auth.key_auths.insert(pubkey, 1)
+        bo.owner = auth.clone()
         op.outputs.push(bo)
         let meta = BlindConfirmationOutput {}
         meta.label = pair.0.clone()
         meta.pub_key = pubkey
+        meta.auth = auth.clone()
         out_meta.push(meta)
+        counter += 1
     }
     op.amount = bitshares.protocol.Asset.new(total, asset.id)
     let tx = bitshares.protocol.Transaction {}
@@ -236,7 +274,7 @@ pub fn WalletApi.cancel_order(mut api: WalletApi, order_id: bitshares.protocol.O
     api.submit_transaction(tx, broadcast)?
 }
 
-pub fn WalletApi.copy_wallet_file(api: WalletApi, destination_filename: str) -> bool {
+pub fn WalletApi.copy_wallet_file(api: WalletApi, destination_filename: str) -> bool needs { std.sys.Fs } {
     api.impl.copy_wallet_file(destination_filename)
 }
 
@@ -270,18 +308,19 @@ pub fn WalletApi.set_wallet_filename(mut api: WalletApi, wallet_filename: str) -
 }
 
 pub fn WalletApi.set_password(mut api: WalletApi, password: str) -> () {
-    let hash = std.hash.blake3(std.bytes.of_str(password).view_of())
-    for i in 0..32 { api.impl.wallet.chain_id.bytes[i] = hash[i] }
-    api.impl.unlocked = true
+    let hash = std.crypto.sha512(std.bytes.of_str(password).view_of())
+    for i in 0..64u64 { api.impl.password_hash[i] = hash[i] }
+    api.impl.password_set = true
+    api.impl.unlocked = false
 }
 
-pub fn WalletApi.load_wallet_file(api: WalletApi, wallet_filename: str) -> bool {
-    let _ = wallet_filename
+pub fn WalletApi.load_wallet_file(mut api: WalletApi, wallet_filename: str) -> bool needs { std.sys.Fs } {
+    if wallet_filename.len() > 0 { api.impl.wallet_filename = wallet_filename.clone() }
     api.impl.load_wallet_file()
 }
 
-pub fn WalletApi.save_wallet_file(api: WalletApi, wallet_filename: str) -> () {
-    let _ = wallet_filename
+pub fn WalletApi.save_wallet_file(mut api: WalletApi, wallet_filename: str) -> () needs { std.sys.Fs } {
+    if wallet_filename.len() > 0 { api.impl.wallet_filename = wallet_filename.clone() }
     let _ = api.impl.save_wallet_file()
 }
 
@@ -480,45 +519,227 @@ pub fn WalletApi.serialize_transaction(api: WalletApi, tx: bitshares.protocol.Si
     w_hex(bytes.view_of())
 }
 
+fn parse_bool_str(s: str) -> bool {
+    let t = s.trim()
+    t == "true" || t == "1" || t == "True"
+}
+
 pub fn WalletApi.propose_parameter_change(mut api: WalletApi, proposing_account: str, expiration_time: bitshares.protocol.TimePointSec, changed_values: Map<str, str>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let proposer = api.require_account(proposing_account)?
-    let params = api.impl.db.global_property.parameters.clone()
-    if changed_values.lookup_str("block_interval") is .Some(v) { params.block_interval = (std.num.parse_u64(v) ?? 5).to_u8() }
-    if changed_values.lookup_str("maintenance_interval") is .Some(v) { params.maintenance_interval = (std.num.parse_u64(v) ?? 86400).to_u32() }
-    if changed_values.lookup_str("maximum_transaction_size") is .Some(v) { params.maximum_transaction_size = (std.num.parse_u64(v) ?? 2048).to_u32() }
-    if changed_values.lookup_str("maximum_block_size") is .Some(v) { params.maximum_block_size = (std.num.parse_u64(v) ?? 2000000).to_u32() }
-    if changed_values.lookup_str("network_percent_of_fee") is .Some(v) { params.network_percent_of_fee = (std.num.parse_u64(v) ?? 2000).to_u16() }
+    let current = api.impl.db.global_property.parameters.clone()
+    let params = current.clone()
+    changed_values.for_each { k, v =>
+        let s = v.trim()
+        if k == "block_interval" { params.block_interval = (std.num.parse_u64(s) ?? 5).to_u8() }
+        else if k == "maintenance_interval" { params.maintenance_interval = (std.num.parse_u64(s) ?? 86400).to_u32() }
+        else if k == "maintenance_skip_slots" { params.maintenance_skip_slots = (std.num.parse_u64(s) ?? 1).to_u8() }
+        else if k == "committee_proposal_review_period" { params.committee_proposal_review_period = (std.num.parse_u64(s) ?? 3600).to_u32() }
+        else if k == "maximum_transaction_size" { params.maximum_transaction_size = (std.num.parse_u64(s) ?? 2048).to_u32() }
+        else if k == "maximum_block_size" { params.maximum_block_size = (std.num.parse_u64(s) ?? 2000000).to_u32() }
+        else if k == "maximum_time_until_expiration" { params.maximum_time_until_expiration = (std.num.parse_u64(s) ?? 86400).to_u32() }
+        else if k == "maximum_proposal_lifetime" { params.maximum_proposal_lifetime = (std.num.parse_u64(s) ?? 2419200).to_u32() }
+        else if k == "maximum_asset_whitelist_authorities" { params.maximum_asset_whitelist_authorities = (std.num.parse_u64(s) ?? 10).to_u8() }
+        else if k == "maximum_asset_feed_publishers" { params.maximum_asset_feed_publishers = (std.num.parse_u64(s) ?? 10).to_u8() }
+        else if k == "maximum_witness_count" { params.maximum_witness_count = (std.num.parse_u64(s) ?? 1000).to_u16() }
+        else if k == "maximum_committee_count" { params.maximum_committee_count = (std.num.parse_u64(s) ?? 1001).to_u16() }
+        else if k == "maximum_authority_membership" { params.maximum_authority_membership = (std.num.parse_u64(s) ?? 10).to_u16() }
+        else if k == "reserve_percent_of_fee" { params.reserve_percent_of_fee = (std.num.parse_u64(s) ?? 1000).to_u16() }
+        else if k == "network_percent_of_fee" { params.network_percent_of_fee = (std.num.parse_u64(s) ?? 2000).to_u16() }
+        else if k == "lifetime_referrer_percent_of_fee" { params.lifetime_referrer_percent_of_fee = (std.num.parse_u64(s) ?? 3000).to_u16() }
+        else if k == "cashback_vesting_period_seconds" { params.cashback_vesting_period_seconds = (std.num.parse_u64(s) ?? 31536000).to_u32() }
+        else if k == "cashback_vesting_threshold" { params.cashback_vesting_threshold = (std.num.parse_u64(s) ?? 10000000).to_i64() }
+        else if k == "count_non_member_votes" { params.count_non_member_votes = parse_bool_str(s) }
+        else if k == "allow_non_member_whitelists" { params.allow_non_member_whitelists = parse_bool_str(s) }
+        else if k == "witness_pay_per_block" { params.witness_pay_per_block = (std.num.parse_u64(s) ?? 100000).to_i64() }
+        else if k == "witness_pay_vesting_seconds" { params.witness_pay_vesting_seconds = (std.num.parse_u64(s) ?? 2592000).to_u32() }
+        else if k == "worker_budget_per_day" { params.worker_budget_per_day = (std.num.parse_u64(s) ?? 5000000).to_i64() }
+        else if k == "max_predicate_opcode" { params.max_predicate_opcode = (std.num.parse_u64(s) ?? 1).to_u16() }
+        else if k == "fee_liquidation_threshold" { params.fee_liquidation_threshold = (std.num.parse_u64(s) ?? 10000000).to_i64() }
+        else if k == "accounts_per_fee_scale" { params.accounts_per_fee_scale = (std.num.parse_u64(s) ?? 1000).to_u16() }
+        else if k == "account_fee_scale_bitshifts" { params.account_fee_scale_bitshifts = (std.num.parse_u64(s) ?? 4).to_u8() }
+        else if k == "max_authority_depth" { params.max_authority_depth = (std.num.parse_u64(s) ?? 2).to_u8() }
+    }
+    bitshares.protocol.ChainParameters.validate(params)?
     let inner = bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}
     inner.new_parameters = params
     let op = bitshares.protocol.ProposalCreateOperation {}
     op.fee_paying_account = proposer.id
     op.expiration_time = expiration_time
+    op.review_period_seconds = .Some(current.committee_proposal_review_period)
     op.proposed_ops.push(.CommitteeMemberUpdateGlobalParameters(inner))
     let tx = bitshares.protocol.Transaction {}
     tx.operations.push(.ProposalCreate(op))
     api.submit_transaction(tx, broadcast)?
+}
+
+fn wallet_operation_tag(name: str) -> u8 {
+    let names = [
+        "transfer", "limit_order_create", "limit_order_cancel", "call_order_update", "fill_order",
+        "account_create", "account_update", "account_whitelist", "account_upgrade", "account_transfer",
+        "asset_create", "asset_update", "asset_update_bitasset", "asset_update_feed_producers", "asset_issue",
+        "asset_reserve", "asset_fund_fee_pool", "asset_settle", "asset_global_settle", "asset_publish_feed",
+        "witness_create", "witness_update", "proposal_create", "proposal_update", "proposal_delete",
+        "withdraw_permission_create", "withdraw_permission_update", "withdraw_permission_claim",
+        "withdraw_permission_delete", "committee_member_create", "committee_member_update",
+        "committee_member_update_global_parameters", "vesting_balance_create", "vesting_balance_withdraw",
+        "worker_create", "custom", "assert", "balance_claim", "override_transfer", "transfer_to_blind",
+        "blind_transfer", "transfer_from_blind", "asset_settle_cancel", "asset_claim_fees", "fba_distribute",
+        "bid_collateral", "execute_bid", "asset_claim_pool", "asset_update_issuer", "htlc_create",
+        "htlc_redeem", "htlc_redeemed", "htlc_extend", "htlc_refund", "custom_authority_create",
+        "custom_authority_update", "custom_authority_delete", "ticket_create", "ticket_update",
+        "liquidity_pool_create", "liquidity_pool_delete", "liquidity_pool_deposit",
+        "liquidity_pool_withdraw", "liquidity_pool_exchange", "samet_fund_create", "samet_fund_delete",
+        "samet_fund_update", "samet_fund_borrow", "samet_fund_repay", "credit_offer_create",
+        "credit_offer_delete", "credit_offer_update", "credit_offer_accept", "credit_deal_repay",
+        "credit_deal_expired", "liquidity_pool_update", "credit_deal_update", "limit_order_update",
+    ]
+    let i: u8 = 0
+    for n in names {
+        if n == name { return i }
+        i += 1
+    }
+    255u8
+}
+
+fn parse_fee_field(tag: u8, field: str, value: str, p: bitshares.protocol.FeeParameters) -> bitshares.protocol.FeeParameters {
+    let fp = p
+    let v = std.num.parse_u64(value.trim()) ?? 0
+    if field == "fee" { fp.fee = v }
+    else if field == "basic_fee" { fp.basic_fee = v }
+    else if field == "premium_fee" { fp.premium_fee = v }
+    else if field == "price_per_kbyte" { fp.price_per_kbyte = v.to_u32() }
+    else if field == "price_per_byte" { fp.price_per_byte = v.to_u32() }
+    else if field == "price_per_output" { fp.price_per_output = v.to_u32() }
+    else if field == "fee_per_day" { fp.fee_per_day = v }
+    else if field == "fee_per_kb" { fp.fee_per_kb = v }
+    else if field == "membership_annual_fee" { fp.membership_annual_fee = v }
+    else if field == "membership_lifetime_fee" { fp.membership_lifetime_fee = v }
+    else if field == "symbol3" { fp.symbol3 = v }
+    else if field == "symbol4" { fp.symbol4 = v }
+    else if field == "long_symbol" { fp.long_symbol = v }
+    fp.tag = tag
+    fp
 }
 
 pub fn WalletApi.propose_fee_change(mut api: WalletApi, proposing_account: str, expiration_time: bitshares.protocol.TimePointSec, changed_values: Map<str, str>, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let proposer = api.require_account(proposing_account)?
-    let params = api.impl.db.global_property.parameters.clone()
-    if changed_values.lookup_str("scale") is .Some(v) {
-        params.current_fees.scale = (std.num.parse_u64(v) ?? 10000).to_u32()
+    let current = api.impl.db.global_property.parameters.clone()
+    let params = current.clone()
+    let fees = current.current_fees.clone()
+    changed_values.for_each { k, v =>
+        if k == "scale" {
+            fees.scale = (std.num.parse_u64(v.trim()) ?? 10000).to_u32()
+        } else {
+            let dot = try { k.split_once(".")? } catch { std.NotFound { .. } => std.text.Pair { before: k.clone(), after: "".clone() } }
+            let opname = dot.before.trim()
+            let field = dot.after.trim()
+            let tag: u8 = if field.is_empty() {
+                (std.num.parse_u64(opname) ?? 0).to_u8()
+            } else {
+                let t = wallet_operation_tag(opname)
+                if t == 255u8 { (std.num.parse_u64(opname) ?? 0).to_u8() } else { t }
+            }
+            let old = fees.parameter(tag)
+            let fp = parse_fee_field(tag, if field.is_empty() { "fee".clone() } else { field.clone() }, v.clone(), old)
+            fees.parameters.insert(tag, fp)
+        }
     }
+    params.current_fees = fees
+    bitshares.protocol.ChainParameters.validate(params)?
     let inner = bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}
     inner.new_parameters = params
     let op = bitshares.protocol.ProposalCreateOperation {}
     op.fee_paying_account = proposer.id
     op.expiration_time = expiration_time
+    op.review_period_seconds = .Some(current.committee_proposal_review_period)
     op.proposed_ops.push(.CommitteeMemberUpdateGlobalParameters(inner))
     let tx = bitshares.protocol.Transaction {}
     tx.operations.push(.ProposalCreate(op))
     api.submit_transaction(tx, broadcast)?
 }
 
+fn enc_find(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 || hb.len() < nb.len() { return .None }
+    let i = from
+    while i + nb.len() <= hb.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < nb.len() {
+            if hb[i + j] != nb[j] { matched = false; break }
+            j += 1
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn enc_slice(hay: str, start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    let hb = std.bytes.of_str(hay)
+    let out: Vec<u8> = []
+    let i = start
+    while i < end && i < hb.len() { out.push(hb[i]); i += 1 }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn enc_meta_line(meta: str, key: str) -> str {
+    let lines = std.text.split(meta, "\n")
+    for line in lines {
+        if line.starts_with(key) && line.len() > key.len() && line.byte(key.len()) == '=' {
+            return enc_slice(line, key.len() + 1, line.len())
+        }
+    }
+    ""
+}
+
+fn enc_parse_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let hi = enc_hex_val(b[i])
+        let lo = enc_hex_val(b[i + 1])
+        if hi < 0 || lo < 0 { break }
+        out.push(((hi * 16 + lo)).to_u8())
+        i += 2
+    }
+    out
+}
+
+fn enc_hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10).to_i32() }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10).to_i32() }
+    -1
+}
+
 pub fn WalletApi.verify_encapsulated_message(api: WalletApi, message: str) -> bool {
-    let _ = api
-    message.starts_with(ENC_HEADER) && message.ends_with(ENC_FOOTER)
+    let begin_p = match enc_find(message, ENC_HEADER, 0) { .Some(p) => p, .None => return false }
+    let meta_p = match enc_find(message, ENC_META, begin_p) { .Some(p) => p, .None => return false }
+    let sig_p = match enc_find(message, ENC_SIG, meta_p) { .Some(p) => p, .None => return false }
+    let end_p = match enc_find(message, ENC_FOOTER, meta_p) { .Some(p) => p, .None => return false }
+    if end_p <= sig_p + ENC_SIG.len() { return false }
+    let body_start = begin_p + ENC_HEADER.len()
+    let msg_text = enc_slice(message, body_start, if meta_p > 0 { meta_p - 1 } else { meta_p })
+    let meta_text = enc_slice(message, meta_p + ENC_META.len(), sig_p)
+    let sig_text = enc_slice(message, sig_p + ENC_SIG.len(), end_p - 1)
+    let sm = SignedMessage {}
+    sm.message = msg_text
+    sm.meta.account = enc_meta_line(meta_text, "account")
+    let memokey_str = enc_meta_line(meta_text, "memokey")
+    sm.meta.memo_key = try { bitshares.protocol.PublicKey.parse(memokey_str)? } catch { bitshares.protocol.AssertionFailed { .. } => return false, std.Malformed { .. } => return false }
+    let block_str = enc_meta_line(meta_text, "block")
+    sm.meta.block = try { std.num.parse_u32(block_str)? } catch { std.Overflow { .. } => return false, std.Malformed { .. } => return false }
+    sm.meta.time = enc_meta_line(meta_text, "timestamp")
+    let sig_bytes = enc_parse_hex(sig_text.trim())
+    if sig_bytes.len() < 65 { return false }
+    let sig = bitshares.protocol.Signature {}
+    for i in 0..65u64 { sig.bytes[i] = sig_bytes[i] }
+    sm.signature = .Some(sig)
+    api.verify_signed_message(sm)
 }
 
 pub fn WalletApi.verify_signed_message(api: WalletApi, message: SignedMessage) -> bool {

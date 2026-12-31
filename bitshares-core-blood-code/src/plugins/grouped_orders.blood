@@ -183,3 +183,7 @@ pub fn compute_limit_order_groups(
     }
     desc
 }
+
+pub fn GroupedOrdersPlugin.plugin_set_program_options(p: GroupedOrdersPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("grouped-orders", "".clone()); m.insert("plugins", "".clone()); m }
+pub fn GroupedOrdersPlugin.cleanup(p: GroupedOrdersPlugin) -> () { let _ = p }
+pub fn GroupedOrdersPlugin.on_applied_block(p: GroupedOrdersPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }

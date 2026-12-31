@@ -9,9 +9,15 @@ pub struct CustomOperation {
     pub data: Vec<u8> = []
 }
 pub fn CustomOperation.fee_payer(op: CustomOperation) -> ObjectId { op.payer }
+fn custom_packed_size(op: CustomOperation) -> u64 {
+    let w = Writer.new()
+    w.write_custom_operation(op)
+    w.finish().len()
+}
+
 pub fn CustomOperation.calculate_fee(op: CustomOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    fee + calculate_data_fee(op.data.len(), price_per_kbyte.to_u64())
+    fee + calculate_data_fee(custom_packed_size(op), price_per_kbyte.to_u64())
 }
 pub fn CustomOperation.validate(op: CustomOperation) -> () fails { AssertionFailed } {
-    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.fee.amount <= 0 { fail AssertionFailed.new(ERR_FEE, "fee must be positive") }
 }

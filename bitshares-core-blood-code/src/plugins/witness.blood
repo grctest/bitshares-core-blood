@@ -92,3 +92,23 @@ pub fn WitnessPlugin.get_witness_key_cache_entry(p: WitnessPlugin, pk: bitshares
         .None => .None,
     }
 }
+
+pub fn WitnessPlugin.plugin_set_program_options(p: WitnessPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("witness", "".clone()); m.insert("plugins", "".clone()); m }
+pub fn WitnessPlugin.cleanup(p: WitnessPlugin) -> () { let _ = p }
+pub fn WitnessPlugin.set_block_production(mut p: WitnessPlugin, enabled: bool) { p.production_enabled = enabled }
+pub fn WitnessPlugin.stop_block_production(mut p: WitnessPlugin) { p.production_enabled = false }
+pub fn WitnessPlugin.block_production_loop(mut p: WitnessPlugin, mut db: bitshares.chain.Database, max_blocks: u32) -> u64 {
+    let produced: u64 = 0
+    let i: u32 = 0
+    while i < max_blocks {
+        match p.maybe_produce_block(mut db) {
+            .Some(_) => produced += 1,
+            .None => break,
+        }
+        i += 1
+    }
+    produced
+}
+pub fn WitnessPlugin.schedule_production_loop(mut p: WitnessPlugin, mut db: bitshares.chain.Database, max_blocks: u32) -> u64 {
+    p.block_production_loop(mut db, max_blocks)
+}

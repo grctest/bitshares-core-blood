@@ -10,6 +10,7 @@ pub struct Index {
     pub space_id: u8 = 0
     pub type_id: u8 = 0
     pub count: u64 = 0
+    pub ids: Vec<bitshares.protocol.ObjectId> = []
 }
 
 pub struct SimpleIndex {
@@ -44,3 +45,63 @@ pub fn ObjectDatabase.find(d: ObjectDatabase, id: bitshares.protocol.ObjectId) -
 pub fn ObjectDatabase.get(d: ObjectDatabase, id: bitshares.protocol.ObjectId) -> Object fails { std.NotFound } { let o = d.objects.get(id)?; o }
 pub fn ObjectDatabase.insert(mut d: ObjectDatabase, obj: Object) { d.objects.insert(obj.id, obj.clone()) }
 pub fn ObjectDatabase.remove(mut d: ObjectDatabase, id: bitshares.protocol.ObjectId) { let _ = d.objects.remove(id) }
+
+pub fn Object.space_id(o: Object) -> u8 { (o.id.number >> 56).to_u8() }
+pub fn Object.type_id(o: Object) -> u8 { ((o.id.number >> 48) & 0xff).to_u8() }
+pub fn Object.instance(o: Object) -> u64 { o.id.number & 0x0000ffffffffffff }
+
+pub fn Index.new(space_id: u8, type_id: u8) -> Index { Index { space_id: space_id, type_id: type_id } }
+pub fn Index.add(mut idx: Index, id: bitshares.protocol.ObjectId) { idx.ids.push(id); idx.count += 1 }
+pub fn Index.remove(mut idx: Index, id: bitshares.protocol.ObjectId) {
+    let out: Vec<bitshares.protocol.ObjectId> = []
+    let removed = false
+    for existing in idx.ids {
+        if existing == id && !removed { removed = true } else { out.push(existing.clone()) }
+    }
+    idx.ids = out
+    if removed && idx.count > 0 { idx.count -= 1 }
+}
+pub fn Index.contains(idx: Index, id: bitshares.protocol.ObjectId) -> bool {
+    for existing in idx.ids { if existing == id { return true } }
+    false
+}
+
+pub fn UndoDatabase.pop_undo(mut db: UndoDatabase) -> bool {
+    if db.sessions.len() == 0 { return false }
+    let _ = try { db.sessions.pop()? } catch { std.NotFound {} => UndoSession {} }
+    if db.active > 0 { db.active -= 1 }
+    true
+}
+
+pub fn UndoDatabase.commit(mut db: UndoDatabase) -> bool {
+    if db.sessions.len() == 0 { return false }
+    let _ = try { db.sessions.pop()? } catch { std.NotFound {} => UndoSession {} }
+    if db.active > 0 { db.active -= 1 }
+    true
+}
+
+pub fn UndoDatabase.session_size(db: UndoDatabase) -> u64 { db.sessions.len() }
+
+pub fn ObjectDatabase.create(mut d: ObjectDatabase, obj: Object) -> bitshares.protocol.ObjectId {
+    let id = obj.id
+    d.objects.insert(id, obj.clone())
+    id
+}
+
+pub fn ObjectDatabase.modify(mut d: ObjectDatabase, obj: Object) -> bool {
+    let id = obj.id
+    if (d.objects.lookup(id)) is .None { return false }
+    d.objects.insert(id, obj.clone())
+    true
+}
+
+pub fn ObjectDatabase.get_object(d: ObjectDatabase, id: bitshares.protocol.ObjectId) -> Option<Object> {
+    d.objects.lookup(id)
+}
+
+pub fn ObjectDatabase.is_known(d: ObjectDatabase, id: bitshares.protocol.ObjectId) -> bool {
+    (d.objects.lookup(id)) is .Some(_)
+}
+
+pub fn ObjectDatabase.clear(mut d: ObjectDatabase) { d.objects = Map.new() }
+pub fn ObjectDatabase.size(d: ObjectDatabase) -> u64 { d.objects.len() }

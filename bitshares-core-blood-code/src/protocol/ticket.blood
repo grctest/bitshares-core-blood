@@ -17,8 +17,9 @@ pub struct TicketCreateOperation {
 pub fn TicketCreateOperation.fee_payer(op: TicketCreateOperation) -> ObjectId { op.account }
 pub fn TicketCreateOperation.validate(op: TicketCreateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
-    if op.target_type >= TICKET_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid ticket type") }
+    if op.target_type == TICKET_LIQUID || op.target_type >= TICKET_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid ticket type") }
     if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+    if op.amount.asset_id != asset_id(0) { fail AssertionFailed.new(ERR_VALIDATION, "ticket amount must be in CORE") }
 }
 
 pub struct TicketUpdateOperation {
@@ -32,4 +33,7 @@ pub fn TicketUpdateOperation.fee_payer(op: TicketUpdateOperation) -> ObjectId { 
 pub fn TicketUpdateOperation.validate(op: TicketUpdateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.target_type >= TICKET_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid ticket type") }
+    if op.amount_for_new_target is .Some(a) {
+        if a.amount <= 0 || a.asset_id != asset_id(0) { fail AssertionFailed.new(ERR_VALIDATION, "invalid ticket update amount") }
+    }
 }

@@ -86,3 +86,7 @@ pub fn EsObjectsPlugin.should_index_object(p: EsObjectsPlugin, id: bitshares.pro
 pub fn EsObjectsPlugin.enqueue_object(mut p: EsObjectsPlugin, id: bitshares.protocol.ObjectId) {
     if p.should_index_object(id) { p.indexed_objects.push(id) }
 }
+
+pub fn EsObjectsPlugin.plugin_set_program_options(p: EsObjectsPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("elasticsearch-objects", "".clone()); m.insert("elasticsearch-url", "".clone()); m }
+pub fn EsObjectsPlugin.cleanup(p: EsObjectsPlugin) -> () { let _ = p }
+pub fn EsObjectsPlugin.on_applied_block(p: EsObjectsPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }

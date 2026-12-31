@@ -38,11 +38,38 @@ pub fn WalletApi.preview_builder_transaction(api: WalletApi, handle: u32) -> bit
     }
 }
 
-pub fn WalletApi.set_fees_on_builder_transaction(mut api: WalletApi, handle: u32, fee_asset: str) -> bitshares.protocol.Asset {
-    let _ = fee_asset
-    let _ = handle
-    let _ = api
-    bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+pub fn WalletApi.set_fees_on_builder_transaction(mut api: WalletApi, handle: u32, fee_asset: str) -> bitshares.protocol.Asset fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    if handle.to_u64() >= api.impl.builder_transactions.len() {
+        fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_INVALID_OPERATION, "invalid builder transaction handle")
+    }
+    let fee_obj = match api.get_asset(if fee_asset.is_empty() { "BTS".clone() } else { fee_asset.clone() }) {
+        .Some(a) => a,
+        .None => fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_INVALID_OPERATION, "unknown fee asset"),
+    }
+    let schedule = api.impl.db.global_property.parameters.current_fees.clone()
+    let idx = handle.to_u64()
+    let tx = api.impl.builder_transactions[idx].clone()
+    let total = bitshares.protocol.Asset.new(0, fee_obj.id)
+    let rate = if fee_obj.id == bitshares.protocol.asset_id(0) {
+        bitshares.protocol.Price.unit_price(bitshares.protocol.asset_id(0))
+    } else { fee_obj.options.core_exchange_rate.clone() }
+    let i: u64 = 0
+    while i < tx.operations.len() {
+        let mut_op = tx.operations[i].clone()
+        let f = schedule.set_fee(mut mut_op, rate)?
+        tx.operations[i] = mut_op
+        total.amount += f.amount
+        i += 1
+    }
+    if fee_obj.id != bitshares.protocol.asset_id(0) {
+        let dyn = api.impl.db.require_dynamic(fee_obj.id)?
+        let conv = bitshares.protocol.Price.mul_asset(rate, total)?
+        if conv.amount > dyn.fee_pool {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_FEE, "Cannot pay fees in asset, fee pool insufficiently funded")
+        }
+    }
+    let _ = try { api.impl.builder_transactions.set(idx, tx)? } catch { std.NotFound { .. } => () }
+    total
 }
 
 pub fn WalletApi.sign_builder_transaction(mut api: WalletApi, transaction_handle: u32, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {

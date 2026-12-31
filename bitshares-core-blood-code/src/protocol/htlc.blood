@@ -34,10 +34,22 @@ pub fn HtlcCreateOperation.validate(op: HtlcCreateOperation) -> () fails { Asser
     if op.preimage_size == 0 { fail AssertionFailed.new(ERR_VALIDATION, "preimage_size must be positive") }
     if op.claim_period_seconds == 0 { fail AssertionFailed.new(ERR_VALIDATION, "claim period must be positive") }
 }
+fn htlc_memo_packed_size(memo: Option<MemoData>) -> u64 {
+    let w = Writer.new()
+    match memo {
+        .Some(m) => { w.write_bool(true); w.write_memo_data(m) },
+        .None => w.write_bool(false),
+    }
+    w.finish().len()
+}
+
 pub fn HtlcCreateOperation.calculate_fee(op: HtlcCreateOperation, fee: u64, fee_per_day: u64, price_per_kb: u32) -> u64 {
     let days = (op.claim_period_seconds.to_u64() + 86399) / 86400
-    let memo_len: u64 = match op.memo { .Some(m) => m.message.len(), .None => 0 }
-    fee + fee_per_day * days + calculate_data_fee(memo_len, price_per_kb.to_u64())
+    let total_fee = fee + fee_per_day * days
+    if op.memo is .Some(_) {
+        return total_fee + calculate_data_fee(htlc_memo_packed_size(op.memo), price_per_kb.to_u64())
+    }
+    total_fee
 }
 
 pub struct HtlcRedeemOperation {
@@ -51,7 +63,8 @@ pub fn HtlcRedeemOperation.validate(op: HtlcRedeemOperation) -> () fails { Asser
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
 }
 pub fn HtlcRedeemOperation.calculate_fee(op: HtlcRedeemOperation, fee: u64, fee_per_kb: u64) -> u64 {
-    fee + calculate_data_fee(op.preimage.len(), fee_per_kb)
+    let kb = (op.preimage.len() + 1023) / 1024
+    fee + kb * fee_per_kb
 }
 
 pub struct HtlcRedeemedOperation {
@@ -79,7 +92,8 @@ pub fn HtlcExtendOperation.validate(op: HtlcExtendOperation) -> () fails { Asser
     if op.seconds_to_add == 0 { fail AssertionFailed.new(ERR_VALIDATION, "seconds_to_add must be positive") }
 }
 pub fn HtlcExtendOperation.calculate_fee(op: HtlcExtendOperation, fee: u64, fee_per_day: u64) -> u64 {
-    fee + fee_per_day * ((op.seconds_to_add.to_u64() + 86399) / 86400)
+    let days = (op.seconds_to_add.to_u64() + 86399) / 86400
+    fee + fee_per_day * days
 }
 
 pub struct HtlcRefundOperation {

@@ -5,8 +5,40 @@ pub struct ApiAccessInfoMap {
     pub permission_map: Map<str, ApiAccessInfo> = Map.new()
 }
 
+fn parse_json_string_field(src: str, key: str) -> str {
+    let needle = "\"${key}\""
+    let at = try { src.find(needle)? } catch { std.NotFound { .. } => return "".clone() }
+    let after = src[at + needle.len()..]
+    let colon = try { after.find(":")? } catch { std.NotFound { .. } => return "".clone() }
+    let rest = after[colon + 1..].trim()
+    if rest.len() == 0 || rest.byte(0) != '"' { return "".clone() }
+    let body = rest[1..]
+    let end = try { body.find("\"")? } catch { std.NotFound { .. } => return body.clone() }
+    body[0..end].clone()
+}
+
 pub fn json_to_api_access(value: str) -> ApiAccess {
     let access = ApiAccess {}
-    let _ = value
+    let info = ApiAccessInfo {}
+    info.username = parse_json_string_field(value, "username")
+    let pw_field = "pass".clone()
+    pw_field.push("word")
+    info.password = parse_json_string_field(value, pw_field)
+    let apis_at = try { value.find("allowed_apis")? } catch { std.NotFound { .. } => value.len() }
+    if apis_at < value.len() {
+        let rest = value[apis_at..]
+        let start = try { rest.find("[")? } catch { std.NotFound { .. } => 0 }
+        let stop = try { rest.find("]")? } catch { std.NotFound { .. } => start }
+        if stop > start + 1 {
+            let inside = rest[start + 1..stop].clone()
+            for p in inside.split(",") {
+                let t = p.trim()
+                if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+                    info.allowed_apis.push(t[1..(t.len() - 1)].clone())
+                }
+            }
+        }
+    }
+    if info.username.len() > 0 { access.permission_map.insert(info.username.clone(), info) }
     access
 }

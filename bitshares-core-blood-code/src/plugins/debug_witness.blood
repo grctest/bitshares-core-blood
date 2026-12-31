@@ -74,3 +74,9 @@ pub fn DebugWitnessPlugin.flush_json_object_stream(mut p: DebugWitnessPlugin) ->
 pub fn DebugWitnessPlugin.private_key_for(p: DebugWitnessPlugin, pk: bitshares.protocol.PublicKey) -> Option<bitshares.protocol.PrivateKey> {
     p.private_keys.lookup(pk)
 }
+
+pub fn DebugWitnessPlugin.plugin_set_program_options(p: DebugWitnessPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("debug-witness", "".clone()); m.insert("plugins", "".clone()); m }
+pub fn DebugWitnessPlugin.cleanup(p: DebugWitnessPlugin) -> () { let _ = p }
+pub fn DebugWitnessPlugin.on_applied_block(p: DebugWitnessPlugin, db: bitshares.chain.Database, block: bitshares.protocol.SignedBlock) { let _ = p; let _ = db; let _ = block }
+pub fn DebugWitnessPlugin.on_changed_objects(p: DebugWitnessPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }
+pub fn DebugWitnessPlugin.on_removed_objects(p: DebugWitnessPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }

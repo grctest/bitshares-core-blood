@@ -262,3 +262,22 @@ test "asset amount formatting and parsing" {
     assert a.amount_to_string(amt.amount) == "12.34500"
     assert a.amount_from_string("-0.5")?.amount == -50000
 }
+
+pub fn AssetObject.amount_to_pretty_string(a: AssetObject, amount: i64) -> str {
+    if a.precision == 0 { return "${amount} ${a.symbol}" }
+    let scale: i64 = 1
+    for _ in 0..a.precision { scale *= 10 }
+    let neg = amount < 0
+    let abs_amt = if neg { -amount } else { amount }
+    let whole = abs_amt / scale
+    let frac = abs_amt % scale
+    let frac_str = "${frac}"
+    let padded = frac_str.clone()
+    let zeros = a.precision.to_u32() - padded.len().to_u32()
+    for _ in 0..zeros { padded = "0${padded}" }
+    let trimmed = padded.clone()
+    while trimmed.len() > 0 && trimmed.ends_with("0") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    let prefix = if neg { "-" } else { "" }
+    if trimmed.len() == 0 { return "${prefix}${whole} ${a.symbol}" }
+    "${prefix}${whole}.${trimmed} ${a.symbol}"
+}

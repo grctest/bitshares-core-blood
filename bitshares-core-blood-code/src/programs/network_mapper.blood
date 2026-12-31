@@ -15,6 +15,17 @@ pub fn NetworkMapper.add(mut m: NetworkMapper, address: str) {
     m.nodes.push(MappedNode { address: address.clone() })
 }
 
+pub fn NetworkMapper.mark_reachable(mut m: NetworkMapper, address: str, latency_ms: u64) {
+    let i: u64 = 0
+    while i < m.nodes.len() {
+        if m.nodes[i].address == address {
+            m.nodes[i].reachable = true
+            m.nodes[i].latency_ms = latency_ms
+        }
+        i += 1
+    }
+}
+
 pub fn NetworkMapper.reachable_count(m: NetworkMapper) -> u64 {
     let count: u64 = 0
     for n in m.nodes { if n.reachable { count += 1 } }

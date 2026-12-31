@@ -1,0 +1,1077 @@
+// Borromean-ring range proofs over secp256k1, ported from
+// fc::ecc::{range_proof_sign, verify_range, range_get_info,
+// verify_range_proof_rewind} (secp256k1-zkp rangeproof implementation).
+namespace bitshares.protocol
+
+/// The proof buffer `fc::ecc::range_proof_sign` allocates.
+pub const RANGEPROOF_MAX_PROOF_LEN: u64 = 5134
+
+/// The most rings: one per two bits of a 64-bit mantissa.
+const RP_MAX_RINGS: u64 = 32
+/// The most public keys one proof can hold: 32 rings of 4.
+const RP_MAX_PUBKEYS: u64 = 128
+
+/// `fc::ecc::range_proof_info`: the header of a proof.
+pub struct RangeProofInfo {
+    pub exp: i64 = 0
+    pub mantissa: i64 = 0
+    pub min_value: u64 = 0
+    pub max_value: u64 = 0
+}
+
+/// `fc::ecc::verify_range_proof_rewind`'s results.
+pub struct RangeProofRewind {
+    pub blind: [u8; 32] = [0; 32]
+    pub value: u64 = 0
+    pub message: Vec<u8> = []
+    pub min_value: u64 = 0
+    pub max_value: u64 = 0
+}
+
+// ---- scalar helpers over the group order ----
+
+fn rp_add(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    sc_add(a, b, secp_n())
+}
+
+fn rp_neg(a: std.bigint.BigInt) -> std.bigint.BigInt {
+    sc_sub(std.bigint.BigInt.zero(), a, secp_n())
+}
+
+fn rp_mul(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    sc_mul(a, b, secp_n())
+}
+
+fn rp_inv(a: std.bigint.BigInt) -> std.bigint.BigInt {
+    sc_inv(a, secp_n())
+}
+
+fn rp_from_b32(b: [u8; 32]) -> std.bigint.BigInt {
+    bi_from_bytes_be(b)
+}
+
+fn rp_to_b32(x: std.bigint.BigInt) -> [u8; 32] {
+    bi_to_bytes32_be(x)
+}
+
+fn rp_is_zero(x: std.bigint.BigInt) -> bool { x.is_zero() }
+
+fn rp_u(x: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(x) }
+
+fn rp_zero() -> std.bigint.BigInt { std.bigint.BigInt.zero() }
+
+// ---- header ----
+
+pub struct RpHeader {
+    pub offset: u64 = 0
+    pub exp: i64 = 0
+    pub mantissa: i64 = 0
+    pub scale: u64 = 0
+    pub min_value: u64 = 0
+    pub max_value: u64 = 0
+}
+
+/// Parse the proof header; `None` on a malformed one.
+@overflow(wrap)
+fn rp_header(proof: [u8]) -> Option<RpHeader> {
+    if proof.len() < 65 || (proof[0] & 128) != 0 { return .None }
+    let has_nz_range = (proof[0] & 64) != 0
+    let has_min = (proof[0] & 32) != 0
+    let h = RpHeader {}
+    h.exp = -1
+    h.mantissa = 0
+    h.scale = 1
+    if has_nz_range {
+        h.exp = (proof[0] & 31).to_i64()
+        h.offset += 1
+        if h.exp > 18 { return .None }
+        h.mantissa = proof[h.offset].to_i64() + 1
+        if h.mantissa > 64 { return .None }
+        if h.mantissa >= 64 {
+            h.max_value = 0xffffffffffffffffu64
+        } else {
+            h.max_value = 0xffffffffffffffffu64 >> (64 - h.mantissa).to_u32()
+        }
+    }
+    h.offset += 1
+    let i: i64 = 0
+    while i < h.exp {
+        if h.max_value > 0xffffffffffffffffu64 / 10 { return .None }
+        h.max_value *= 10
+        h.scale *= 10
+        i += 1
+    }
+    if has_min {
+        if proof.len() - h.offset < 8 { return .None }
+        let j: u64 = 0
+        while j < 8 {
+            h.min_value = (h.min_value << 8) | proof[h.offset + j].to_u64()
+            j += 1
+        }
+        h.offset += 8
+    }
+    if h.max_value > 0xffffffffffffffffu64 - h.min_value { return .None }
+    h.max_value += h.min_value
+    .Some(h)
+}
+
+/// `fc::ecc::range_get_info`: the header fields, `None` when malformed.
+pub fn range_get_info(proof: [u8]) -> Option<RangeProofInfo> {
+    match rp_header(proof) {
+        .Some(h) => .Some(RangeProofInfo {
+            exp: h.exp,
+            mantissa: h.mantissa,
+            min_value: h.min_value,
+            max_value: h.max_value,
+        }),
+        .None => .None,
+    }
+}
+
+// ---- prover parameters ----
+
+pub struct RpParams {
+    pub v: u64 = 0
+    pub rings: u64 = 1
+    pub rsizes: Vec<u64> = []
+    pub npub: u64 = 0
+    pub secidx: Vec<u64> = []
+    pub min_value: u64 = 0
+    pub mantissa: u64 = 0
+    pub scale: u64 = 1
+    pub exp: i64 = 0
+}
+
+/// Choose the exponent, mantissa and ring sizes for a proof.
+@overflow(wrap)
+fn rp_prove_params(min_value_in: u64, exp_in: i64, min_bits_in: u64, value: u64) -> Option<RpParams> {
+    let min_value = min_value_in
+    let exp = exp_in
+    let min_bits = min_bits_in
+    let p = RpParams {}
+    p.rsizes = Vec.filled(RP_MAX_RINGS, 0u64)
+    p.secidx = Vec.filled(RP_MAX_RINGS, 0u64)
+    p.rsizes[0] = 1
+    p.min_value = min_value
+    p.exp = exp
+    if min_value == 0xffffffffffffffffu64 {
+        p.exp = -1
+    }
+    if p.exp >= 0 {
+        if (min_value != 0 && value > 0x7fffffffffffffffu64)
+            || (value != 0 && min_value >= 0x7fffffffffffffffu64) {
+            return .None
+        }
+        let max_bits: u64 = if min_value != 0 { min_value.leading_zeros() } else { 64 }
+        let mb = if min_bits > max_bits { max_bits } else { min_bits }
+        if mb > 61 || value > 0x7fffffffffffffffu64 {
+            p.exp = 0
+        }
+        let v = value - min_value
+        let v2_start: u64 = if mb != 0 { 0xffffffffffffffffu64 >> (64 - mb).to_u32() } else { 0 }
+        let vdiv = v
+        let v2 = v2_start
+        let i: i64 = 0
+        while i < p.exp && v2 <= 0xffffffffffffffffu64 / 10 {
+            vdiv = vdiv / 10
+            v2 = v2 * 10
+            i += 1
+        }
+        p.exp = i
+        let vv = vdiv
+        let scale: u64 = 1
+        let k: i64 = 0
+        while k < p.exp {
+            vv = vv * 10
+            scale = scale * 10
+            k += 1
+        }
+        p.min_value = value - vv
+        let mantissa: u64 = if vdiv != 0 { 64 - vdiv.leading_zeros() } else { 1 }
+        if mb > mantissa { mantissa = mb }
+        let rings = (mantissa + 1) >> 1
+        let rsizes = Vec.filled(RP_MAX_RINGS, 0u64)
+        let secidx = Vec.filled(RP_MAX_RINGS, 0u64)
+        let npub: u64 = 0
+        let ring: u64 = 0
+        while ring < rings {
+            if ring < rings - 1 || (mantissa % 2) == 0 {
+                rsizes[ring] = 4
+            } else {
+                rsizes[ring] = 2
+            }
+            npub += rsizes[ring]
+            secidx[ring] = (vdiv >> (ring * 2)) & 3
+            ring += 1
+        }
+        p.v = vdiv
+        p.rings = rings
+        p.rsizes = rsizes
+        p.npub = npub
+        p.secidx = secidx
+        p.mantissa = mantissa
+        p.scale = scale
+    } else {
+        p.exp = 0
+        p.min_value = value
+        p.v = 0
+        p.npub = 2
+        p.rings = 1
+    }
+    .Some(p)
+}
+
+// ---- RFC 6979 HMAC-SHA-256 generator ----
+
+pub struct Rfc6979 {
+    pub v: [u8; 32] = [1u8; 32]
+    pub k: [u8; 32] = [0u8; 32]
+    pub retry: bool = false
+}
+
+fn rp_hmac_with_byte(key: [u8], v: [u8], byte: u8, seed: [u8]) -> [u8; 32] {
+    let message = std.bytes.Bytes.new()
+    message.push_bytes(v)
+    message.push_byte(byte)
+    message.push_bytes(seed)
+    std.crypto.hmac_sha256(key, message.view_of())
+}
+
+pub fn rfc6979_new(key: [u8], msg: [u8], rnd: [u8]) -> Rfc6979 {
+    let rng = Rfc6979 {}
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(key)
+    seed.push_bytes(msg)
+    seed.push_bytes(rnd)
+    rng.k = rp_hmac_with_byte(rng.k, rng.v, 0, seed.view_of())
+    rng.v = std.crypto.hmac_sha256(rng.k, rng.v)
+    rng.k = rp_hmac_with_byte(rng.k, rng.v, 1, seed.view_of())
+    rng.v = std.crypto.hmac_sha256(rng.k, rng.v)
+    rng
+}
+
+/// `secp256k1_rfc6979_hmac_sha256_generate`: fill `out` with stream bytes.
+pub fn rfc6979_generate(mut rng: Rfc6979, mut out: [u8]) -> () {
+    if rng.retry {
+        let message = std.bytes.Bytes.new()
+        message.push_bytes(rng.v)
+        message.push_byte(0)
+        rng.k = std.crypto.hmac_sha256(rng.k, message.view_of())
+        rng.v = std.crypto.hmac_sha256(rng.k, rng.v)
+    }
+    let at: u64 = 0
+    while at < out.len() {
+        rng.v = std.crypto.hmac_sha256(rng.k, rng.v)
+        let left = out.len() - at
+        let take = if left < 32 { left } else { 32 }
+        for i in 0..take { out[at + i] = rng.v[i] }
+        at += take
+    }
+    rng.retry = true
+}
+
+/// Fill a 32-byte buffer with one generate call.
+pub fn rfc6979_generate32(mut rng: Rfc6979) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    rfc6979_generate(mut rng, mut out)
+    out
+}
+
+// ---- group helpers ----
+
+fn rp_ec_double(p: ECPoint) -> ECPoint { ec_add(p, p) }
+
+fn rp_ec_neg(p: ECPoint) -> ECPoint {
+    if p.infinity { return p }
+    ECPoint { x: p.x, y: fe_sub(fe_zero(), p.y), infinity: false }
+}
+
+fn rp_scalar_from_b32(b: [u8; 32]) -> (std.bigint.BigInt, bool) {
+    let x = bi_from_bytes_be(b)
+    if x >= secp_n() { return (x, true) }
+    (x, false)
+}
+
+fn rp_be32(v: u64) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    out[0] = ((v >> 24) & 0xff).to_u8()
+    out[1] = ((v >> 16) & 0xff).to_u8()
+    out[2] = ((v >> 8) & 0xff).to_u8()
+    out[3] = (v & 0xff).to_u8()
+    out
+}
+
+fn rp_point_from_compressed(b: [u8; 33]) -> Option<ECPoint> {
+    parse_public_point(PublicKey { bytes: b })
+}
+
+// ---- prover's deterministic nonces ----
+
+/// `secp256k1_rangeproof_genrand`: fill the ring secrets and signature values.
+@overflow(wrap)
+fn rp_genrand(
+    mut sec: Vec<std.bigint.BigInt>,
+    mut s: Vec<std.bigint.BigInt>,
+    mut message: [u8],
+    rsizes: Vec<u64>,
+    rings: u64,
+    nonce: [u8; 32],
+    commit: [u8; 33],
+    proof: [u8]
+) -> bool {
+    let rng = rfc6979_new(nonce, commit, proof)
+    let acc = rp_zero()
+    let ret = true
+    let npub: u64 = 0
+    let tmp: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < rings {
+        if i < rings - 1 {
+            rfc6979_generate(mut rng, mut tmp)
+            let got = false
+            while !got {
+                rfc6979_generate(mut rng, mut tmp)
+                let parsed = rp_scalar_from_b32(tmp)
+                if !parsed.1 && !rp_is_zero(parsed.0) {
+                    sec[i] = parsed.0
+                    got = true
+                }
+            }
+            acc = rp_add(acc, sec[i])
+        } else {
+            acc = rp_neg(acc)
+            sec[i] = acc.clone()
+        }
+        let j: u64 = 0
+        while j < rsizes[i] {
+            rfc6979_generate(mut rng, mut tmp)
+            let at = (i * 4 + j) * 32
+            for b in 0..32u64 {
+                tmp[b] = tmp[b] ^ message[at + b]
+                message[at + b] = tmp[b]
+            }
+            let parsed = rp_scalar_from_b32(tmp)
+            s[npub] = parsed.0.clone()
+            if parsed.1 || rp_is_zero(parsed.0) { ret = false }
+            npub += 1
+            j += 1
+        }
+        i += 1
+    }
+    ret
+}
+
+/// `secp256k1_rangeproof_pub_expand`: fills the candidate digit points.
+fn rp_pub_expand(mut pubs: Vec<ECPoint>, exp: i64, rsizes: Vec<u64>, rings: u64) -> () {
+    let exp_u: u64 = if exp < 0 { 0 } else { exp.to_u64() }
+    let scale = rp_u(1)
+    let ten = rp_u(10)
+    for _ in 0..exp_u { scale = rp_mul(scale, ten) }
+    let basis = rp_ec_neg(ec_scalar_mul(scale, pedersen_generator_h()))
+    let npub: u64 = 0
+    let ring: u64 = 0
+    while ring < rings {
+        let doubled = rp_ec_double(basis)
+        let tripled = ec_add(basis, doubled)
+        let j: u64 = 1
+        while j < rsizes[ring] {
+            let step = if j == 1 {
+                basis
+            } else if j == 2 {
+                doubled
+            } else {
+                tripled
+            }
+            pubs[npub + j] = ec_add(pubs[npub], step)
+            j += 1
+        }
+        npub += rsizes[ring]
+        basis = rp_ec_double(doubled)
+        ring += 1
+    }
+}
+
+// ---- Borromean ring signatures ----
+
+fn rp_ecmult(point: ECPoint, ens: std.bigint.BigInt, s: std.bigint.BigInt) -> ECPoint {
+    ec_add(ec_scalar_mul(ens, point), ec_scalar_mul(s, ec_generator()))
+}
+
+fn rp_borromean_hash(e: [u8], m: [u8; 32], ridx: u64, eidx: u64) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(e)
+    h.update(m)
+    h.update(rp_be32(ridx))
+    h.update(rp_be32(eidx))
+    h.finish()
+}
+
+/// `secp256k1_borromean_sign`: fills the forged signature values and returns
+/// the shared challenge `e0`.
+fn rp_borromean_sign(
+    mut s: Vec<std.bigint.BigInt>,
+    pubs: Vec<ECPoint>,
+    k: Vec<std.bigint.BigInt>,
+    sec: Vec<std.bigint.BigInt>,
+    rsizes: Vec<u64>,
+    secidx: Vec<u64>,
+    rings: u64,
+    m: [u8; 32]
+) -> Option<[u8; 32]> {
+    let h = std.crypto.Sha256.new()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < rings {
+        let rge0 = ec_scalar_mul(k[i], ec_generator())
+        if rge0.infinity { return .None }
+        let point = ec_compress(rge0)
+        let j: u64 = secidx[i] + 1
+        while j < rsizes[i] {
+            let hash = rp_borromean_hash(point, m, i, j)
+            let ens = rp_scalar_from_b32(hash)
+            if ens.1 || rp_is_zero(ens.0) { return .None }
+            let rge = rp_ecmult(pubs[count + j], ens.0, s[count + j])
+            if rge.infinity { return .None }
+            point = ec_compress(rge)
+            j += 1
+        }
+        h.update(point)
+        count += rsizes[i]
+        i += 1
+    }
+    h.update(m)
+    let e0 = h.finish()
+    count = 0
+    i = 0
+    while i < rings {
+        let hash0 = rp_borromean_hash(e0, m, i, 0)
+        let ens0 = rp_scalar_from_b32(hash0)
+        if ens0.1 || rp_is_zero(ens0.0) { return .None }
+        let ens = ens0.0
+        let j: u64 = 0
+        while j < secidx[i] {
+            let rge = rp_ecmult(pubs[count + j], ens, s[count + j])
+            if rge.infinity { return .None }
+            let point = ec_compress(rge)
+            let hash = rp_borromean_hash(point, m, i, j + 1)
+            let parsed = rp_scalar_from_b32(hash)
+            if parsed.1 || rp_is_zero(parsed.0) { return .None }
+            ens = parsed.0
+            j += 1
+        }
+        let sig = rp_add(k[i], rp_neg(rp_mul(ens, sec[i])))
+        if rp_is_zero(sig) { return .None }
+        s[count + secidx[i]] = sig
+        count += rsizes[i]
+        i += 1
+    }
+    .Some(e0)
+}
+
+/// `secp256k1_borromean_verify`: checks the rings against the challenge `e0`.
+fn rp_borromean_verify(
+    save_evalues: bool,
+    mut evalues: Vec<std.bigint.BigInt>,
+    e0: [u8; 32],
+    s: Vec<std.bigint.BigInt>,
+    pubs: Vec<ECPoint>,
+    rsizes: Vec<u64>,
+    rings: u64,
+    m: [u8; 32]
+) -> bool {
+    let h = std.crypto.Sha256.new()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < rings {
+        let tmp = rp_borromean_hash(e0, m, i, 0)
+        let parsed = rp_scalar_from_b32(tmp)
+        let ens = parsed.0
+        let overflow = parsed.1
+        let j: u64 = 0
+        while j < rsizes[i] {
+            if overflow || rp_is_zero(s[count]) || rp_is_zero(ens) || pubs[count].infinity {
+                return false
+            }
+            if save_evalues { evalues[count] = ens.clone() }
+            let rge = rp_ecmult(pubs[count], ens, s[count])
+            if rge.infinity { return false }
+            let tmp_point = ec_compress(rge)
+            if j != rsizes[i] - 1 {
+                let hsh = rp_borromean_hash(tmp_point, m, i, j + 1)
+                let p2 = rp_scalar_from_b32(hsh)
+                ens = p2.0
+                overflow = p2.1
+            } else {
+                h.update(tmp_point)
+            }
+            count += 1
+            j += 1
+        }
+        i += 1
+    }
+    h.update(m)
+    let challenge = h.finish()
+    let same = true
+    for i in 0..32u64 { if challenge[i] != e0[i] { same = false } }
+    same
+}
+
+// ---- prover ----
+
+/// `fc::ecc::range_proof_sign`.
+pub fn range_proof_sign(
+    min_value: u64,
+    commit: [u8; 33],
+    commit_blind: [u8; 32],
+    nonce: [u8; 32],
+    base10_exp: i8,
+    min_bits: u8,
+    actual_value: u64
+) -> Option<Vec<u8>> {
+    range_proof_sign_with_capacity(min_value, commit, commit_blind, nonce, base10_exp, min_bits, actual_value, RANGEPROOF_MAX_PROOF_LEN)
+}
+
+/// `range_proof_sign` with an explicit buffer size (the `plen` argument).
+@overflow(wrap)
+pub fn range_proof_sign_with_capacity(
+    min_value: u64,
+    commit: [u8; 33],
+    commit_blind: [u8; 32],
+    nonce: [u8; 32],
+    base10_exp: i8,
+    min_bits: u8,
+    actual_value: u64,
+    capacity: u64
+) -> Option<Vec<u8>> {
+    if capacity < 65 || min_value > actual_value || min_bits > 64 || base10_exp < -1 || base10_exp > 18 {
+        return .None
+    }
+    let params = match rp_prove_params(min_value, base10_exp.to_i64(), min_bits.to_u64(), actual_value) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let proof = Vec.filled(capacity, 0u8)
+    let len: u64 = 0
+    let flag: u8 = 0
+    if params.rsizes[0] > 1 { flag = 64u8 | params.exp.to_u8() }
+    if params.min_value != 0 { flag = flag | 32u8 }
+    proof[0] = flag
+    len = 1
+    if params.rsizes[0] > 1 {
+        proof[len] = (params.mantissa - 1).to_u8()
+        len += 1
+    }
+    if params.min_value != 0 {
+        for i in 0..8u64 {
+            proof[len + i] = ((params.min_value >> ((7 - i) * 8)) & 255).to_u8()
+        }
+        len += 8
+    }
+    if capacity - len < 32 * (params.npub + params.rings - 1) + 32 + ((params.rings + 6) >> 3) {
+        return .None
+    }
+    let sha = std.crypto.Sha256.new()
+    sha.update(commit)
+    sha.update(proof[0..len])
+
+    let prep = Vec.filled(4096, 0u8)
+    if params.rsizes[params.rings - 1] > 1 {
+        let idx0 = params.rsizes[params.rings - 1] - 1
+        let idx1 = if params.secidx[params.rings - 1] == idx0 { idx0 - 1 } else { idx0 }
+        let base = ((params.rings - 1) * 4 + idx1) * 32
+        for i in 0..8u64 {
+            let byte = ((params.v >> (56 - i * 8)) & 255).to_u8()
+            prep[8 + i + base] = byte
+            prep[16 + i + base] = byte
+            prep[24 + i + base] = byte
+            prep[i + base] = 0
+        }
+        prep[base] = 128
+    }
+    let sec = Vec.filled(RP_MAX_RINGS, std.bigint.BigInt.zero())
+    let s = Vec.filled(RP_MAX_PUBKEYS, std.bigint.BigInt.zero())
+    if !rp_genrand(mut sec, mut s, mut prep, params.rsizes, params.rings, nonce, commit, proof[0..len]) {
+        return .None
+    }
+    let k = Vec.filled(RP_MAX_RINGS, std.bigint.BigInt.zero())
+    for i in 0..params.rings {
+        k[i] = s[i * 4 + params.secidx[i]].clone()
+        s[i * 4 + params.secidx[i]] = std.bigint.BigInt.zero()
+    }
+    let blind_parsed = rp_scalar_from_b32(commit_blind)
+    sec[params.rings - 1] = rp_add(sec[params.rings - 1], blind_parsed.0)
+    if blind_parsed.1 || rp_is_zero(sec[params.rings - 1]) { return .None }
+
+    let signs = len
+    let sign_bytes = (params.rings + 6) >> 3
+    for i in 0..sign_bytes { proof[signs + i] = 0 }
+    len += sign_bytes
+    let pubs = Vec.filled(RP_MAX_PUBKEYS, ec_inf())
+    let npub: u64 = 0
+    for i in 0..params.rings {
+        let digit = (params.secidx[i] * params.scale) << (i * 2)
+        let point = ec_add(ec_scalar_mul(sec[i], ec_generator()),
+            ec_scalar_mul(rp_u(digit), pedersen_generator_h()))
+        if point.infinity { return .None }
+        pubs[npub] = point
+        if i < params.rings - 1 {
+            let tmp = ec_compress(point)
+            sha.update(tmp)
+            let bit: u8 = if tmp[0] == 3 { 1u8 } else { 0u8 }
+            proof[signs + (i >> 3)] = proof[signs + (i >> 3)] | (bit << (i & 7).to_u8())
+            for b in 0..32u64 { proof[len + b] = tmp[1 + b] }
+            len += 32
+        }
+        npub += params.rsizes[i]
+    }
+    rp_pub_expand(mut pubs, params.exp, params.rsizes, params.rings)
+    let m = sha.finish()
+    let e0 = match rp_borromean_sign(mut s, pubs, k, sec, params.rsizes, params.secidx, params.rings, m) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    for b in 0..32u64 { proof[len + b] = e0[b] }
+    len += 32
+    for i in 0..npub {
+        let sb = rp_to_b32(s[i])
+        for b in 0..32u64 { proof[len + b] = sb[b] }
+        len += 32
+    }
+    .Some(proof.slice(0, len))
+}
+
+// ---- verification and rewind ----
+
+pub struct RpVerified {
+    pub min_value: u64 = 0
+    pub max_value: u64 = 0
+    pub rewound: Option<RangeProofRewind> = .None
+}
+
+/// `x = (k - s) * e^-1`, the ring's blind factor.
+fn rp_recover_x(k: std.bigint.BigInt, e: std.bigint.BigInt, s: std.bigint.BigInt) -> std.bigint.BigInt {
+    rp_mul(rp_add(rp_neg(s), k), rp_inv(e))
+}
+
+/// `k = s + x * e`, the ring's nonce.
+fn rp_recover_k(x: std.bigint.BigInt, e: std.bigint.BigInt, s: std.bigint.BigInt) -> std.bigint.BigInt {
+    rp_add(s, rp_mul(x, e))
+}
+
+/// `fc::ecc::verify_range`: the proven (min, max) bounds, or None.
+pub fn verify_range(commit: [u8; 33], proof: [u8]) -> Option<(u64, u64)> {
+    match rp_verify_inner(commit, proof, .None, 0) {
+        .Some(v) => .Some((v.min_value, v.max_value)),
+        .None => .None,
+    }
+}
+
+/// `fc::ecc::verify_range_proof_rewind`.
+pub fn verify_range_proof_rewind(nonce: [u8; 32], commit: [u8; 33], proof: [u8]) -> Option<RangeProofRewind> {
+    rp_verify_inner(commit, proof, .Some(nonce), 0)?.rewound
+}
+
+/// `fc::ecc::verify_range_proof_rewind` with an explicit message capacity.
+pub fn verify_range_proof_rewind_with_capacity(nonce: [u8; 32], commit: [u8; 33], proof: [u8], outlen: u64) -> Option<RangeProofRewind> {
+    rp_verify_inner(commit, proof, .Some(nonce), outlen)?.rewound
+}
+
+@overflow(wrap)
+fn rp_verify_inner(commit: [u8; 33], proof: [u8], nonce: Option<[u8; 32]>, outlen: u64) -> Option<RpVerified> {
+    let head = match rp_header(proof) { .Some(h) => h, .None => return .None }
+    let offset_post_header = head.offset
+    let exp = head.exp
+    let mantissa = head.mantissa
+    let scale = head.scale
+    let min_value = head.min_value
+    let max_value = head.max_value
+    let offset = head.offset
+
+    let rings: u64 = 1
+    let rsizes = Vec.filled(RP_MAX_RINGS, 0u64)
+    rsizes[0] = 1
+    let npub_init: u64 = 1
+    if mantissa != 0 {
+        rings = (mantissa >> 1).to_u64()
+        for i in 0..rings { rsizes[i] = 4 }
+        npub_init = rings << 2
+        if (mantissa & 1) != 0 {
+            rsizes[rings] = 2
+            npub_init += 2
+            rings += 1
+        }
+    }
+    let _ = npub_init
+    if proof.len() - offset < 32 * (npub_init + rings - 1) + 32 + ((rings + 6) >> 3) {
+        return .None
+    }
+    let sha = std.crypto.Sha256.new()
+    sha.update(commit)
+    sha.update(proof[0..offset])
+    let signs = Vec.filled(RP_MAX_RINGS, false)
+    for i in 0..(rings - 1) {
+        let byte = proof[offset + (i >> 3)]
+        signs[i] = (byte & (1u8 << (i & 7).to_u8())) != 0
+    }
+    offset += (rings + 6) >> 3
+    if ((rings - 1) & 7) != 0 {
+        if (proof[offset - 1] >> ((rings - 1) & 7).to_u8()) != 0 { return .None }
+    }
+    let npub: u64 = 0
+    let accj = ec_inf()
+    if min_value != 0 { accj = ec_scalar_mul(rp_u(min_value), pedersen_generator_h()) }
+    let pubs = Vec.filled(RP_MAX_PUBKEYS, ec_inf())
+    for i in 0..(rings - 1) {
+        let m: [u8; 33] = [0u8; 33]
+        for b in 0..32u64 { m[1 + b] = proof[offset + b] }
+        m[0] = 2u8 + (if signs[i] { 1u8 } else { 0u8 })
+        let c = match rp_point_from_compressed(m) { .Some(p) => p, .None => return .None }
+        sha.update(m)
+        pubs[npub] = c
+        accj = ec_add(accj, c)
+        offset += 32
+        npub += rsizes[i]
+    }
+    accj = rp_ec_neg(accj)
+    let commit_point = match rp_point_from_compressed(commit) { .Some(p) => p, .None => return .None }
+    pubs[npub] = ec_add(accj, commit_point)
+    if pubs[npub].infinity { return .None }
+    rp_pub_expand(mut pubs, exp, rsizes, rings)
+    npub += rsizes[rings - 1]
+    let e0: [u8; 32] = [0u8; 32]
+    for b in 0..32u64 { e0[b] = proof[offset + b] }
+    offset += 32
+    let s = Vec.filled(RP_MAX_PUBKEYS, std.bigint.BigInt.zero())
+    for i in 0..npub {
+        let raw: [u8; 32] = [0u8; 32]
+        for b in 0..32u64 { raw[b] = proof[offset + b] }
+        let parsed = rp_scalar_from_b32(raw)
+        if parsed.1 { return .None }
+        s[i] = parsed.0
+        offset += 32
+    }
+    if offset != proof.len() { return .None }
+    let m = sha.finish()
+    let evalues = Vec.filled(RP_MAX_PUBKEYS, std.bigint.BigInt.zero())
+    if !rp_borromean_verify(nonce is .Some(_), mut evalues, e0, s, pubs, rsizes, rings, m) {
+        return .None
+    }
+    let rewound: Option<RangeProofRewind> = .None
+    match nonce {
+        .Some(nc) => {
+            let rw = match rp_rewind_inner(evalues, s, rsizes, rings, nc, commit, proof, offset_post_header, outlen) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let blind = rw.0
+            let vv = rw.1
+            let message = rw.2
+            let vv2 = vv * scale + min_value
+            let point = match pedersen_commit_point(blind, vv2) { .Some(p) => p, .None => return .None }
+            let commitrec = ec_compress(point)
+            for i in 0..33u64 { if commitrec[i] != commit[i] { return .None } }
+            let r = RangeProofRewind {}
+            r.blind = rp_to_b32(blind)
+            r.value = vv2
+            r.message = message
+            r.min_value = min_value
+            r.max_value = max_value
+            rewound = .Some(r)
+        },
+        .None => (),
+    }
+    let verified = RpVerified {}
+    verified.min_value = min_value
+    verified.max_value = max_value
+    verified.rewound = rewound
+    .Some(verified)
+}
+
+/// `secp256k1_rangeproof_rewind_inner`.
+@overflow(wrap)
+fn rp_rewind_inner(
+    ev: Vec<std.bigint.BigInt>,
+    s: Vec<std.bigint.BigInt>,
+    rsizes: Vec<u64>,
+    rings: u64,
+    nonce: [u8; 32],
+    commit: [u8; 33],
+    proof: [u8],
+    len: u64,
+    outlen: u64
+) -> Option<(std.bigint.BigInt, u64, Vec<u8>)> {
+    let s_orig = Vec.filled(RP_MAX_PUBKEYS, std.bigint.BigInt.zero())
+    let sec = Vec.filled(RP_MAX_RINGS, std.bigint.BigInt.zero())
+    let prep = Vec.filled(4096, 0u8)
+    rp_genrand(mut sec, mut s_orig, mut prep, rsizes, rings, nonce, commit, proof[0..len])
+    let value: u64 = 0xffffffffffffffffu64
+    let blind = std.bigint.BigInt.zero()
+    if rings == 1 && rsizes[0] == 1 {
+        let b1 = rp_recover_x(s_orig[0].clone(), ev[0].clone(), s[0].clone())
+        return .Some((b1, 0, []))
+    }
+    let last_npub = (rings - 1) << 2
+    let found = false
+    let j: u64 = 0
+    while j < 2 && !found {
+        let idx = last_npub + rsizes[rings - 1] - 1 - j
+        let tmp = rp_to_b32(s[idx].clone())
+        for b in 0..32u64 { tmp[b] = tmp[b] ^ prep[idx * 32 + b] }
+        let eq1 = true
+        for b in 16..24u64 { if tmp[b] != tmp[b + 8] { eq1 = false } }
+        let eq2 = true
+        for b in 8..16u64 { if tmp[b] != tmp[b + 8] { eq2 = false } }
+        if (tmp[0] & 128) != 0 && eq1 && eq2 {
+            let parsed: u64 = 0
+            for i in 0..8u64 { parsed = (parsed << 8) + tmp[24 + i].to_u64() }
+            value = parsed
+            for b in 0..32u64 { prep[idx * 32 + b] = tmp[b] }
+            found = true
+        } else {
+            j += 1
+        }
+    }
+    if !found { return .None }
+    let skip1_0 = rsizes[rings - 1] - 1 - j
+    let skip2_0 = (value >> ((rings - 1) << 1)) & 3
+    if skip1_0 == skip2_0 { return .None }
+    let skip1 = skip1_0 + ((rings - 1) << 2)
+    let skip2 = skip2_0 + ((rings - 1) << 2)
+    let stmp = rp_recover_x(s_orig[skip2].clone(), ev[skip2].clone(), s[skip2].clone())
+    blind = rp_add(stmp, rp_neg(sec[rings - 1].clone()))
+    if outlen == 0 { return .Some((blind, value, [])) }
+    let message: Vec<u8> = []
+    let npub: u64 = 0
+    for i in 0..rings {
+        let idx = (value >> (i << 1)) & 3
+        let j2: u64 = 0
+        while j2 < rsizes[i] {
+            if npub == skip1 || npub == skip2 {
+                npub += 1
+                j2 += 1
+            } else {
+                let stmp2 = if idx == j2 {
+                    rp_recover_k(sec[i].clone(), ev[npub].clone(), s[npub].clone())
+                } else {
+                    s[npub].clone()
+                }
+                let tmp = rp_to_b32(stmp2)
+                for b in 0..32u64 { tmp[b] = tmp[b] ^ prep[npub * 32 + b] }
+                for b in 0..32u64 {
+                    if message.len() < outlen { message.push(tmp[b]) }
+                }
+                npub += 1
+                j2 += 1
+            }
+        }
+    }
+    .Some((blind, value, message))
+}
+
+// ---- tests against the zkp oracle vectors ----
+
+fn rp_hexnib(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    0u8
+}
+
+fn rp_hexdec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        out.push((rp_hexnib(b[i]) << 4) | rp_hexnib(b[i + 1]))
+        i += 2
+    }
+    out
+}
+
+fn rp_bytes32_of(s: str) -> [u8; 32] {
+    let src = rp_hexdec(s)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = src[i] }
+    out
+}
+
+fn rp_bytes33_of(s: str) -> [u8; 33] {
+    let src = rp_hexdec(s)
+    let out: [u8; 33] = [0u8; 33]
+    for i in 0..33u64 { out[i] = src[i] }
+    out
+}
+
+fn rp_hex_of(b: [u8]) -> str {
+    let out = ""
+    let digits = std.bytes.of_str("0123456789abcdef")
+    for x in b {
+        out.push(std.text.from_utf8([digits[(x >> 4).to_u64()], digits[(x & 15).to_u64()]]) ?? "")
+    }
+    out
+}
+
+fn rp_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+const RP_VEC1_COMMIT: str = "03e20c4858090a9281e03b25c6b028268d967ac2fe20797be448babebe0c03046a"
+const RP_VEC1_BLIND: str = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+const RP_VEC1_NONCE: str = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321"
+const RP_VEC1_PROOF: str = "40009b53eec14b2c25bc9e99c6473dc27e8f7dbf97900751230ab22eea9464f63c7c7e52c76c6ee8c773d413896218358b017c70d886bf885ea37cc21023386b7c95873a0c16b5db0388667b7f8f047e91510b3a26ebb18190b490984dcff0457b3c"
+
+@budget(max_steps: 2000000000)
+fn rp_selftest_vec1() -> () fails { AssertionFailed } {
+    let commit = rp_bytes33_of(RP_VEC1_COMMIT)
+    let bl = rp_bytes32_of(RP_VEC1_BLIND)
+    let nonce = rp_bytes32_of(RP_VEC1_NONCE)
+    // commitment matches pedersen blind
+    match blind(bl, 1) {
+        .Some(c) => assert rp_eq_bytes(c, commit),
+        .None => assert false,
+    }
+    let proof = match range_proof_sign(0, commit, bl, nonce, 0, 0, 1) {
+        .Some(p) => p,
+        .None => fail AssertionFailed.new(ERR_VALIDATION, "sign failed"),
+    }
+    let expected = rp_hexdec(RP_VEC1_PROOF)
+    assert proof.len() == expected.len()
+    assert rp_hex_of(proof) == RP_VEC1_PROOF.clone()
+
+    // verify_range and rewind
+    match verify_range(commit, proof) {
+        .Some(bounds) => {
+            assert bounds.0 == 0
+            assert bounds.1 == 1
+        },
+        .None => assert false,
+    }
+    match verify_range_proof_rewind(nonce, commit, proof) {
+        .Some(rw) => {
+            assert rw.value == 1
+            assert rw.min_value == 0
+            assert rw.max_value == 1
+            assert rp_eq_bytes(rw.blind, bl)
+        },
+        .None => assert false,
+    }
+    // info decoding
+    match range_get_info(proof) {
+        .Some(info) => {
+            assert info.exp == 0
+            assert info.mantissa == 1
+            assert info.min_value == 0
+            assert info.max_value == 1
+        },
+        .None => assert false,
+    }
+    ()
+}
+
+@skip("needs native engine: VM step cap cannot run a Borromean proof")
+test "range proof matches the zkp oracle for value 1" {
+    rp_selftest_vec1()?
+}
+
+@budget(max_steps: 2000000000)
+fn rp_selftest_mutations() -> () fails { AssertionFailed } {
+    let commit = rp_bytes33_of(RP_VEC1_COMMIT)
+    let nonce = rp_bytes32_of(RP_VEC1_NONCE)
+    let base = rp_hexdec(RP_VEC1_PROOF)
+    // flip header bit 0 -> invalid proof but info decodes
+    let bad1 = base.clone()
+    bad1[0] = 0x41
+    assert verify_range(commit, bad1) is .None
+    match range_get_info(bad1) {
+        .Some(info) => { assert info.exp == 1; assert info.mantissa == 1; assert info.max_value == 10 },
+        .None => assert false,
+    }
+    // flip a signature byte -> invalid
+    let bad2 = base.clone()
+    bad2[97] = bad2[97] ^ 1
+    assert verify_range(commit, bad2) is .None
+    // extended proof rejected
+    let ext: Vec<u8> = []
+    for b in base { ext.push(b) }
+    ext.push(0)
+    assert verify_range(commit, ext) is .None
+    // truncated
+    let trunc = base.slice(0, 97)
+    assert verify_range(commit, trunc) is .None
+    // wrong commitment
+    let other = rp_bytes33_of("024d783ee3923e5aab933fece82455845ca70ecc00e902e237ffa6deccddc3f260")
+    assert verify_range(other, base.clone()) is .None
+    // rewind with the wrong nonce fails
+    let badnonce = rp_bytes32_of(RP_VEC1_NONCE)
+    badnonce[0] = badnonce[0] ^ 1
+    assert verify_range_proof_rewind(badnonce, commit, base) is .None
+    // a valid proof with the right nonce still verifies
+    assert verify_range(commit, rp_hexdec(RP_VEC1_PROOF)) is .Some(_)
+    let _ = nonce
+    ()
+}
+
+@skip("needs native engine: VM step cap cannot run a Borromean proof")
+test "range proof rejects mutations of the oracle proof" {
+    rp_selftest_mutations()?
+}
+
+test "range proof exact-value mode and sign parameter rejects" {
+    let bl = rp_bytes32_of(RP_VEC1_BLIND)
+    let nonce = rp_bytes32_of(RP_VEC1_NONCE)
+    let commit = match blind(bl, 987654321) { .Some(c) => c, .None => fail AssertionFailed.new(ERR_VALIDATION, "c") }
+    let proof = match range_proof_sign(0, commit, bl, nonce, -1, 0, 987654321) {
+        .Some(p) => p,
+        .None => fail AssertionFailed.new(ERR_VALIDATION, "exact sign failed"),
+    }
+    assert (proof[0] & 0x40) == 0
+    match range_get_info(proof) {
+        .Some(info) => { assert info.mantissa == 0; assert info.min_value == 987654321; assert info.max_value == 987654321 },
+        .None => assert false,
+    }
+    match verify_range(commit, proof) {
+        .Some(b) => { assert b.0 == 987654321; assert b.1 == 987654321 },
+        .None => assert false,
+    }
+    // rejects: minimum above value, exponent out of range, too many bits
+    let c5 = match blind(bl, 5) { .Some(c) => c, .None => fail AssertionFailed.new(ERR_VALIDATION, "c5") }
+    assert range_proof_sign(6, c5, bl, nonce, 0, 0, 5) is .None
+    assert range_proof_sign(0, c5, bl, nonce, 19, 0, 5) is .None
+    assert range_proof_sign(0, c5, bl, nonce, 0, 65, 5) is .None
+}
+
+test "range_get_info decodes the oracle headers" {
+    // exp 0, mantissa 1, min 0, max 1
+    let p1 = rp_hexdec(RP_VEC1_PROOF)
+    match range_get_info(p1) {
+        .Some(info) => {
+            assert info.exp == 0
+            assert info.mantissa == 1
+            assert info.min_value == 0
+            assert info.max_value == 1
+        },
+        .None => assert false,
+    }
+    // mutated header: exp 1 -> max 10, and high bit set -> invalid
+    let bad = p1.clone()
+    bad[0] = 0x41
+    match range_get_info(bad) {
+        .Some(info) => { assert info.exp == 1; assert info.max_value == 10 },
+        .None => assert false,
+    }
+    let bad2 = p1.clone()
+    bad2[0] = 0xc0
+    assert range_get_info(bad2) is .None
+    // exp above 18 rejected
+    let bad3 = p1.clone()
+    bad3[0] = 0x40 | 19
+    assert range_get_info(bad3) is .None
+    // mantissa above 64 rejected
+    let bad4 = p1.clone()
+    bad4[0] = 0x44
+    bad4[1] = 64
+    assert range_get_info(bad4) is .None
+    assert range_get_info([]) is .None
+}

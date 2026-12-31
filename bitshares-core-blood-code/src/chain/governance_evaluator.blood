@@ -39,6 +39,7 @@ pub fn apply_witness_update(mut db: Database, op: bitshares.protocol.WitnessUpda
 pub fn apply_committee_member_create(mut db: Database, op: bitshares.protocol.CommitteeMemberCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.CommitteeMemberCreateOperation.validate(op)?
     let _acct = db.require_account(op.committee_member_account)?
+    if !_acct.is_lifetime_member() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Only lifetime members may become committee members") }
     let ids = db.committee_members.keys()
     for id in ids {
         let c = db.committee_members.lookup(id) ?? CommitteeMemberObject {}
@@ -70,6 +71,7 @@ pub fn apply_committee_member_update(mut db: Database, op: bitshares.protocol.Co
 
 pub fn apply_committee_member_update_global_parameters(mut db: Database, op: bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation.validate(op)?
+    bitshares.protocol.ChainParameters.validate(op.new_parameters)?
     db.global_property.pending_parameters = .Some(op.new_parameters.clone())
     bitshares.protocol.OperationResult.VoidResult
 }
@@ -77,6 +79,25 @@ pub fn apply_committee_member_update_global_parameters(mut db: Database, op: bit
 pub fn apply_proposal_create(mut db: Database, op: bitshares.protocol.ProposalCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.ProposalCreateOperation.validate(op)?
     let _payer = db.require_account(op.fee_paying_account)?
+    let now = db.head_block_time()
+    let params = db.global_property.parameters
+    if op.expiration_time.sec_since_epoch <= now.sec_since_epoch {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Proposal has already expired on creation.")
+    }
+    if op.expiration_time.sec_since_epoch > now.sec_since_epoch + params.maximum_proposal_lifetime {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Proposal expiration time is too far in the future.")
+    }
+    match op.review_period_seconds {
+        .Some(r) => {
+            if r >= op.expiration_time.sec_since_epoch - now.sec_since_epoch {
+                fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Proposal review period must be less than its overall lifetime.")
+            }
+        },
+        .None => (),
+    }
+    for proposed in op.proposed_ops {
+        proposal_operation_hardfork_check(proposed, now, db.dynamic_global_property.next_maintenance_time)?
+    }
     let p = ProposalObject {}
     p.id = db.next_id(1, bitshares.protocol.PROPOSAL_OBJECT_TYPE)
     p.expiration_time = op.expiration_time
@@ -92,6 +113,21 @@ pub fn apply_proposal_create(mut db: Database, op: bitshares.protocol.ProposalCr
     let req = bitshares.protocol.Transaction.get_required_authorities(trx, false)
     p.required_active_approvals = req.active
     p.required_owner_approvals = req.owner
+    if req.other.len() > 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Proposals containing operations requiring non-account authorities are not yet implemented.")
+    }
+    let needs_committee = contains_id_in(p.required_active_approvals, bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT))
+        || contains_id_in(p.required_owner_approvals, bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT))
+    if needs_committee {
+        match op.review_period_seconds {
+            .Some(r) => {
+                if r < params.committee_proposal_review_period {
+                    fail ChainError.new(PROPOSAL_CREATE_REVIEW_PERIOD_INSUFFICIENT, "Review period insufficient")
+                }
+            },
+            .None => fail ChainError.new(PROPOSAL_CREATE_REVIEW_PERIOD_REQUIRED, "Review period required"),
+        }
+    }
     let pid = p.id
     db.proposals.insert(p.id, p)
     bitshares.protocol.OperationResult.ObjectId(pid)
@@ -127,6 +163,22 @@ pub fn apply_proposal_update(mut db: Database, op: bitshares.protocol.ProposalUp
         .Some(x) => x,
         .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "proposal not found"),
     }
+    let now = db.head_block_time()
+    match p.review_period_time {
+        .Some(rt) => {
+            if now.sec_since_epoch >= rt.sec_since_epoch
+                && (op.active_approvals_to_add.len() > 0 || op.owner_approvals_to_add.len() > 0) {
+                fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "This proposal is in its review period. No new approvals may be added.")
+            }
+        },
+        .None => (),
+    }
+    for a in op.active_approvals_to_remove {
+        if !contains_id_in(p.available_active_approvals, a) { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "approval to remove not found") }
+    }
+    for a in op.owner_approvals_to_remove {
+        if !contains_id_in(p.available_owner_approvals, a) { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "approval to remove not found") }
+    }
     for a in op.active_approvals_to_add { add_unique_id(mut p.available_active_approvals, a) }
     for a in op.active_approvals_to_remove { remove_id(mut p.available_active_approvals, a) }
     for a in op.owner_approvals_to_add { add_unique_id(mut p.available_owner_approvals, a) }
@@ -136,22 +188,67 @@ pub fn apply_proposal_update(mut db: Database, op: bitshares.protocol.ProposalUp
         for x in p.available_key_approvals { if x == k { present = true } }
         if !present { p.available_key_approvals.push(k) }
     }
-    let active_ok = all_contained(p.available_active_approvals, p.required_active_approvals)
-    let owner_ok = all_contained(p.available_owner_approvals, p.required_owner_approvals)
-    if active_ok && owner_ok && p.required_active_approvals.len() + p.required_owner_approvals.len() > 0 {
+    for k in op.key_approvals_to_remove {
+        let kept: Vec<bitshares.protocol.PublicKey> = []
+        for x in p.available_key_approvals { if x != k { kept.push(x) } }
+        p.available_key_approvals = kept
+    }
+    if p.review_period_time is .Some(_) {
+        db.proposals.insert(p.id, p)
+        return bitshares.protocol.OperationResult.VoidResult
+    }
+    if proposal_authorized(db, p) {
         let ops = p.proposed_transaction.operations
-        let _ = db.proposals.remove(p.id)
-        for sub in ops { let _ = db.apply_operation(sub)? }
+        let sid = db.start_undo_session()
+        let ok = try {
+            for sub in ops { let _ = db.apply_operation(sub)? }
+            true
+        } catch {
+            _ => false,
+        }
+        if ok {
+            let _ = db.proposals.remove(p.id)
+            db.merge_undo_session()
+        } else {
+            db.undo_undo_session()
+            p.fail_reason = "proposed transaction failed to apply".clone()
+            db.proposals.insert(p.id, p)
+        }
     } else {
         db.proposals.insert(p.id, p)
     }
     bitshares.protocol.OperationResult.VoidResult
 }
 
+pub fn proposal_authorized(db: Database, p: ProposalObject) -> bool {
+    let active_ok = all_contained(p.available_active_approvals, p.required_active_approvals)
+    let owner_ok = all_contained(p.available_owner_approvals, p.required_owner_approvals)
+    if !active_ok || !owner_ok { return false }
+    let req = bitshares.protocol.Transaction.get_required_authorities(p.proposed_transaction, false)
+    let approved: Vec<bitshares.protocol.ObjectId> = []
+    for a in p.available_active_approvals { add_unique_id(mut approved, a) }
+    for a in p.available_owner_approvals { add_unique_id(mut approved, a) }
+    for auth in req.other {
+        if !bitshares.protocol.authority_satisfied(auth, p.available_key_approvals.clone(), approved.clone()) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn apply_proposal_delete(mut db: Database, op: bitshares.protocol.ProposalDeleteOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.ProposalDeleteOperation.validate(op)?
     let _ = db.require_account(op.fee_paying_account)?
-    if (db.proposals.lookup(op.proposal)) is .None { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "proposal not found") }
+    let p = match db.proposals.lookup(op.proposal) {
+        .Some(x) => x,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "proposal not found"),
+    }
+    let authoritative = if op.using_owner_authority {
+        contains_id_in(p.required_owner_approvals, op.fee_paying_account)
+    } else {
+        contains_id_in(p.required_active_approvals, op.fee_paying_account)
+    }
+    if !authoritative { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Provided authority is not authoritative for this proposal.") }
     let _ = db.proposals.remove(op.proposal)
     bitshares.protocol.OperationResult.VoidResult
 }
@@ -242,6 +339,12 @@ pub fn apply_vesting_balance_create(mut db: Database, op: bitshares.protocol.Ves
     bitshares.protocol.VestingBalanceCreateOperation.validate(op)?
     let _creator = db.require_account(op.creator)?
     let _owner = db.require_account(op.owner)?
+    let asset_obj = db.require_asset(op.amount.asset_id)?
+    if asset_obj.is_transfer_restricted() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Asset has transfer_restricted flag enabled") }
+    if db.head_block_time().sec_since_epoch >= HARDFORK_CORE_973_TIME {
+        if !is_authorized_asset(db, _creator, asset_obj) { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "creator not authorized for asset") }
+        if !is_authorized_asset(db, _owner, asset_obj) { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "owner not authorized for asset") }
+    }
     if db.get_balance(op.creator, op.amount.asset_id).amount < op.amount.amount {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for vesting balance")
     }
@@ -287,17 +390,17 @@ pub fn apply_vesting_balance_withdraw(mut db: Database, op: bitshares.protocol.V
     if !vbo.is_withdraw_allowed(now, op.amount) { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw not allowed") }
     vbo.withdraw(now, op.amount)
     db.adjust_balance(op.owner, op.amount)?
-    if vbo.balance.amount == 0 {
-        let _ = db.vesting_balances.remove(vbo.id)
-    } else {
-        db.vesting_balances.insert(vbo.id, vbo)
-    }
+    db.vesting_balances.insert(vbo.id, vbo)
     bitshares.protocol.OperationResult.VoidResult
 }
 
 pub fn apply_worker_create(mut db: Database, op: bitshares.protocol.WorkerCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.WorkerCreateOperation.validate(op)?
     let _owner = db.require_account(op.owner)?
+    if !_owner.is_lifetime_member() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "owner must be lifetime member") }
+    if op.work_begin_date.sec_since_epoch < db.head_block_time().sec_since_epoch {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "work_begin_date in the past")
+    }
     let w = WorkerObject {}
     w.id = db.next_id(1, bitshares.protocol.WORKER_OBJECT_TYPE)
     w.worker_account = op.owner
@@ -309,7 +412,23 @@ pub fn apply_worker_create(mut db: Database, op: bitshares.protocol.WorkerCreate
     match op.initializer {
         .Refund(_) => w.worker = .Refund(RefundWorkerType {}),
         .Burn(_) => w.worker = .Burn(BurnWorkerType {}),
-        .VestingBalance(v) => w.worker = .VestingBalance(VestingBalanceWorkerType { balance: bitshares.protocol.ObjectId { number: 0 } }),
+        .VestingBalance(v) => {
+            let vbo = VestingBalanceObject {}
+            vbo.id = db.next_id(1, bitshares.protocol.VESTING_BALANCE_OBJECT_TYPE)
+            vbo.owner = op.owner
+            vbo.balance = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+            vbo.balance_type = VESTING_WORKER
+            vbo.policy = .Cdd(CddVestingPolicy {
+                vesting_seconds: v.pay_vesting_period_days.to_u32() * 86400,
+                start_claim: db.head_block_time(),
+                coin_seconds_earned_hi: 0,
+                coin_seconds_earned_lo: 0,
+                coin_seconds_earned_last_update: db.head_block_time(),
+            })
+            let vbid = vbo.id
+            db.vesting_balances.insert(vbo.id, vbo)
+            w.worker = .VestingBalance(VestingBalanceWorkerType { balance: vbid })
+        },
     }
     let vf = db.global_property.next_available_vote_id
     db.global_property.next_available_vote_id += 1

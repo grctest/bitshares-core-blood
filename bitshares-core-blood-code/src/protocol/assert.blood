@@ -29,3 +29,18 @@ pub struct AssertOperation {
 }
 
 pub fn AssertOperation.fee_payer(op: AssertOperation) -> ObjectId { op.fee_paying_account }
+
+pub fn AssertOperation.validate(op: AssertOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    for p in op.predicates {
+        match p {
+            .AccountNameEqLit(v) => { if !is_valid_name(v.name) { fail AssertionFailed.new(ERR_VALIDATION, "invalid predicate account name") } },
+            .AssetSymbolEqLit(v) => { if !is_valid_symbol(v.symbol) { fail AssertionFailed.new(ERR_VALIDATION, "invalid predicate asset symbol") } },
+            .BlockId(_) => (),
+        }
+    }
+}
+
+pub fn AssertOperation.calculate_fee(op: AssertOperation, fee: u64) -> u64 {
+    fee * op.predicates.len()
+}

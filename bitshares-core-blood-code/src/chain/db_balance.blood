@@ -138,3 +138,35 @@ test "lazy vesting creates and reuses cdd balance" {
         .None => assert false,
     }
 }
+
+pub fn Database.get_market_fee_vesting_balance(db: Database, account_id: bitshares.protocol.ObjectId, asset_id: bitshares.protocol.ObjectId) -> bitshares.protocol.Asset {
+    let ids = db.vesting_balances.keys()
+    for id in ids {
+        let vbo = db.vesting_balances.lookup(id) ?? VestingBalanceObject {}
+        if vbo.balance_type == VESTING_MARKET_FEE_SHARING && vbo.owner == account_id && vbo.balance.asset_id == asset_id {
+            return vbo.balance
+        }
+    }
+    bitshares.protocol.Asset.new(0, asset_id)
+}
+
+pub fn Database.deposit_market_fee_vesting_balance(mut db: Database, account_id: bitshares.protocol.ObjectId, delta: bitshares.protocol.Asset) {
+    if delta.amount < 0 || delta.amount == 0 { return }
+    let ids = db.vesting_balances.keys()
+    for id in ids {
+        let vbo = db.vesting_balances.lookup(id) ?? VestingBalanceObject {}
+        if vbo.balance_type == VESTING_MARKET_FEE_SHARING && vbo.owner == account_id && vbo.balance.asset_id == delta.asset_id {
+            let upd = vbo.clone()
+            upd.balance.amount += delta.amount
+            db.vesting_balances.insert(id, upd)
+            return
+        }
+    }
+    let vbo = VestingBalanceObject {}
+    vbo.id = db.next_id(1, bitshares.protocol.VESTING_BALANCE_OBJECT_TYPE)
+    vbo.owner = account_id
+    vbo.balance = delta
+    vbo.balance_type = VESTING_MARKET_FEE_SHARING
+    vbo.policy = .Instant(InstantVestingPolicy {})
+    db.vesting_balances.insert(vbo.id, vbo.clone())
+}

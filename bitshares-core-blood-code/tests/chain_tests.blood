@@ -227,7 +227,9 @@ test "ticket create and update" {
 
 test "custom authority create update delete" {
     let db = bitshares.chain.Database.new()
-    let acct = bitshares.protocol.account_id(0)
+    let acct = bitshares.protocol.account_id(6)
+    let acc_obj = bitshares.chain.AccountObject { id: acct, name: "custom.authority".clone() }
+    db.accounts.insert(acct, acc_obj)
     let ca = bitshares.protocol.CustomAuthorityCreateOperation {}
     ca.account = acct
     ca.enabled = true
@@ -396,8 +398,13 @@ test "core fee routing distributes via maintenance" {
     let stat = db.account_stats.lookup(stats_id) ?? bitshares.chain.AccountStatisticsObject {}
     assert stat.pending_vested_fees == 10_000
     db.process_maintenance()?
+    // process_budget consumes accumulated fees into the budget record during maintenance.
     let after_fees = db.require_dynamic(bitshares.protocol.asset_id(0))?.accumulated_fees
-    assert after_fees == before_fees + 2_000
+    assert after_fees == 0
+    let budget_ids = db.budgets.keys()
+    assert budget_ids.len() >= 1
+    let last_budget = db.budgets.lookup(budget_ids[budget_ids.len() - 1]) ?? bitshares.chain.BudgetRecordObject {}
+    assert last_budget.record.from_accumulated_fees == before_fees + 2_000
     let stat2 = db.account_stats.lookup(stats_id) ?? bitshares.chain.AccountStatisticsObject {}
     assert stat2.pending_vested_fees == 0
 }

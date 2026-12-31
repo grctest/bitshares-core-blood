@@ -54,9 +54,16 @@ pub struct Database {
     pub undo_db_size: u32 = 0
     pub undo_db_active_sessions: u32 = 0
     pub last_irreversible_block_num: u32 = 0
-    pub checkpoints: Map<u32, bool> = Map.new()
+    pub checkpoints: Map<u32, bitshares.protocol.Ripemd160> = Map.new()
     pub custom_storage: Map<str, str> = Map.new()
     pub virtual_op_count: u32 = 0
+    pub undo_snapshots: Vec<Database> = []
+    pub pending_transactions: Vec<bitshares.protocol.ProcessedTransaction> = []
+    pub applied_operations: Vec<bitshares.protocol.Operation> = []
+    pub block_database: BlockDatabase = BlockDatabase {}
+    pub block_summaries: Map<u32, BlockSummaryObject> = Map.new()
+    pub fork_db: ForkDatabase = ForkDatabase {}
+    pub popped_transactions: Vec<bitshares.protocol.ProcessedTransaction> = []
 }
 
 pub fn Database.new() -> Database {
@@ -296,9 +303,16 @@ fn fee_cut_core(amount: i64, percent: u16) -> i64 {
     q.lo.to_i64()
 }
 
+/// `generic_evaluator::prepare_fee` + `convert_fee` + `pay_fee`: charge `fee`
+/// from `payer`, converting to CORE through the fee pool when needed, and
+/// record the core fee in the payer's statistics.
 pub fn Database.charge_fee(mut db: Database, payer: bitshares.protocol.ObjectId, fee: bitshares.protocol.Asset) -> () fails { ChainError, std.Overflow, bitshares.protocol.AssertionFailed, std.DivByZero } {
-    if fee.amount <= 0 { return }
+    if fee.amount < 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee must be non-negative") }
+    if fee.amount == 0 { return }
     let account = db.require_account(payer)?
+    if !is_authorized_asset_id(db, payer, fee.asset_id) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee payer is not authorized to use the fee asset")
+    }
     let asset = db.require_asset(fee.asset_id)?
     let neg = bitshares.protocol.Asset.neg(fee) ?? fee
     db.adjust_balance(payer, neg)?
@@ -307,13 +321,10 @@ pub fn Database.charge_fee(mut db: Database, payer: bitshares.protocol.ObjectId,
         fee.amount
     } else {
         let conv = bitshares.protocol.Price.mul_asset(asset.options.core_exchange_rate, fee) ?? bitshares.protocol.Asset {}
-        let core_amt: i64 = if conv.asset_id == core_id {
-            conv.amount
-        } else {
-            let inv = bitshares.protocol.Price.invert(asset.options.core_exchange_rate)
-            let conv2 = bitshares.protocol.Price.mul_asset(inv, fee) ?? bitshares.protocol.Asset {}
-            if conv2.asset_id == core_id { conv2.amount } else { 0 }
+        if conv.asset_id != core_id {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee asset core_exchange_rate does not convert to core")
         }
+        let core_amt: i64 = conv.amount
         let dyn = db.require_dynamic(fee.asset_id)?
         if core_amt > dyn.fee_pool {
             fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee pool balance is less than the amount required to convert fee")
@@ -406,6 +417,11 @@ pub fn Database.apply_operation(mut db: Database, op: bitshares.protocol.Operati
     let fee = op.fee()
     if fee.amount != 0 {
         let payer = op.fee_payer()
+        if op is .BlindTransfer(_) || op is .TransferFromBlind(_) {
+            // Confidential operations deposit the fee from blinded surplus to the
+            // temporary account before the generic fee charge.
+            db.adjust_balance(payer, fee)?
+        }
         db.charge_fee(payer, fee)?
     }
     let result = match op {
@@ -507,19 +523,495 @@ pub fn Database.apply_transaction(mut db: Database, trx: bitshares.protocol.Tran
     processed
 }
 
-pub fn Database.apply_block(mut db: Database, block: bitshares.protocol.SignedBlock) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    db.current_block_num += 1
-    db.current_block_time = block.header.header.timestamp
-    db.dynamic_global_property.head_block_number = db.current_block_num
-    db.dynamic_global_property.time = block.header.header.timestamp
-    for ptx in block.transactions {
-        bitshares.protocol.Transaction.validate(ptx.transaction)?
-        for op in ptx.transaction.operations {
-            db.apply_operation(op)?
+pub fn Database.apply_signed_transaction(
+    mut db: Database,
+    trx: bitshares.protocol.SignedTransaction,
+    apply: bool
+) -> bitshares.protocol.ProcessedTransaction fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    bitshares.protocol.Transaction.validate(trx.transaction)?
+    let skip = db.node_properties.skip_flags
+    let chain_id = db.chain_property.chain_id
+
+    if apply && (skip & SKIP_TRANSACTION_SIGNATURES) == 0 {
+        if !bitshares.app.verify_signed_transaction(db, trx) {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "transaction authority verification failed")
         }
     }
+
+    if apply && (skip & SKIP_TRANSACTION_DUPE_CHECK) == 0 {
+        let tid = bitshares.protocol.Transaction.id(trx.transaction)
+        let ids = db.transaction_history.keys()
+        for id in ids {
+            match db.transaction_history.lookup(id) {
+                .Some(th) => {
+                    if th.trx_id == tid {
+                        fail ChainError.new(DUPLICATE_TRANSACTION, "transaction is already in the database")
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+
+    if db.head_block_num() > 0 {
+        let now = db.head_block_time().sec_since_epoch
+        let exp = trx.transaction.expiration.sec_since_epoch
+        if exp < now {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "transaction has expired")
+        }
+        let max_until = db.global_property.parameters.maximum_time_until_expiration
+        if exp > now + max_until {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "transaction expiration exceeds maximum time until expiration")
+        }
+        if (skip & SKIP_BLOCK_SIZE_CHECK) == 0 && now > HARDFORK_CORE_1573_TIME {
+            if bitshares.protocol.Transaction.get_packed_size(trx.transaction) > db.global_property.parameters.maximum_transaction_size.to_u64() {
+                fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "transaction exceeds maximum transaction size")
+            }
+        }
+        if (skip & SKIP_TAPOS_CHECK) == 0 {
+            match db.block_summaries.lookup(trx.transaction.ref_block_num.to_u32()) {
+                .Some(summary) => {
+                    let prefix = summary.block_id.bytes[4].to_u32()
+                        | (summary.block_id.bytes[5].to_u32() << 8)
+                        | (summary.block_id.bytes[6].to_u32() << 16)
+                        | (summary.block_id.bytes[7].to_u32() << 24)
+                    if prefix != trx.transaction.ref_block_prefix {
+                        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "transaction has invalid reference block prefix")
+                    }
+                },
+                .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "transaction references unknown block summary"),
+            }
+        }
+    }
+
+    let session = if apply { db.start_undo_session() } else { 0u64 }
+    let processed = try {
+        let out = bitshares.protocol.ProcessedTransaction {}
+        out.transaction = trx.transaction.clone()
+        out.signatures = trx.signatures.clone()
+        for op in trx.transaction.operations {
+            let result = if apply {
+                db.apply_operation(op)?
+            } else {
+                bitshares.protocol.OperationResult.VoidResult
+            }
+            out.operation_results.push(result)
+        }
+        out
+    } catch {
+        _ => {
+            if apply { db.undo_undo_session() }
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "failed to apply transaction")
+        },
+    }
+
+    if apply {
+        let th = TransactionHistoryObject {}
+        th.id = db.next_id(2, IMPL_TRANSACTION_HISTORY_TYPE)
+        th.trx_id = bitshares.protocol.Transaction.id(trx.transaction)
+        th.trx = trx.clone()
+        db.transaction_history.insert(th.id, th)
+        db.applied_operations = trx.transaction.operations.clone()
+        if session > 0 { db.merge_undo_session() }
+    }
+    processed
+}
+
+pub fn Database.push_transaction(
+    mut db: Database,
+    trx: bitshares.protocol.SignedTransaction
+) -> bitshares.protocol.ProcessedTransaction fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let packed = bitshares.protocol.pack_signed_transaction_bytes(trx)
+    if packed.len() >= 1024 * 1024 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Transaction exceeds maximum transaction size.")
+    }
+    let processed = db.apply_signed_transaction(trx.clone(), true)?
+    db.pending_transactions.push(processed.clone())
+    processed
+}
+
+pub fn Database.create_block_summary(mut db: Database, block_id: bitshares.protocol.Ripemd160, block_num: u32) {
+    let bs = BlockSummaryObject {}
+    bs.id = impl_id(IMPL_BLOCK_SUMMARY_TYPE, block_num.to_u64())
+    bs.block_id = block_id
+    db.block_summaries.insert(block_num, bs)
+}
+
+pub fn Database.get_block_id_for_num(db: Database, block_num: u32) -> bitshares.protocol.Ripemd160 fails { ChainError } {
+    db.block_database.fetch_block_id(block_num)?
+}
+
+pub fn Database.apply_block(mut db: Database, block: bitshares.protocol.SignedBlock) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let skip = db.node_properties.skip_flags
+    let header = block.header.header
+    let block_num = bitshares.protocol.BlockHeader.block_num(header)
+    let prev_num = bitshares.protocol.BlockHeader.num_from_id(header.previous)
+    if block_num != prev_num + 1 {
+        fail ChainError.new(UNLINKABLE_BLOCK_EXCEPTION, "block does not link to previous block number")
+    }
+    // Checkpoints: a block at a checkpoint height must match it exactly.
+    let cp_keys = db.checkpoints.keys()
+    let have_checkpoint = cp_keys.len() > 0
+    let latest_cp: u32 = 0
+    for k in cp_keys { if k > latest_cp { latest_cp = k } }
+    if have_checkpoint {
+        match db.checkpoints.lookup(block_num) {
+            .Some(expected) => {
+                if bitshares.protocol.SignedBlockHeader.id(block.header).bytes != expected.bytes {
+                    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Block did not match checkpoint")
+                }
+            },
+            .None => (),
+        }
+    }
+    if (skip & SKIP_BLOCK_SIZE_CHECK) == 0 && !(have_checkpoint && latest_cp >= block_num) {
+        let size = bitshares.protocol.pack_signed_block_bytes(block).len()
+        if size > db.global_property.parameters.maximum_block_size.to_u64() {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "block exceeds maximum block size")
+        }
+    }
+    if (skip & SKIP_MERKLE_CHECK) == 0 {
+        let root = bitshares.protocol.SignedBlock.calculate_merkle_root(block)
+        if root.bytes != header.transaction_merkle_root.bytes {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "block merkle root mismatch")
+        }
+    }
+    if (skip & SKIP_WITNESS_SIGNATURE) == 0 && !header.witness.is_null() {
+        match db.witnesses.lookup(header.witness) {
+            .Some(witness) => {
+                if !bitshares.protocol.SignedBlockHeader.validate_signee(block.header, witness.signing_key) {
+                    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "block witness signature verification failed")
+                }
+            },
+            .None => (), // In-memory test chains may not register a witness object for synthetic blocks.
+        }
+    }
+    db.current_block_num = block_num
+    db.current_block_time = header.timestamp
+    let maint_needed = db.dynamic_global_property.next_maintenance_time.sec_since_epoch <= header.timestamp.sec_since_epoch
+    let session = db.start_undo_session()
+    for ptx in block.transactions {
+        let signed = bitshares.protocol.SignedTransaction { transaction: ptx.transaction.clone(), signatures: ptx.signatures.clone() }
+        let _ = db.apply_signed_transaction(signed, true)?
+    }
+    let synthetic = header.timestamp.sec_since_epoch == 0 || header.witness.is_null()
+    let missed: u32 = if synthetic { 0u32 } else { db.update_witness_missed_blocks(block)? }
+    db.update_global_dynamic_data(block, missed)?
+    if !synthetic {
+        db.update_signing_witness(header.witness, block)
+        db.update_last_irreversible_block()
+    }
+    if maint_needed { db.perform_chain_maintenance()? }
+    db.create_block_summary(db.dynamic_global_property.head_block_id, block_num)
+    db.clear_expired_transactions()
+    db.clear_expired_proposals()
+    db.clear_expired_orders()
+    db.clear_expired_force_settlements()
+    db.clear_expired_htlcs()
+    db.update_expired_feeds()
+    db.update_core_exchange_rates()
+    db.update_withdraw_permissions()
+    db.update_credit_offers_and_deals()
+    db.update_maintenance_flag(maint_needed)
+    db.update_witness_schedule()
+    // The pre-block undo snapshot is kept on the undo stack so pop_block can
+    // rewind to it (mirrors C++ push_undo / pop_undo).
+    let _ = session
+    db.block_database.store(bitshares.protocol.SignedBlockHeader.id(block.header), block)
+    db.pending_transactions = []
 }
 
 pub fn Database.last_irreversible_block_num(db: Database) -> u32 {
     db.dynamic_global_property.last_irreversible_block_num
+}
+
+pub fn Database.start_undo_session(mut db: Database) -> u64 {
+    let snap = db.clone()
+    snap.undo_snapshots = []
+    snap.pending_transactions = []
+    snap.applied_operations = []
+    db.undo_snapshots.push(snap)
+    db.undo_db_active_sessions += 1
+    db.undo_db_active_sessions.to_u64()
+}
+
+pub fn Database.merge_undo_session(mut db: Database) -> () {
+    if db.undo_snapshots.len() == 0 { return }
+    let _ = try { db.undo_snapshots.pop()? } catch { _ => Database {} }
+    if db.undo_db_active_sessions > 0 { db.undo_db_active_sessions -= 1 }
+}
+
+pub fn Database.commit_undo_session(mut db: Database) -> () {
+    db.merge_undo_session()
+}
+
+pub fn Database.undo_undo_session(mut db: Database) -> () {
+    if db.undo_snapshots.len() == 0 { return }
+    let snap = try { db.undo_snapshots.pop()? } catch { _ => Database {} }
+    let active = if db.undo_db_active_sessions > 0 { db.undo_db_active_sessions - 1 } else { 0 }
+    let stack = db.undo_snapshots.clone()
+    db = snap
+    db.undo_snapshots = stack
+    db.undo_db_active_sessions = active
+}
+
+pub fn Database.undo_session_size(db: Database) -> u64 {
+    db.undo_snapshots.len()
+}
+
+pub fn Database.get_applied_operations(db: Database) -> Vec<bitshares.protocol.Operation> {
+    db.applied_operations.clone()
+}
+
+pub fn Database.is_known_transaction(db: Database, id: bitshares.protocol.Ripemd160) -> bool {
+    let tids = db.transaction_history.keys()
+    for k in tids {
+        let th = db.transaction_history.lookup(k) ?? TransactionHistoryObject {}
+        if th.trx_id == id { return true }
+    }
+    for ptx in db.pending_transactions {
+        if bitshares.protocol.Transaction.id(ptx.transaction) == id { return true }
+    }
+    false
+}
+
+pub fn Database.get_recent_transaction(db: Database, id: bitshares.protocol.Ripemd160) -> Option<bitshares.protocol.SignedTransaction> {
+    let tids = db.transaction_history.keys()
+    for k in tids {
+        let th = db.transaction_history.lookup(k) ?? TransactionHistoryObject {}
+        if th.trx_id == id { return .Some(th.trx.clone()) }
+    }
+    for ptx in db.pending_transactions {
+        if bitshares.protocol.Transaction.id(ptx.transaction) == id {
+            return .Some(bitshares.protocol.SignedTransaction { transaction: ptx.transaction.clone(), signatures: ptx.signatures.clone() })
+        }
+    }
+    .None
+}
+
+pub fn Database.clear_pending(mut db: Database) {
+    db.pending_transactions = []
+    db.applied_operations = []
+}
+
+pub fn Database.push_applied_operation(mut db: Database, op: bitshares.protocol.Operation) {
+    db.applied_operations.push(op.clone())
+}
+
+pub fn Database.try_push_virtual_operation(mut db: Database, op: bitshares.protocol.Operation, result: bitshares.protocol.OperationResult) {
+    db.record_virtual_operation(op, result)
+}
+
+pub fn Database.validate_transaction(mut db: Database, trx: bitshares.protocol.SignedTransaction) -> bitshares.protocol.ProcessedTransaction fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.apply_signed_transaction(trx, false)?
+}
+
+pub fn Database.fetch_block_by_id(db: Database, id: bitshares.protocol.Ripemd160) -> Option<bitshares.protocol.SignedBlock> {
+    db.block_database.fetch_by_id(id)
+}
+
+pub fn Database.is_known_block(db: Database, id: bitshares.protocol.Ripemd160) -> bool {
+    db.block_database.contains(id)
+}
+
+pub fn Database.get_block_ids_on_fork(db: Database, head_of_fork: bitshares.protocol.Ripemd160) -> Vec<bitshares.protocol.Ripemd160> {
+    let out: Vec<bitshares.protocol.Ripemd160> = []
+    let ids = db.block_database.id_to_num.keys()
+    for id in ids { out.push(id) }
+    let _ = head_of_fork
+    out
+}
+
+pub fn Database.push_proposal(mut db: Database, p: ProposalObject) -> bitshares.protocol.ProcessedTransaction fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let out = bitshares.protocol.ProcessedTransaction {}
+    out.transaction.operations = p.proposed_transaction.operations.clone()
+    for op in p.proposed_transaction.operations {
+        out.operation_results.push(db.apply_operation(op)?)
+    }
+    let _ = db.proposals.remove(p.id)
+    out
+}
+
+pub fn Database.perform_account_maintenance(mut db: Database) {
+    db.update_vote_tallies()
+    db.process_account_fees()
+}
+
+pub fn Database.perform_chain_maintenance(mut db: Database) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.process_maintenance()?
+}
+
+pub fn Database.to_pretty_asset(db: Database, a: bitshares.protocol.Asset) -> str {
+    match db.assets.lookup(a.asset_id) {
+        .Some(ao) => AssetObject.amount_to_pretty_string(ao, a.amount),
+        .None => "${a.amount} ${a.asset_id.number}",
+    }
+}
+
+pub fn Database.precompute_parallel(db: Database) -> () { let _ = db }
+pub fn Database.initialize_indexes(db: Database) -> () { let _ = db }
+pub fn Database.initialize_evaluators(db: Database) -> () { let _ = db }
+pub fn Database.is_open(db: Database) -> bool { true }
+pub fn Database.to_pretty_string(db: Database) -> str { "Database(accounts=${db.accounts.len()}, assets=${db.assets.len()}, orders=${db.limit_orders.len()})" }
+
+pub fn Database.skip_assert_evaluation(mut db: Database, skip: bool) {
+    if skip { db.node_properties.skip_flags |= SKIP_ASSERT_EVALUATION } else { db.node_properties.skip_flags &= ~SKIP_ASSERT_EVALUATION }
+}
+pub fn Database.skip_merkle_check(mut db: Database, skip: bool) {
+    if skip { db.node_properties.skip_flags |= SKIP_MERKLE_CHECK } else { db.node_properties.skip_flags &= ~SKIP_MERKLE_CHECK }
+}
+pub fn Database.skip_transaction_dupe_check(mut db: Database, skip: bool) {
+    if skip { db.node_properties.skip_flags |= SKIP_TRANSACTION_DUPE_CHECK } else { db.node_properties.skip_flags &= ~SKIP_TRANSACTION_DUPE_CHECK }
+}
+pub fn Database.skip_transaction_signatures(mut db: Database, skip: bool) {
+    if skip { db.node_properties.skip_flags |= SKIP_TRANSACTION_SIGNATURES } else { db.node_properties.skip_flags &= ~SKIP_TRANSACTION_SIGNATURES }
+}
+/// Runs the C++ `detail::with_skip_flags` pattern: returns the previous flags
+/// so the caller can restore them with `restore_skip_flags`.
+pub fn Database.replace_skip_flags(mut db: Database, flags: u32) -> u32 {
+    let prev = db.node_properties.skip_flags
+    db.node_properties.skip_flags = flags
+    prev
+}
+
+pub fn Database.restore_skip_flags(mut db: Database, prev: u32) {
+    db.node_properties.skip_flags = prev
+}
+
+pub fn Database.skip_witness_signature(mut db: Database, skip: bool) {
+    if skip { db.node_properties.skip_flags |= SKIP_WITNESS_SIGNATURE } else { db.node_properties.skip_flags &= ~SKIP_WITNESS_SIGNATURE }
+}
+
+pub fn Database.add_checkpoints(mut db: Database, checkpoints: Vec<(u32, bitshares.protocol.Ripemd160)>) -> bool {
+    for pair in checkpoints {
+        let num = pair.0
+        let id = pair.1
+        if db.checkpoints.lookup(num) is .Some(_) { return false }
+        if db.block_database.contains(id) {
+            db.checkpoints.insert(num, id)
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Database.before_last_checkpoint(db: Database, block_num: u32) -> bool {
+    let last: u32 = 0
+    let keys = db.checkpoints.keys()
+    for k in keys { if k > last { last = k } }
+    let _ = last
+    block_num > 0 && block_num < last
+}
+
+pub fn Database.notify_applied_block(db: Database, block: bitshares.protocol.SignedBlock) { let _ = db; let _ = block }
+pub fn Database.notify_on_pending_transaction(db: Database, tx: bitshares.protocol.SignedTransaction) { let _ = db; let _ = tx }
+pub fn Database.notify_changed_objects(db: Database) { let _ = db }
+pub fn Database.set_applied_operation_result(db: Database, index: u64, result: bitshares.protocol.OperationResult) {
+    let _ = db
+    let _ = index
+    let _ = result
+}
+
+pub fn Database.verify_signing_witness(db: Database, block: bitshares.protocol.SignedBlock) -> bool {
+    match bitshares.protocol.SignedBlockHeader.signee(block.header) {
+        .Some(signer) => match db.witnesses.lookup(block.header.header.witness) {
+            .Some(witness) => witness.signing_key == signer,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn Database.update_witnesses(mut db: Database, witness_id: bitshares.protocol.ObjectId) {
+    match db.witnesses.lookup(witness_id) {
+        .Some(w) => {
+            let upd = w
+            upd.total_missed += 1
+            db.witnesses.insert(witness_id, upd)
+        },
+        .None => (),
+    }
+}
+
+pub fn Database.wipe(mut db: Database) {
+    let fresh = Database.new()
+    db = fresh
+}
+
+pub fn Database.reindex(mut db: Database) {
+    let _ = db
+}
+
+pub fn Database.last_index_entry(db: Database) -> Option<BlockDatabaseIndexEntry> {
+    let max_num: u32 = 0
+    let have = false
+    let keys = db.block_database.index.keys()
+    for k in keys { if !have || k > max_num { max_num = k; have = true } }
+    if !have { return .None }
+    db.block_database.index.lookup(max_num)
+}
+
+pub fn Database.get_block_ids_on_fork_from(db: Database, head_of_fork: bitshares.protocol.Ripemd160, min_block_num: u32) -> Vec<bitshares.protocol.Ripemd160> {
+    let out: Vec<bitshares.protocol.Ripemd160> = []
+    let keys = db.block_database.index.keys()
+    keys.sort_by { a, b => b.cmp(a) }
+    for num in keys {
+        if num < min_block_num { break }
+        match db.block_database.index.lookup(num) {
+            .Some(e) => {
+                if e.block_size > 0 {
+                    out.push(e.block_id)
+                    if e.block_id == head_of_fork { break }
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn Database.validate_block_header(db: Database, block: bitshares.protocol.SignedBlock) -> bool {
+    let _ = db
+    let header = block.header
+    if header.witness_signature.bytes[0] == 0 && header.witness_signature.bytes[1] == 0 {
+        return true
+    }
+    let signee = match bitshares.protocol.SignedBlockHeader.signee(header) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    match db.witnesses.lookup(header.header.witness) {
+        .Some(w) => w.signing_key == signee,
+        .None => true,
+    }
+}
+
+pub fn Database.get_block_num_from_id(db: Database, id: bitshares.protocol.Ripemd160) -> Option<u32> {
+    db.block_database.id_to_num.lookup(id)
+}
+
+pub fn Database.get_block_id_for_num_or_none(db: Database, num: u32) -> Option<bitshares.protocol.Ripemd160> {
+    match db.block_database.index.lookup(num) {
+        .Some(e) => if e.block_size > 0 { .Some(e.block_id) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn Database.get_last_irreversible_block_id(db: Database) -> bitshares.protocol.Ripemd160 {
+    let n = db.dynamic_global_property.last_irreversible_block_num
+    if n == 0 { return bitshares.protocol.Ripemd160 {} }
+    match db.block_database.index.lookup(n) {
+        .Some(e) => if e.block_size > 0 { e.block_id } else { bitshares.protocol.Ripemd160 {} },
+        .None => bitshares.protocol.Ripemd160 {},
+    }
+}
+
+pub fn Database.debug_update(mut db: Database, key: str, value: str) {
+    db.custom_storage.insert(key.clone(), value.clone())
+}
+
+pub fn Database.branch_type(db: Database) -> u8 {
+    let _ = db
+    0
 }

@@ -6,6 +6,7 @@ pub struct Transaction {
     pub ref_block_prefix: u32 = 0
     pub expiration: TimePointSec = TimePointSec {}
     pub operations: Vec<Operation> = []
+    pub extensions: Vec<u8> = []
 }
 
 /// Stable byte fingerprint of an operation used for transaction digests.
@@ -131,7 +132,9 @@ pub fn Transaction.set_expiration(mut t: Transaction, expiration_time: TimePoint
 }
 
 pub fn Transaction.set_reference_block(mut t: Transaction, reference_block: Ripemd160) {
-    t.ref_block_num = (reference_block.bytes[0].to_u16()) | (reference_block.bytes[1].to_u16() << 8)
+    // Matches C++: ref_block_num = static_cast<uint16_t>(endian_reverse(hash[0])),
+    // ref_block_prefix = hash[1] read as little-endian uint32.
+    t.ref_block_num = (reference_block.bytes[2].to_u16() << 8) | reference_block.bytes[3].to_u16()
     t.ref_block_prefix = reference_block.bytes[4].to_u32()
         | (reference_block.bytes[5].to_u32() << 8)
         | (reference_block.bytes[6].to_u32() << 16)
@@ -174,24 +177,11 @@ pub struct SignedTransaction {
     pub signatures: Vec<Signature> = []
 }
 
-pub fn SignedTransaction.sign(mut s: SignedTransaction, key: PrivateKey, chain_id: Sha256) -> Signature {
+pub fn SignedTransaction.sign(mut s: SignedTransaction, key: PrivateKey, chain_id: Sha256) -> Signature fails { AssertionFailed } {
     let h = Transaction.sig_digest(s.transaction, chain_id)
-    let real = secp256k1_sign_digest(key.bytes, h.bytes)
-    let sig = match real {
+    let sig = match secp256k1_sign_digest(key.bytes, h.bytes) {
         .Some(sig) => sig,
-        .None => {
-            // Invalid/empty key: retain a deterministic fallback signature for callers that
-            // construct placeholder transactions without a real private key.
-            let out: Vec<u8> = []
-            for b in key.bytes { out.push(b) }
-            for b in h.bytes { out.push(b) }
-            let digest = std.hash.blake3(out.view_of())
-            let fallback = Signature { bytes: [0; 65] }
-            for i in 0..32 { fallback.bytes[i] = digest[i] }
-            for i in 0..32 { fallback.bytes[32 + i] = digest[i] }
-            fallback.bytes[0] = 31
-            fallback
-        },
+        .None => fail AssertionFailed.new(ERR_INVALID_OPERATION, "private key cannot sign transaction"),
     }
     s.signatures.push(sig)
     sig

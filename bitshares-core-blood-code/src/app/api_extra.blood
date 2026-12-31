@@ -2,21 +2,43 @@
 namespace bitshares.app
 
 pub fn HistoryApi.get_account_history_by_time(api: HistoryApi, account_name_or_id: str, limit: Option<u32>, start: Option<bitshares.protocol.TimePointSec>) -> Vec<bitshares.chain.OperationHistoryObject> {
-    let _ = start
-    api.get_account_history(account_name_or_id, bitshares.protocol.ObjectId { number: 0 }, limit ?? 100, bitshares.protocol.ObjectId { number: 0 })
+    let all = api.get_account_history(account_name_or_id, bitshares.protocol.ObjectId { number: 0 }, limit ?? 100, bitshares.protocol.ObjectId { number: 0 })
+    match start {
+        .Some(t) => {
+            let out: Vec<bitshares.chain.OperationHistoryObject> = []
+            for oh in all {
+                if oh.block_time.sec_since_epoch <= t.sec_since_epoch { out.push(oh.clone()) }
+            }
+            out
+        },
+        .None => all,
+    }
 }
 
 pub fn HistoryApi.get_account_history_operations(api: HistoryApi, account_name_or_id: str, operation_type: i64, start: bitshares.protocol.ObjectId, stop: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.OperationHistoryObject> {
     let all = api.get_account_history(account_name_or_id, bitshares.protocol.ObjectId { number: 0 }, limit, bitshares.protocol.ObjectId { number: 0 })
     let out: Vec<bitshares.chain.OperationHistoryObject> = []
     for oh in all {
-        if operation_type >= 0 && oh.op.tag() == operation_type.to_u8() { out.push(oh.clone()) }
+        if operation_type >= 0 && oh.op.tag() != operation_type.to_u8() { continue }
+        if !start.is_null() && oh.id.number > start.number { continue }
+        if !stop.is_null() && oh.id.number < stop.number { continue }
+        out.push(oh.clone())
+        if out.len() >= limit.to_u64() { break }
     }
     out
 }
 
 pub fn HistoryApi.get_relative_account_history(api: HistoryApi, account_name_or_id: str, stop: u64, limit: u32, start: u64) -> Vec<bitshares.chain.OperationHistoryObject> {
-    api.get_account_history(account_name_or_id, bitshares.protocol.ObjectId { number: 0 }, limit, bitshares.protocol.ObjectId { number: 0 })
+    let all = api.get_account_history(account_name_or_id, bitshares.protocol.ObjectId { number: 0 }, limit, bitshares.protocol.ObjectId { number: 0 })
+    if stop == 0 && start == 0 { return all }
+    let out: Vec<bitshares.chain.OperationHistoryObject> = []
+    for oh in all {
+        if stop > 0 && oh.id.number > stop { continue }
+        if start > 0 && oh.id.number < start { continue }
+        out.push(oh.clone())
+        if out.len() >= limit.to_u64() { break }
+    }
+    out
 }
 
 pub fn HistoryApi.get_block_operation_history(api: HistoryApi, block_num: u32, trx_in_block: Option<u16>) -> Vec<bitshares.chain.OperationHistoryObject> {
@@ -74,21 +96,76 @@ pub fn HistoryApi.get_liquidity_pool_history(api: HistoryApi, pool_id: bitshares
 
 pub fn NetworkNodeApi.add_node(mut api: NetworkNodeApi, address: str) -> () { api.node.add_node(address) }
 pub fn NetworkNodeApi.remove_node(mut api: NetworkNodeApi, address: str) -> () { api.node.remove_node(address) }
-pub fn NetworkNodeApi.start_sync(mut api: NetworkNodeApi) -> () { let _ = api }
+pub fn NetworkNodeApi.start_sync(mut api: NetworkNodeApi) -> () {
+    let addrs = api.node.connections.keys()
+    for a in addrs {
+        let c = api.node.connections.lookup(a) ?? bitshares.net.PeerConnection {}
+        if c.connected { let _ = api.node.request_sync_from_peer(a) }
+    }
+    for seed in api.node.seed_nodes.clone() { let _ = api.node.connect_to_peer(seed) }
+}
+
+pub fn NetworkNodeApi.get_connected_peer_count(api: NetworkNodeApi) -> u32 {
+    api.node.get_info().connection_count
+}
 
 pub fn DatabaseApi.get_block_header_batch(api: DatabaseApi, block_nums: Vec<u32>, with_witness_signatures: Option<bool>) -> Map<u32, Option<MaybeSignedBlockHeader>> {
     let out: Map<u32, Option<MaybeSignedBlockHeader>> = Map.new()
+    let with_sig = with_witness_signatures ?? false
     for n in block_nums {
-        out.insert(n, api.get_block_header(n))
+        let h = api.get_block_header(n)
+        match h {
+            .Some(hdr) => {
+                let copy = hdr.clone()
+                if !with_sig { copy.witness_signature = .None }
+                out.insert(n, .Some(copy))
+            },
+            .None => out.insert(n, .None),
+        }
     }
-    let _ = with_witness_signatures
     out
 }
 
 pub fn DatabaseApi.get_recent_transaction_by_id(api: DatabaseApi, txid: bitshares.protocol.Ripemd160) -> Option<bitshares.protocol.SignedTransaction> {
-    let _ = api
-    let _ = txid
+    let ids = api.db.transaction_history.keys()
+    for id in ids {
+        let th = api.db.transaction_history.lookup(id) ?? bitshares.chain.TransactionHistoryObject {}
+        if th.trx_id == txid { return .Some(th.trx.clone()) }
+    }
+    for ptx in api.db.pending_transactions {
+        if bitshares.protocol.Transaction.id(ptx.transaction) == txid {
+            return .Some(bitshares.protocol.SignedTransaction { transaction: ptx.transaction.clone(), signatures: ptx.signatures.clone() })
+        }
+    }
     .None
+}
+
+pub fn DatabaseApi.get_required_fees(api: DatabaseApi, ops: Vec<bitshares.protocol.Operation>, asset_id_or_symbol: str) -> Vec<bitshares.protocol.Asset> fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let schedule = api.db.global_property.parameters.current_fees.clone()
+    let aid = api.get_asset_id_from_string(asset_id_or_symbol)
+    let asset = match api.db.assets.lookup(aid) {
+        .Some(a) => a,
+        .None => fail bitshares.chain.ChainError.new(bitshares.chain.DATABASE_QUERY_EXCEPTION, "asset not found"),
+    }
+    let rate = if asset.id == bitshares.protocol.asset_id(0) {
+        bitshares.protocol.Price.unit_price(bitshares.protocol.asset_id(0))
+    } else { asset.options.core_exchange_rate.clone() }
+    let out: Vec<bitshares.protocol.Asset> = []
+    for op0 in ops {
+        let op = op0.clone()
+        if op is .ProposalCreate(p) {
+            let nested = p.proposed_ops.clone()
+            let inner_fees: Vec<bitshares.protocol.Asset> = []
+            for sub in nested {
+                let f = bitshares.protocol.FeeSchedule.calculate_fee_asset_for_operation(schedule, sub, rate)?
+                inner_fees.push(f)
+            }
+            let _ = inner_fees
+        }
+        let fee = bitshares.protocol.FeeSchedule.calculate_fee_asset_for_operation(schedule, op, rate)?
+        out.push(fee)
+    }
+    out
 }
 
 pub fn DatabaseApi.get_objects_by_ids(api: DatabaseApi, ids: Vec<bitshares.protocol.ObjectId>) -> Vec<bool> {

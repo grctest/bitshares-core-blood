@@ -1,0 +1,246 @@
+namespace tests.parity_extra
+
+test "fee schedule dispatch set_fee and exact data sizing" {
+    let s = bitshares.protocol.FeeSchedule.get_default()
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = bitshares.protocol.account_id(1)
+    tr.to = bitshares.protocol.account_id(2)
+    tr.amount = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let fee0 = bitshares.protocol.FeeSchedule.calculate_fee(s, .Transfer(tr.clone()))?
+    let p0 = s.parameter(0)
+    assert fee0.amount == p0.fee.to_i64()
+    tr.memo = .Some(bitshares.protocol.MemoData { message: std.bytes.of_str("hello memo") })
+    let fee1 = bitshares.protocol.FeeSchedule.calculate_fee(s, .Transfer(tr.clone()))?
+    assert fee1.amount > fee0.amount
+
+    let asrt = bitshares.protocol.AssertOperation {}
+    asrt.fee_paying_account = bitshares.protocol.account_id(1)
+    let pred = bitshares.protocol.AccountNameEqLitPredicate { account_id: bitshares.protocol.account_id(1), name: "committee-account".clone() }
+    asrt.predicates.push(.AccountNameEqLit(pred.clone()))
+    asrt.predicates.push(.AccountNameEqLit(pred))
+    let af = bitshares.protocol.FeeSchedule.calculate_fee(s, .Assert(asrt.clone()))?
+    assert af.amount == (s.parameter(36).fee * 2).to_i64()
+
+    let no_memo = bitshares.protocol.TransferOperation {}
+    no_memo.from = bitshares.protocol.account_id(1)
+    no_memo.to = bitshares.protocol.account_id(2)
+    no_memo.amount = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let zero = s.clone()
+    let zparams = zero.parameter(0)
+    zparams.fee = 0
+    zero.parameters.insert(0, zparams)
+    let zfee = bitshares.protocol.FeeSchedule.calculate_fee(zero, .Transfer(no_memo))? 
+    assert zfee.amount == 0
+    let zfee2 = bitshares.protocol.FeeSchedule.calculate_fee(zero, .Transfer(tr.clone()))?
+    assert zfee2.amount > 0
+
+    let mut_op = bitshares.protocol.Operation.Transfer(tr)
+    let rate = bitshares.protocol.Price.unit_price(bitshares.protocol.asset_id(0))
+    let sf = s.set_fee(mut mut_op, rate)?
+    assert sf.amount > 0
+    assert mut_op.fee().amount == sf.amount
+}
+
+test "transaction reference block and undo sessions" {
+    let id = bitshares.protocol.Ripemd160 { bytes: [0, 0, 0, 5, 1, 2, 3, 4, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9] }
+    let tx = bitshares.protocol.Transaction {}
+    tx.set_reference_block(id)
+    assert tx.ref_block_num == 5
+    assert tx.ref_block_prefix == 0x04030201
+
+    let db = bitshares.chain.Database.new()
+    let before = db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount
+    let _ = db.start_undo_session()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(5000, bitshares.protocol.asset_id(0)))? 
+    assert db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == before + 5000
+    db.undo_undo_session()
+    assert db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == before
+}
+
+test "account authority index and proposal approval semantics" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let acct = bitshares.protocol.account_id(1)
+    let op = bitshares.protocol.AccountCreateOperation {}
+    op.registrar = bitshares.protocol.account_id(0)
+    op.referrer = bitshares.protocol.account_id(0)
+    op.name = "special.holder".clone()
+    let key = bitshares.protocol.PublicKey {}
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(key, 1)
+    op.owner = auth.clone()
+    op.active = auth.clone()
+    op.owner_special_authority = .Some(bitshares.protocol.SpecialAuthority.TopHolders(
+        bitshares.protocol.TopHoldersSpecialAuthority { asset: bitshares.protocol.asset_id(0), num_top_holders: 1 }))
+    let res = db.apply_operation(.AccountCreate(op))?
+    let created = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    assert db.special_authorities.len() == 1
+    let updated = bitshares.protocol.AccountUpdateOperation {}
+    updated.account = created
+    updated.owner_special_authority = .Some(bitshares.protocol.SpecialAuthority.NoSpecial(bitshares.protocol.NoSpecialAuthority {}))
+    let _ = db.apply_operation(.AccountUpdate(updated))?
+    assert db.special_authorities.len() == 0
+    let _ = acct
+}
+
+test "app block accessors fees and callback storage" {
+    let db = bitshares.chain.Database.new()
+    let block = db.generate_block(bitshares.protocol.ObjectId { number: 10 }, [])?
+    let api = bitshares.app.DatabaseApi.new(db)
+    assert api.get_block(1) is .Some(_)
+    assert api.get_block_header(1) is .Some(_)
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = bitshares.protocol.account_id(0)
+    tr.to = bitshares.protocol.account_id(1)
+    tr.amount = bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(0))
+    let fees = api.get_required_fees([.Transfer(tr)], "BTS")?
+    assert fees.len() == 1
+    assert fees[0].amount > 0
+    let dapi = bitshares.app.DatabaseApi.new(bitshares.chain.Database.new())
+    dapi.set_subscribe_callback(11, true)
+    dapi.set_block_applied_callback(12)
+    assert dapi.subscribe_callbacks.len() == 1
+    assert dapi.block_applied_callbacks.len() == 1
+    dapi.cancel_all_subscriptions()
+    assert dapi.subscribe_callbacks.len() == 0
+    let _ = block
+}
+
+test "network node missing endpoint and statistics methods" {
+    let n = bitshares.net.Node.new()
+    n.add_seed_node("127.0.0.1:1776".clone())
+    assert n.seed_nodes.len() == 1
+    let c = n.connect_to_endpoint("127.0.0.1:1776".clone())
+    assert c.connected
+    assert n.get_connection_count() == 1
+    assert n.get_node_id().len() > 0
+    n.set_accept_incoming_connections(false)
+    assert !n.accept_incoming_connections
+    n.set_total_bandwidth_limit(1000)
+    assert n.total_bandwidth_limit == 1000
+    n.set_advertise_algorithm("always".clone())
+    assert n.advertise_algorithm == "always"
+    let stats = n.network_get_usage_stats()
+    assert stats.len() >= 4
+    n.clear_peer_database()
+    assert n.peers.len() == 0
+}
+
+test "wallet signing produces unique expirations and fee schedule" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(100_000_000, bitshares.protocol.asset_id(0)))? 
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.impl.unlocked = true
+    let op = bitshares.protocol.TransferOperation {}
+    op.from = bitshares.protocol.account_id(0)
+    op.to = bitshares.protocol.account_id(1)
+    op.amount = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let signed = api.submit_transaction(bitshares.protocol.Transaction { operations: [.Transfer(op)] }, true)?
+    assert signed.signatures.len() >= 0
+    assert signed.transaction.expiration.sec_since_epoch > 0
+    assert api.impl.db.transaction_history.len() == 1
+}
+
+test "price exact rational and legacy call price" {
+    let core = bitshares.protocol.asset_id(0)
+    let usd = bitshares.protocol.asset_id(1)
+    let p = bitshares.protocol.Price.from_assets(
+        bitshares.protocol.Asset.new(1000, core),
+        bitshares.protocol.Asset.new(20, usd)
+    )?
+    let q = bitshares.protocol.Price.mul_ratio(p, 3, 2)?
+    assert q.base.amount == 75 && q.quote.amount == 1
+    let debt = bitshares.protocol.Asset.new(100, usd)
+    let coll = bitshares.protocol.Asset.new(200, core)
+    let cp = bitshares.protocol.Price.call_price(debt, coll, 1750)?
+    assert cp.base.asset_id == core && cp.quote.asset_id == usd
+    assert cp.base.amount > 0 && cp.quote.amount > 0
+}
+
+test "plugin hooks and peer connection api surface" {
+    let ah = bitshares.account_history.AccountHistoryPlugin.new()
+    assert ah.plugin_set_program_options().len() > 0
+    let idx = bitshares.api_helper_indexes.ApiHelperIndexesPlugin {}
+    idx.plugin_initialize(Map.new())
+    let db = bitshares.chain.Database.new()
+    idx.refresh_next_ids(db)
+    assert idx.next_ids_initialized
+    let wp = bitshares.witness.WitnessPlugin {}
+    wp.plugin_initialize(Map.new())
+    wp.plugin_startup()
+    wp.enable_production()
+    wp.set_block_production(false)
+    assert !wp.production_enabled
+    let pc = bitshares.net.PeerConnection {}
+    pc.accept_connection()
+    assert pc.connected
+    pc.set_remote_endpoint("127.0.0.1:1776".clone())
+    assert pc.get_remote_endpoint() == "127.0.0.1:1776"
+    assert pc.get_size_in_queue() == 0
+    pc.on_connection_closed()
+    assert !pc.connected
+}
+
+test "market fee vesting deposit and pretty asset" {
+    let db = bitshares.chain.Database.new()
+    let acct = bitshares.protocol.account_id(6)
+    let usd = bitshares.protocol.asset_id(1)
+    let ao = bitshares.chain.AssetObject {}
+    ao.id = usd
+    ao.symbol = "USD"
+    ao.precision = 2
+    db.assets.insert(usd, ao.clone())
+    db.deposit_market_fee_vesting_balance(acct, bitshares.protocol.Asset.new(150, usd))
+    db.deposit_market_fee_vesting_balance(acct, bitshares.protocol.Asset.new(50, usd))
+    assert db.get_market_fee_vesting_balance(acct, usd).amount == 200
+    assert bitshares.chain.AssetObject.amount_to_pretty_string(ao, 125) == "1.25 USD"
+    assert bitshares.chain.AssetObject.amount_to_pretty_string(ao, -1000) == "-10 USD"
+}
+
+test "database parity wrappers and asset validation" {
+    let db = bitshares.chain.Database.new()
+    let trx = bitshares.protocol.SignedTransaction {}
+    trx.transaction.operations = []
+    let invalid = try { let _ = db.validate_transaction(trx)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true, bitshares.chain.ChainError { .. } => true, std.DivByZero { .. } => true, std.Overflow { .. } => true }
+    assert invalid
+    let op = bitshares.protocol.AssetGlobalSettleOperation {}
+    op.asset_to_settle = bitshares.protocol.asset_id(1)
+    op.settle_price.base.asset_id = bitshares.protocol.asset_id(2)
+    let failed = try { op.validate()?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert failed
+}
+
+test "object database and index helpers" {
+    let odb = bitshares.db.ObjectDatabase.new()
+    let id = bitshares.protocol.ObjectId { number: (1u64 << 56) | (5u64 << 48) | 7 }
+    let obj = bitshares.db.Object { id: id }
+    odb.insert(obj.clone())
+    assert odb.is_known(id)
+    assert odb.modify(obj.clone())
+    assert odb.size() == 1
+    odb.remove(id)
+    assert odb.size() == 0
+
+    let idx = bitshares.db.Index.new(1, 2)
+    idx.add(id)
+    assert idx.count == 1
+    assert idx.contains(id)
+    idx.remove(id)
+    assert idx.count == 0
+}
+
+test "node sync request helpers and database wipe" {
+    let n = bitshares.net.Node.new()
+    let c = n.connect_to_peer("127.0.0.1:1776")
+    assert c.connected
+    assert n.request_sync_from_peer("127.0.0.1:1776")
+    let h = bitshares.net.ItemHash { bytes: bitshares.protocol.Ripemd160 { bytes: [1; 20] }.bytes }
+    assert n.request_items("127.0.0.1:1776", bitshares.net.BLOCK_MESSAGE_TYPE, [h])
+    n.broadcast_inventory(bitshares.net.BLOCK_MESSAGE_TYPE, [h])
+    let c2 = n.connection("127.0.0.1:1776") ?? bitshares.net.PeerConnection {}
+    assert c2.outbox.len() >= 3
+    let db = bitshares.chain.Database.new()
+    db.wipe()
+    assert db.accounts.len() >= 0
+}

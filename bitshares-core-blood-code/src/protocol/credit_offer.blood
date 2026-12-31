@@ -34,8 +34,14 @@ pub fn CreditOfferCreateOperation.validate(op: CreditOfferCreateOperation) -> ()
         }
     }
 }
+fn credit_offer_create_packed_size(op: CreditOfferCreateOperation) -> u64 {
+    let w = Writer.new()
+    w.write_credit_offer_create_operation(op)
+    w.finish().len()
+}
+
 pub fn CreditOfferCreateOperation.calculate_fee(op: CreditOfferCreateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    fee + calculate_data_fee(128 + op.acceptable_collateral.len() * 48 + op.acceptable_borrowers.len() * 16, price_per_kbyte.to_u64())
+    fee + calculate_data_fee(credit_offer_create_packed_size(op), price_per_kbyte.to_u64())
 }
 
 pub struct CreditOfferDeleteOperation {
@@ -64,13 +70,40 @@ pub struct CreditOfferUpdateOperation {
 pub fn CreditOfferUpdateOperation.fee_payer(op: CreditOfferUpdateOperation) -> ObjectId { op.owner_account }
 pub fn CreditOfferUpdateOperation.validate(op: CreditOfferUpdateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
-    if op.fee_rate is .Some(r) && r > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "fee rate too high") }
-    if op.max_duration_seconds is .Some(d) && d > GRAPHENE_MAX_CREDIT_OFFER_SECS.to_u32() {
-        fail AssertionFailed.new(ERR_VALIDATION, "duration too long")
+    let updating = false
+    if op.delta_amount is .Some(a) {
+        updating = true
+        if a.amount == 0 { fail AssertionFailed.new(ERR_VALIDATION, "delta amount must not be zero") }
     }
+    if op.fee_rate is .Some(r) {
+        updating = true
+        if r > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "fee rate too high") }
+    }
+    if op.max_duration_seconds is .Some(d) {
+        updating = true
+        if d > GRAPHENE_MAX_CREDIT_OFFER_SECS.to_u32() { fail AssertionFailed.new(ERR_VALIDATION, "duration too long") }
+    }
+    if op.min_deal_amount is .Some(m) {
+        updating = true
+        if m < 0 || m > GRAPHENE_MAX_SHARE_SUPPLY { fail AssertionFailed.new(ERR_VALIDATION, "invalid minimum deal amount") }
+    }
+    if op.enabled is .Some(_) { updating = true }
+    if op.auto_disable_time is .Some(_) { updating = true }
+    if op.acceptable_collateral is .Some(list) {
+        updating = true
+        for c in list { Price.validate(c.1, false)? }
+    }
+    if op.acceptable_borrowers is .Some(_) { updating = true }
+    if !updating { fail AssertionFailed.new(ERR_VALIDATION, "should update something") }
 }
+fn credit_offer_update_packed_size(op: CreditOfferUpdateOperation) -> u64 {
+    let w = Writer.new()
+    w.write_credit_offer_update_operation(op)
+    w.finish().len()
+}
+
 pub fn CreditOfferUpdateOperation.calculate_fee(op: CreditOfferUpdateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    fee + calculate_data_fee(128, price_per_kbyte.to_u64())
+    fee + calculate_data_fee(credit_offer_update_packed_size(op), price_per_kbyte.to_u64())
 }
 
 pub struct CreditOfferAcceptOperation {

@@ -51,6 +51,9 @@ pub fn apply_transfer_to_blind(mut db: Database, op: bitshares.protocol.Transfer
     bitshares.protocol.TransferToBlindOperation.validate(op)?
     let _from = db.require_account(op.from)?
     let _asset = db.require_asset(op.amount.asset_id)?
+    if !_asset.allow_confidential() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset does not allow confidential transfers") }
+    if _asset.is_transfer_restricted() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset is transfer restricted") }
+    if (_asset.options.flags & bitshares.protocol.ASSET_FLAG_WHITE_LIST) != 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset requires whitelist") }
     if db.get_balance(op.from, op.amount.asset_id).amount < op.amount.amount {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for transfer_to_blind")
     }
@@ -93,6 +96,11 @@ pub fn apply_blind_transfer(mut db: Database, op: bitshares.protocol.BlindTransf
         bbo.owner = output.owner.clone()
         db.blinded_balances.insert(bbo.id, bbo)
     }
+    let fee_asset = db.require_asset(op.fee.asset_id)?
+    let fee_dyn = db.require_dynamic(op.fee.asset_id)?
+    if fee_dyn.confidential_supply < op.fee.amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient confidential supply") }
+    fee_dyn.confidential_supply -= op.fee.amount
+    db.asset_dynamic.insert(fee_asset.dynamic_asset_data_id, fee_dyn)
     bitshares.protocol.OperationResult.VoidResult
 }
 
@@ -113,8 +121,9 @@ pub fn apply_transfer_from_blind(mut db: Database, op: bitshares.protocol.Transf
     let _to = db.require_account(op.to)?
     let asset = db.require_asset(op.amount.asset_id)?
     let dyn = db.require_dynamic(op.amount.asset_id)?
-    if dyn.confidential_supply < op.amount.amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient confidential supply") }
-    dyn.confidential_supply -= op.amount.amount
+    let total_out = op.amount.amount + op.fee.amount
+    if dyn.confidential_supply < total_out { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient confidential supply") }
+    dyn.confidential_supply -= total_out
     db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
     db.adjust_balance(op.to, op.amount)?
     bitshares.protocol.OperationResult.VoidResult

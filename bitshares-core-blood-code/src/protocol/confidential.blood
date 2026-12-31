@@ -84,3 +84,64 @@ pub fn BlindTransferOperation.validate(op: BlindTransferOperation) -> () fails {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.inputs.len() == 0 || op.outputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "inputs and outputs required") }
 }
+
+/// C++ `stealth_confirmation::operator string()`: base58 of the packed struct.
+pub fn StealthConfirmation.to_base58_string(c: StealthConfirmation) -> str {
+    let w = Writer.new()
+    w.write_stealth_confirmation(c)
+    base58_encode(w.finish().view_of())
+}
+
+/// C++ `stealth_confirmation(const std::string& base58)`.
+pub fn StealthConfirmation.from_base58_string(s: str) -> StealthConfirmation fails { AssertionFailed, std.Malformed } {
+    let bytes = base58_decode(s)?
+    let r = Reader.new(bytes.view_of())
+    r.read_stealth_confirmation()?
+}
+
+pub fn StealthConfirmation.validate(c: StealthConfirmation) -> () fails { AssertionFailed } {
+    let null_key = PublicKey {}
+    if c.one_time_key == null_key {
+        fail AssertionFailed.new(ERR_VALIDATION, "stealth confirmation requires a one-time key")
+    }
+    match c.to {
+        .Some(k) => {
+            if k == null_key { fail AssertionFailed.new(ERR_VALIDATION, "invalid to key") }
+        },
+        .None => (),
+    }
+}
+
+pub fn StealthConfirmationMemoData.validate(m: StealthConfirmationMemoData) -> () fails { AssertionFailed } {
+    let null_key = PublicKey {}
+    if m.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "stealth memo amount must be positive") }
+    match m.from {
+        .Some(k) => {
+            if k == null_key { fail AssertionFailed.new(ERR_VALIDATION, "invalid from key") }
+        },
+        .None => (),
+    }
+}
+
+test "stealth confirmation base58 round trip" {
+    let c = StealthConfirmation {}
+    let key = PublicKey {}
+    key.bytes[0] = 2
+    key.bytes[32] = 1
+    c.one_time_key = key
+    c.to = .Some(key)
+    c.encrypted_memo = [1u8, 2, 3, 4]
+    c.validate()?
+    let s = c.to_base58_string()
+    assert s.len() > 0
+    let back = StealthConfirmation.from_base58_string(s)?
+    assert back.one_time_key == key
+    assert back.encrypted_memo.len() == 4
+    let bad = try { StealthConfirmation.from_base58_string("not valid base58!!")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        AssertionFailed { .. } => true,
+    }
+    assert bad
+}

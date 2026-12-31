@@ -144,6 +144,12 @@ pub struct AssetCreateOperation {
 
 pub fn AssetCreateOperation.fee_payer(op: AssetCreateOperation) -> ObjectId { op.issuer }
 
+fn asset_create_packed_size(op: AssetCreateOperation) -> u64 {
+    let w = Writer.new()
+    w.write_asset_create_operation(op)
+    w.finish().len()
+}
+
 pub fn AssetCreateOperation.calculate_fee(op: AssetCreateOperation, symbol3: u64, symbol4: u64, long_symbol: u64, price_per_kbyte: u32, sub_asset_creation_fee: Option<u64>) -> u64 {
     let core_fee_required = long_symbol
     let has_dot = false
@@ -155,7 +161,7 @@ pub fn AssetCreateOperation.calculate_fee(op: AssetCreateOperation, symbol3: u64
     } else if op.symbol.len() == 4 {
         core_fee_required = symbol4
     }
-    core_fee_required + calculate_data_fee(256 + op.common_options.description.len(), price_per_kbyte.to_u64())
+    core_fee_required + calculate_data_fee(asset_create_packed_size(op), price_per_kbyte.to_u64())
 }
 
 pub fn AssetCreateOperation.validate(op: AssetCreateOperation) -> () fails { AssertionFailed, std.DivByZero, std.Overflow } {
@@ -175,7 +181,12 @@ pub fn AssetCreateOperation.validate(op: AssetCreateOperation) -> () fails { Ass
             fail AssertionFailed.new(ERR_VALIDATION, "prediction market cannot disable bsrm update")
         }
     }
-    if op.bitasset_opts is .Some(bo) { BitassetOptions.validate(bo)? }
+    if op.bitasset_opts is .Some(bo) {
+        if op.is_prediction_market && bo.extensions.black_swan_response_method is .Some(_) {
+            fail AssertionFailed.new(ERR_VALIDATION, "prediction market cannot set BSRM")
+        }
+        BitassetOptions.validate(bo)?
+    }
     if op.precision > 12 { fail AssertionFailed.new(ERR_VALIDATION, "precision must be <= 12") }
     let dummy = Price.mul_asset(op.common_options.core_exchange_rate, Asset.new(1, asset_id(0)))?
     if dummy.asset_id != asset_id(1) { fail AssertionFailed.new(ERR_VALIDATION, "core_exchange_rate must convert to asset 1") }
@@ -188,6 +199,11 @@ pub struct AssetGlobalSettleOperation {
     pub settle_price: Price = Price {}
 }
 pub fn AssetGlobalSettleOperation.fee_payer(op: AssetGlobalSettleOperation) -> ObjectId { op.issuer }
+pub fn AssetGlobalSettleOperation.validate(op: AssetGlobalSettleOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.asset_to_settle == op.settle_price.base.asset_id { return }
+    fail AssertionFailed.new(ERR_VALIDATION, "asset_to_settle must match settle_price base")
+}
 
 pub struct AssetSettleOperation {
     pub fee: Asset = Asset {}
@@ -231,8 +247,14 @@ pub struct AssetUpdateOperation {
     pub skip_core_exchange_rate: Option<bool> = .None
 }
 pub fn AssetUpdateOperation.fee_payer(op: AssetUpdateOperation) -> ObjectId { op.issuer }
+fn asset_update_packed_size(op: AssetUpdateOperation) -> u64 {
+    let w = Writer.new()
+    w.write_asset_update_operation(op)
+    w.finish().len()
+}
+
 pub fn AssetUpdateOperation.calculate_fee(op: AssetUpdateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    fee + calculate_data_fee(256 + op.new_options.description.len(), price_per_kbyte.to_u64())
+    fee + calculate_data_fee(asset_update_packed_size(op), price_per_kbyte.to_u64())
 }
 pub fn AssetUpdateOperation.validate(op: AssetUpdateOperation) -> () fails { AssertionFailed, std.DivByZero, std.Overflow } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
@@ -251,6 +273,10 @@ pub struct AssetUpdateBitassetOperation {
     pub new_options: BitassetOptions = BitassetOptions {}
 }
 pub fn AssetUpdateBitassetOperation.fee_payer(op: AssetUpdateBitassetOperation) -> ObjectId { op.issuer }
+pub fn AssetUpdateBitassetOperation.validate(op: AssetUpdateBitassetOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    BitassetOptions.validate(op.new_options)?
+}
 
 pub struct AssetUpdateFeedProducersOperation {
     pub fee: Asset = Asset {}
@@ -292,9 +318,17 @@ pub struct AssetIssueOperation {
     pub memo: Option<MemoData> = .None
 }
 pub fn AssetIssueOperation.fee_payer(op: AssetIssueOperation) -> ObjectId { op.issuer }
+fn asset_issue_memo_packed_size(memo: Option<MemoData>) -> u64 {
+    let w = Writer.new()
+    match memo {
+        .Some(m) => { w.write_bool(true); w.write_memo_data(m) },
+        .None => w.write_bool(false),
+    }
+    w.finish().len()
+}
+
 pub fn AssetIssueOperation.calculate_fee(op: AssetIssueOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    let memo_len: u64 = match op.memo { .Some(m) => m.message.len(), .None => 0 }
-    fee + calculate_data_fee(memo_len, price_per_kbyte.to_u64())
+    fee + calculate_data_fee(asset_issue_memo_packed_size(op.memo), price_per_kbyte.to_u64())
 }
 pub fn AssetIssueOperation.validate(op: AssetIssueOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
@@ -341,7 +375,7 @@ pub struct AssetUpdateIssuerOperation {
 pub fn AssetUpdateIssuerOperation.fee_payer(op: AssetUpdateIssuerOperation) -> ObjectId { op.issuer }
 pub fn AssetUpdateIssuerOperation.validate(op: AssetUpdateIssuerOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
-    if op.issuer == op.new_issuer { fail AssertionFailed.new(ERR_VALIDATION, "issuer unchanged") }
+    if op.issuer == op.new_issuer { fail AssertionFailed.new(ERR_VALIDATION, "issuer must change") }
 }
 
 pub struct AssetClaimPoolOperation {

@@ -279,7 +279,7 @@ test "transaction signing digest and serialization" {
     st.transaction = t
     let sk = bitshares.protocol.PrivateKey {}
     sk.bytes[31] = 1
-    let sig = st.sign(sk, chain)
+    let sig = st.sign(sk, chain)?
     assert sig.bytes[0] >= 31 && sig.bytes[0] <= 34
     let sb = bitshares.protocol.pack_signed_transaction_bytes(st)
     let st2 = bitshares.protocol.unpack_signed_transaction_bytes(sb)?

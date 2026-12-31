@@ -1,0 +1,128 @@
+// Ported from graphene/chain/db_block.cpp: push_block, _push_block, pop_block
+// and the fork-database driven reorg logic.
+namespace bitshares.chain
+
+/// Mirror of `database::update_witnesses(fork_item&)`: fills the fork entry's
+/// scheduled witness list and next slot information.
+pub fn Database.update_fork_item_witnesses(db: Database, item: ForkItem) -> ForkItem {
+    if item.has_scheduled { return item.clone() }
+    let entry = item.clone()
+    let dpo = db.dynamic_global_property
+    entry.next_block_aslot = dpo.current_aslot + 1
+    entry.next_block_time = db.get_slot_time(1)
+    let wso = db.witness_schedule.clone()
+    let ids: Vec<bitshares.protocol.ObjectId> = []
+    let keys: Vec<bitshares.protocol.PublicKey> = []
+    for wid in wso.current_shuffled_witnesses {
+        ids.push(wid)
+        match db.witnesses.lookup(wid) {
+            .Some(w) => keys.push(w.signing_key),
+            .None => keys.push(bitshares.protocol.PublicKey {}),
+        }
+    }
+    entry.scheduled_witnesses = ids
+    entry.scheduled_keys = keys
+    entry.has_scheduled = true
+    entry
+}
+
+/// Mirror of `database::verify_signing_witness`.
+pub fn Database.verify_signing_witness_for_fork(db: Database, new_block: bitshares.protocol.SignedBlock, fork_entry: ForkItem) -> Option<bool> {
+    let header = new_block.header
+    if header.header.timestamp.sec_since_epoch < fork_entry.next_block_time.sec_since_epoch { return .Some(false) }
+    let n = fork_entry.scheduled_witnesses.len()
+    if n == 0 { return .None }
+    let interval = db.block_interval().to_u32()
+    if interval == 0 { return .None }
+    let slot_num = (header.header.timestamp.sec_since_epoch - fork_entry.next_block_time.sec_since_epoch) / interval
+    let index = (fork_entry.next_block_aslot.wrapping_add(slot_num.to_u64())) % n
+    let scheduled_id = fork_entry.scheduled_witnesses[index]
+    let scheduled_key = fork_entry.scheduled_keys[index]
+    if header.header.witness != scheduled_id { return .Some(false) }
+    .Some(bitshares.protocol.SignedBlockHeader.validate_signee(header, scheduled_key))
+}
+
+/// Mirror of `database::_push_block`. Returns true when the chain switched to
+/// a longer fork.
+pub fn Database.push_block(
+    mut db: Database,
+    new_block: bitshares.protocol.SignedBlock
+) -> bool fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let skip = db.node_properties.skip_flags
+    let now = db.current_block_time.sec_since_epoch
+    let recent = new_block.header.header.timestamp.sec_since_epoch + 86400 > now
+    match db.fork_db.head() {
+        .Some(_) => {
+            if recent {
+                let prev = db.fork_db.fetch_block(new_block.header.header.previous)
+                match prev {
+                    .Some(prev_block) => {
+                        if prev_block.has_scheduled
+                            && (skip & SKIP_WITNESS_SCHEDULE_CHECK) == 0
+                            && (skip & SKIP_WITNESS_SIGNATURE) == 0 {
+                            match db.verify_signing_witness_for_fork(new_block, prev_block) {
+                                .Some(true) => (),
+                                .Some(false) => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                                    "Witness produced block at wrong time"),
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => fail ChainError.new(UNLINKABLE_BLOCK_EXCEPTION, "block does not link to known chain"),
+                }
+            }
+        },
+        .None => (),
+    }
+    let new_head = db.fork_db.push_block(new_block)?
+    if new_head.data.header.header.previous == db.dynamic_global_property.head_block_id {
+        // Extends the current head: apply directly (apply_block leaves the
+        // pre-block undo snapshot for pop_block).
+        db.apply_block(new_block.clone())?
+        if recent {
+            let updated = db.update_fork_item_witnesses(new_head)
+            db.fork_db.items.insert(updated.id, updated)
+        }
+        db.block_database.store(new_head.id, new_block)
+        return false
+    }
+    // The new head does not build on our head; switch forks only when longer.
+    if new_head.num <= db.head_block_num() { return false }
+    let branches = db.fork_db.fetch_branch_from(new_head.id, db.dynamic_global_property.head_block_id)?
+    let to_push = branches.0
+    let to_pop = branches.1
+    if to_pop.len() == 0 { return false }
+    let common_ancestor = to_pop[to_pop.len() - 1].data.header.header.previous
+    while db.dynamic_global_property.head_block_id != common_ancestor {
+        db.pop_block()?
+    }
+    // Push the blocks of the new fork, oldest first.
+    let i = to_push.len()
+    while i > 0 {
+        i -= 1
+        let item = to_push[i]
+        db.apply_block(item.data.clone())?
+        let updated = db.update_fork_item_witnesses(item)
+        db.fork_db.items.insert(updated.id, updated)
+        db.block_database.store(item.id, item.data)
+    }
+    true
+}
+
+/// Mirror of `database::pop_block`: undo the most recent block and push its
+/// transactions onto the popped-transaction list.
+pub fn Database.pop_block(mut db: Database) -> () fails { ChainError } {
+    let head_id = db.dynamic_global_property.head_block_id
+    let head = db.fork_db.head()
+    match head {
+        .Some(h) => {
+            if h.id == head_id { db.fork_db.pop_block()? }
+        },
+        .None => (),
+    }
+    let popped = db.pending_transactions.clone()
+    db.undo_undo_session()
+    for ptx in popped {
+        db.popped_transactions.push(ptx.clone())
+    }
+}

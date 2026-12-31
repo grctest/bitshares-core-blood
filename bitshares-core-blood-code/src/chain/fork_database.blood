@@ -9,6 +9,11 @@ pub struct ForkItem {
     pub data: bitshares.protocol.SignedBlock = bitshares.protocol.SignedBlock {}
     pub next_block_aslot: u64 = 0
     pub next_block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
+    /// Mirror of the C++ `scheduled_witnesses` shared_ptr: the shuffled
+    /// witness ids and signing keys as of this fork entry.
+    pub has_scheduled: bool = false
+    pub scheduled_witnesses: Vec<bitshares.protocol.ObjectId> = []
+    pub scheduled_keys: Vec<bitshares.protocol.PublicKey> = []
 }
 
 pub fn ForkItem.previous_id(item: ForkItem) -> bitshares.protocol.Ripemd160 {

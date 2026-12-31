@@ -14,11 +14,29 @@ pub struct CustomAuthorityCreateOperation {
 pub fn CustomAuthorityCreateOperation.fee_payer(op: CustomAuthorityCreateOperation) -> ObjectId { op.account }
 pub fn CustomAuthorityCreateOperation.validate(op: CustomAuthorityCreateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
-    if op.valid_from > op.valid_to { fail AssertionFailed.new(ERR_VALIDATION, "valid_from after valid_to") }
+    if op.account == account_id(GRAPHENE_TEMP_ACCOUNT) || op.account == account_id(GRAPHENE_COMMITTEE_ACCOUNT)
+        || op.account == account_id(GRAPHENE_WITNESS_ACCOUNT) || op.account == account_id(GRAPHENE_RELAXED_COMMITTEE_ACCOUNT) {
+        fail AssertionFailed.new(ERR_VALIDATION, "Can not create custom authority for special accounts")
+    }
+    if op.valid_from >= op.valid_to { fail AssertionFailed.new(ERR_VALIDATION, "valid_from must be earlier than valid_to") }
+    if op.auth.address_auths.len() != 0 { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Address authorities are not supported") }
     if op.auth.is_impossible() { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "impossible authority") }
 }
+fn custom_authority_restrictions_packed_size(xs: Vec<Restriction>) -> u64 {
+    let w = Writer.new()
+    w.write_varint(xs.len())
+    for x in xs { w.write_restriction(x) }
+    w.finish().len()
+}
+
+fn custom_authority_auth_packed_size(a: Authority) -> u64 {
+    let w = Writer.new()
+    w.write_authority(a)
+    w.finish().len()
+}
+
 pub fn CustomAuthorityCreateOperation.calculate_fee(op: CustomAuthorityCreateOperation, basic_fee: u64, price_per_byte: u32) -> u64 {
-    basic_fee + restriction_count_all(op.restrictions) * price_per_byte.to_u64()
+    basic_fee + price_per_byte.to_u64() * (custom_authority_restrictions_packed_size(op.restrictions) + custom_authority_auth_packed_size(op.auth))
 }
 
 pub struct CustomAuthorityUpdateOperation {
@@ -35,9 +53,25 @@ pub struct CustomAuthorityUpdateOperation {
 pub fn CustomAuthorityUpdateOperation.fee_payer(op: CustomAuthorityUpdateOperation) -> ObjectId { op.account }
 pub fn CustomAuthorityUpdateOperation.validate(op: CustomAuthorityUpdateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.account == account_id(GRAPHENE_TEMP_ACCOUNT) || op.account == account_id(GRAPHENE_COMMITTEE_ACCOUNT)
+        || op.account == account_id(GRAPHENE_WITNESS_ACCOUNT) || op.account == account_id(GRAPHENE_RELAXED_COMMITTEE_ACCOUNT) {
+        fail AssertionFailed.new(ERR_VALIDATION, "Can not create custom authority for special accounts")
+    }
+    if op.new_valid_from is .Some(a) && op.new_valid_to is .Some(b) && a >= b {
+        fail AssertionFailed.new(ERR_VALIDATION, "valid_from must be earlier than valid_to")
+    }
+    if op.new_auth is .Some(a) {
+        if a.address_auths.len() != 0 { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Address authorities are not supported") }
+        if a.is_impossible() { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "impossible authority") }
+    }
+    let updating = op.new_enabled is .Some(_) || op.new_valid_from is .Some(_) || op.new_valid_to is .Some(_)
+        || op.new_auth is .Some(_) || op.restrictions_to_remove.len() > 0 || op.restrictions_to_add.len() > 0
+    if !updating { fail AssertionFailed.new(ERR_VALIDATION, "Must update something") }
 }
 pub fn CustomAuthorityUpdateOperation.calculate_fee(op: CustomAuthorityUpdateOperation, basic_fee: u64, price_per_byte: u32) -> u64 {
-    basic_fee + restriction_count_all(op.restrictions_to_add) * price_per_byte.to_u64()
+    let mut_extra = custom_authority_restrictions_packed_size(op.restrictions_to_add)
+    if op.new_auth is .Some(a) { mut_extra += custom_authority_auth_packed_size(a) }
+    basic_fee + price_per_byte.to_u64() * mut_extra
 }
 
 pub struct CustomAuthorityDeleteOperation {

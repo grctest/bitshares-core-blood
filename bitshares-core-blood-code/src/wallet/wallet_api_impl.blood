@@ -8,26 +8,35 @@ pub const ENC_FOOTER: str = "-----END BITSHARES SIGNED MESSAGE-----"
 
 pub fn normalize_brain_key(s: str) -> str {
     let out = ""
-    let first = true
-    for part in s.split(" ") {
-        let w = part.trim()
-        if w.len() == 0 { continue }
-        if !first { out.push(" ") }
-        for b in std.bytes.of_str(w) {
-            let c = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-            let tmp: Vec<u8> = [c]
-            out.push(std.text.from_utf8(tmp) ?? "")
+    let preceded_by_whitespace = false
+    let non_empty = false
+    for b in std.bytes.of_str(s) {
+        let c = b
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 11u8 || c == 12u8 {
+            preceded_by_whitespace = true
+            continue
         }
-        first = false
+        if c >= 'a' && c <= 'z' { c = c - 32u8 }
+        if preceded_by_whitespace && non_empty { out.push(" ") }
+        let tmp: Vec<u8> = [c]
+        out.push(std.text.from_utf8(tmp) ?? "")
+        preceded_by_whitespace = false
+        non_empty = true
     }
     out
 }
 
 pub fn derive_private_key(prefix_string: str, sequence_number: u32) -> bitshares.protocol.PrivateKey {
-    let material = std.bytes.of_str("${prefix_string}:${sequence_number}")
-    let digest = std.hash.blake3(material.view_of())
+    let material = std.bytes.of_str("${prefix_string} ${sequence_number}")
+    let h = std.crypto.sha512(material.view_of())
+    let d = std.crypto.sha256(h)
     let key = bitshares.protocol.PrivateKey {}
-    for i in 0..32 { key.bytes[i] = digest[i] }
+    for i in 0..32 { key.bytes[i] = d[i] }
+    // Ensure scalar is in range and non-zero for secp256k1; retry by hashing if invalid.
+    if (bitshares.protocol.secp256k1_public_key(key.bytes)) is .None {
+        let d2 = std.crypto.sha256(std.bytes.of_str("retry:${prefix_string}:${sequence_number}").view_of())
+        for i in 0..32 { key.bytes[i] = d2[i] }
+    }
     key
 }
 
@@ -82,13 +91,19 @@ pub fn derive_owner_keys_from_brain_key(brain_key: str, number_of_desired_keys: 
 }
 
 pub fn address_to_shorthash(addr: bitshares.protocol.Address) -> str {
-    let out = ""
-    let d = std.hash.blake3(addr.bytes)
-    for i in 0..4 { out.push_u64(d[i].to_u64()) }
-    out
+    let alpha: [u8; 16] = b"0123456789abcdef"
+    let hex = ""
+    for i in 0..4u64 {
+        let b = addr.bytes[i]
+        let tmp_hi: Vec<u8> = [alpha[(b >> 4).to_u64()]]
+        let tmp_lo: Vec<u8> = [alpha[(b & 0xf).to_u64()]]
+        hex.push(std.text.from_utf8(tmp_hi) ?? "")
+        hex.push(std.text.from_utf8(tmp_lo) ?? "")
+    }
+    hex
 }
 
-pub fn is_valid_wallet_password(password: str) -> bool { password.len() >= 0 }
+pub fn is_valid_wallet_password(password: str) -> bool { password.len() > 0 }
 
 pub struct WalletApiImpl {
     pub wallet: WalletData = WalletData {}
@@ -100,6 +115,11 @@ pub struct WalletApiImpl {
     pub builder_transactions: Vec<bitshares.protocol.Transaction> = []
     pub prototype_ops: Map<str, u8> = Map.new()
     pub wallet_filename: str = "wallet.json"
+    pub password_hash: [u8; 64] = [0; 64]
+    pub password_set: bool = false
+    pub network_nodes: Vec<str> = []
+    pub network_connected_peers: Vec<str> = []
+    pub debug_stream_filename: str = ""
 }
 
 pub fn WalletApiImpl.new(db: bitshares.chain.Database) -> WalletApiImpl {
@@ -135,7 +155,7 @@ pub fn WalletApiImpl.new(db: bitshares.chain.Database) -> WalletApiImpl {
 }
 
 pub fn WalletApiImpl.is_locked(impl: WalletApiImpl) -> bool { !impl.unlocked }
-pub fn WalletApiImpl.get_wallet_filename(impl: WalletApiImpl) -> str { impl.wallet.ws_server.clone() }
+pub fn WalletApiImpl.get_wallet_filename(impl: WalletApiImpl) -> str { impl.wallet_filename.clone() }
 pub fn WalletApiImpl.get_private_key(impl: WalletApiImpl, key: bitshares.protocol.PublicKey) -> Option<bitshares.protocol.PrivateKey> {
     impl.keys.lookup(key)
 }
@@ -150,23 +170,170 @@ pub fn WalletApiImpl.import_key(mut impl: WalletApiImpl, account_name_or_id: str
         .None => false,
     }
 }
+fn wallet_hex_str(data: [u8]) -> str {
+    let alpha: [u8; 16] = b"0123456789abcdef"
+    let out = ""
+    for b in data {
+        let hi: Vec<u8> = [alpha[(b >> 4).to_u64()]]
+        let lo: Vec<u8> = [alpha[(b & 0xf).to_u64()]]
+        out.push(std.text.from_utf8(hi) ?? "")
+        out.push(std.text.from_utf8(lo) ?? "")
+    }
+    out
+}
+
+fn wallet_hex_byte(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - 48u8) }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+fn wallet_parse_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        match wallet_hex_byte(bytes[i]) {
+            .Some(hi) => match wallet_hex_byte(bytes[i + 1]) {
+                .Some(lo) => { out.push((hi << 4) | lo); i += 2 },
+                .None => { i += 1 },
+            },
+            .None => { i += 1 },
+        }
+    }
+    out
+}
+
 pub fn WalletApiImpl.encrypt_keys(mut impl: WalletApiImpl) {
     let payload = std.bytes.Bytes.new()
     let keys = impl.keys.keys()
-    for k in keys { for b in k.bytes { payload.push_byte(b) } }
-    impl.wallet.cipher_keys = payload.view_of().to_vec()
+    for pk in keys {
+        let privkey = impl.keys.lookup(pk) ?? bitshares.protocol.PrivateKey {}
+        for b in pk.bytes { payload.push_byte(b) }
+        for b in privkey.bytes { payload.push_byte(b) }
+    }
+    let plain = payload.view_of().to_vec()
+    let key_stream = std.crypto.sha512(impl.password_hash)
+    let enc: Vec<u8> = []
+    let i: u64 = 0
+    while i < plain.len() {
+        enc.push(plain[i] ^ key_stream[i % 64])
+        i += 1
+    }
+    impl.wallet.cipher_keys = enc
 }
-pub fn WalletApiImpl.save_wallet_file(impl: WalletApiImpl) -> bool { true }
-pub fn WalletApiImpl.load_wallet_file(impl: WalletApiImpl) -> bool { true }
-pub fn WalletApiImpl.copy_wallet_file(impl: WalletApiImpl, destination_filename: str) -> bool { let _ = destination_filename; let _ = impl; true }
+
+pub fn WalletApiImpl.decrypt_keys(mut impl: WalletApiImpl) {
+    let key_stream = std.crypto.sha512(impl.password_hash)
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < impl.wallet.cipher_keys.len() {
+        plain.push(impl.wallet.cipher_keys[i] ^ key_stream[i % 64])
+        i += 1
+    }
+    let pos: u64 = 0
+    while pos + 65 <= plain.len() {
+        let pk = bitshares.protocol.PublicKey {}
+        for j in 0..33u64 { pk.bytes[j] = plain[pos + j] }
+        let sk = bitshares.protocol.PrivateKey {}
+        for j in 0..32u64 { sk.bytes[j] = plain[pos + 33 + j] }
+        impl.keys.insert(pk, sk)
+        pos += 65
+    }
+}
+
+pub fn WalletApiImpl.save_wallet_file(impl: WalletApiImpl) -> bool needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    data.push_str("BLOOD_WALLET_V1\n")
+    data.push_str("chain_id ${wallet_hex_str(impl.wallet.chain_id.bytes)}\n")
+    data.push_str("ws_server ${impl.wallet.ws_server}\n")
+    data.push_str("wallet_filename ${impl.wallet_filename}\n")
+    let keys = impl.keys.keys()
+    for pk in keys {
+        let sk = impl.keys.lookup(pk) ?? bitshares.protocol.PrivateKey {}
+        data.push_str("key ${wallet_hex_str(pk.bytes)} ${wallet_hex_str(sk.bytes)}\n")
+    }
+    for kl in impl.wallet.labeled_keys {
+        data.push_str("label ${kl.label} ${wallet_hex_str(kl.key.bytes)}\n")
+    }
+    let path = impl.wallet_filename.clone()
+    try { std.sys.Fs.write(path, data.view_of().to_vec())?; true } catch { _ => false }
+}
+
+pub fn WalletApiImpl.load_wallet_file(mut impl: WalletApiImpl) -> bool needs { std.sys.Fs } {
+    let path = impl.wallet_filename.clone()
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return false }
+    if !text.starts_with("BLOOD_WALLET_V1") { return false }
+    let loaded_keys = Map.new()
+    let loaded_labels: Vec<KeyLabel> = []
+    for line in text.lines() {
+        let parts = line.split(" ")
+        let pvec: Vec<str> = []
+        for p in parts { pvec.push(p.clone()) }
+        if pvec.len() < 2 { continue }
+        if pvec[0] == "key" && pvec.len() >= 3 {
+            let pk_bytes = wallet_parse_hex(pvec[1])
+            let sk_bytes = wallet_parse_hex(pvec[2])
+            if pk_bytes.len() >= 33 && sk_bytes.len() >= 32 {
+                let pk = bitshares.protocol.PublicKey {}
+                for i in 0..33u64 { pk.bytes[i] = pk_bytes[i] }
+                let sk = bitshares.protocol.PrivateKey {}
+                for i in 0..32u64 { sk.bytes[i] = sk_bytes[i] }
+                loaded_keys.insert(pk, sk)
+            }
+        } else if pvec[0] == "label" && pvec.len() >= 3 {
+            let pk_bytes = wallet_parse_hex(pvec[2])
+            if pk_bytes.len() >= 33 {
+                let pk = bitshares.protocol.PublicKey {}
+                for i in 0..33u64 { pk.bytes[i] = pk_bytes[i] }
+                loaded_labels.push(KeyLabel { label: pvec[1].clone(), key: pk })
+            }
+        } else if pvec[0] == "ws_server" && pvec.len() >= 2 {
+            impl.wallet.ws_server = pvec[1].clone()
+        } else if pvec[0] == "wallet_filename" && pvec.len() >= 2 {
+            impl.wallet_filename = pvec[1].clone()
+        } else if pvec[0] == "chain_id" && pvec.len() >= 2 {
+            let cid = wallet_parse_hex(pvec[1])
+            if cid.len() >= 32 {
+                let ch = bitshares.protocol.Sha256 {}
+                for i in 0..32u64 { ch.bytes[i] = cid[i] }
+                let is_zero = true
+                for b in impl.chain_id.bytes { if b != 0 { is_zero = false } }
+                if !is_zero {
+                    let same = true
+                    for i in 0..32u64 { if impl.chain_id.bytes[i] != ch.bytes[i] { same = false } }
+                    if !same { return false }
+                }
+            }
+        }
+    }
+    impl.keys = loaded_keys
+    impl.wallet.labeled_keys = loaded_labels
+    true
+}
+
+pub fn WalletApiImpl.copy_wallet_file(impl: WalletApiImpl, destination_filename: str) -> bool needs { std.sys.Fs } {
+    let src = impl.wallet_filename.clone()
+    let text = try { std.sys.Fs.read_text(src)? } catch { _ => return false }
+    let dest = if destination_filename.ends_with(".json") { destination_filename.clone() } else { "${destination_filename}.json" }
+    try { std.sys.Fs.write(dest, std.bytes.of_str(text))?; true } catch { _ => false }
+}
+
 pub fn WalletApiImpl.quit(impl: WalletApiImpl) -> () { let _ = impl }
 
 pub fn WalletApiImpl.get_prototype_operation(impl: WalletApiImpl, operation_name: str) -> Option<u8> {
     impl.prototype_ops.lookup(operation_name)
 }
 
-pub fn WalletApiImpl.set_operation_fees(impl: WalletApiImpl, mut tx: bitshares.protocol.Transaction, schedule: bitshares.protocol.FeeSchedule) -> () {
+pub fn WalletApiImpl.set_operation_fees(impl: WalletApiImpl, mut tx: bitshares.protocol.Transaction, schedule: bitshares.protocol.FeeSchedule) -> () fails { bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let _ = impl
-    let _ = tx
-    let _ = schedule
+    let rate = bitshares.protocol.Price.unit_price(bitshares.protocol.asset_id(0))
+    let i: u64 = 0
+    while i < tx.operations.len() {
+        let mut_op = tx.operations[i].clone()
+        let _ = schedule.set_fee(mut mut_op, rate)?
+        tx.operations[i] = mut_op
+        i += 1
+    }
 }

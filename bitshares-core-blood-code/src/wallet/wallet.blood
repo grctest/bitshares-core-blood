@@ -13,11 +13,27 @@ pub fn WalletApi.new(db: bitshares.chain.Database) -> WalletApi {
 
 pub fn WalletApi.is_locked(api: WalletApi) -> bool { api.impl.is_locked() }
 pub fn WalletApi.unlock(mut api: WalletApi, password: str) -> bool {
-    let _ = password
+    if !api.impl.password_set { return false }
+    if password.len() == 0 { return false }
+    let h = std.crypto.sha512(std.bytes.of_str(password).view_of())
+    let i: u64 = 0
+    while i < 64 {
+        if h[i] != api.impl.password_hash[i] { return false }
+        i += 1
+    }
+    if api.impl.wallet.cipher_keys.len() > 0 {
+        api.impl.decrypt_keys()
+    }
     api.impl.unlocked = true
     true
 }
-pub fn WalletApi.lock(mut api: WalletApi) -> () { api.impl.unlocked = false }
+pub fn WalletApi.lock(mut api: WalletApi) -> () {
+    if api.impl.unlocked && api.impl.password_set {
+        api.impl.encrypt_keys()
+        api.impl.keys = Map.new()
+    }
+    api.impl.unlocked = false
+}
 
 fn bytes_to_hex(data: [u8]) -> str {
     let out = std.bytes.Bytes.new()
@@ -135,9 +151,22 @@ pub fn WalletApi.get_account_history(api: WalletApi, account_name_or_id: str, li
 }
 
 pub fn WalletApi.get_block(api: WalletApi, num: u32) -> Option<SignedBlockWithInfo> {
-    let _ = api
-    let _ = num
-    .None
+    match api.impl.db.block_database.fetch_by_number(num) {
+        .Some(block) => {
+            let info = SignedBlockWithInfo {}
+            info.block = block.clone()
+            info.block_id = bitshares.protocol.SignedBlockHeader.id(block.header)
+            info.signing_key = match bitshares.protocol.SignedBlockHeader.signee(block.header) {
+                .Some(k) => k,
+                .None => bitshares.protocol.PublicKey {},
+            }
+            for ptx in block.transactions {
+                info.transaction_ids.push(bitshares.protocol.Transaction.id(ptx.transaction))
+            }
+            .Some(info)
+        },
+        .None => .None,
+    }
 }
 
 pub fn WalletApi.get_htlc(api: WalletApi, htlc_id: bitshares.protocol.ObjectId) -> Option<bitshares.chain.HtlcObject> {

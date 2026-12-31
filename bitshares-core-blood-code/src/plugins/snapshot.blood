@@ -96,3 +96,9 @@ pub fn SnapshotPlugin.check_snapshot(mut p: SnapshotPlugin, db: bitshares.chain.
     }
     .None
 }
+
+pub fn SnapshotPlugin.plugin_set_program_options(p: SnapshotPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("snapshot", "".clone()); m.insert("plugins", "".clone()); m }
+pub fn SnapshotPlugin.cleanup(p: SnapshotPlugin) -> () { let _ = p }
+pub fn SnapshotPlugin.on_applied_block(mut p: SnapshotPlugin, db: bitshares.chain.Database, block: bitshares.protocol.SignedBlock) -> Option<str> {
+    p.check_snapshot(db, block)
+}

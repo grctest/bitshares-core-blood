@@ -129,6 +129,121 @@ pub fn FeeSchedule.validate(s: FeeSchedule) -> () fails { AssertionFailed } {
     if s.scale > GRAPHENE_100_PERCENT.to_u32() { fail AssertionFailed.new(ERR_FEE, "fee scale out of range") }
 }
 
+pub fn FeeSchedule.parameter(s: FeeSchedule, tag: u8) -> FeeParameters {
+    s.parameters.lookup(tag) ?? FeeParameters { tag: tag }
+}
+
+fn fee_required_for_operation(s: FeeSchedule, op: Operation) -> u64 {
+    let tag = op.tag()
+    let p = s.parameter(tag)
+    match op {
+        .Transfer(o) => TransferOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .OverrideTransfer(o) => OverrideTransferOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .LimitOrderCreate(_) => p.fee,
+        .LimitOrderCancel(_) => p.fee,
+        .CallOrderUpdate(_) => p.fee,
+        .FillOrder(_) => p.fee,
+        .AccountCreate(o) => AccountCreateOperation.calculate_fee(o, p.basic_fee, p.premium_fee, p.price_per_kbyte),
+        .AccountUpdate(o) => AccountUpdateOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .AccountWhitelist(_) => p.fee,
+        .AccountUpgrade(o) => AccountUpgradeOperation.calculate_fee(o, p.membership_annual_fee, p.membership_lifetime_fee),
+        .AccountTransfer(_) => p.fee,
+        .AssetCreate(o) => {
+            let sub: Option<u64> = if s.parameters.lookup(9) is .Some(_) && s.parameters.lookup(57) is .Some(_) {
+                let at = s.parameter(9)
+                let _ = s.parameter(57)
+                .Some(at.fee)
+            } else { .None }
+            AssetCreateOperation.calculate_fee(o, p.symbol3, p.symbol4, p.long_symbol, p.price_per_kbyte, sub)
+        },
+        .AssetUpdate(o) => AssetUpdateOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .AssetUpdateBitasset(_) => p.fee,
+        .AssetUpdateFeedProducers(_) => p.fee,
+        .AssetIssue(o) => AssetIssueOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .AssetReserve(_) => p.fee,
+        .AssetFundFeePool(_) => p.fee,
+        .AssetSettle(_) => p.fee,
+        .AssetGlobalSettle(_) => p.fee,
+        .AssetPublishFeed(_) => p.fee,
+        .WitnessCreate(_) => p.fee,
+        .WitnessUpdate(_) => p.fee,
+        .ProposalCreate(o) => ProposalCreateOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .ProposalUpdate(o) => ProposalUpdateOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .ProposalDelete(_) => p.fee,
+        .WithdrawPermissionCreate(_) => p.fee,
+        .WithdrawPermissionUpdate(_) => p.fee,
+        .WithdrawPermissionClaim(o) => WithdrawPermissionClaimOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .WithdrawPermissionDelete(_) => p.fee,
+        .CommitteeMemberCreate(_) => p.fee,
+        .CommitteeMemberUpdate(_) => p.fee,
+        .CommitteeMemberUpdateGlobalParameters(_) => p.fee,
+        .VestingBalanceCreate(_) => p.fee,
+        .VestingBalanceWithdraw(_) => p.fee,
+        .WorkerCreate(_) => p.fee,
+        .Custom(o) => CustomOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .Assert(o) => AssertOperation.calculate_fee(o, p.fee),
+        .BalanceClaim(_) => p.fee,
+        .TransferToBlind(o) => TransferToBlindOperation.calculate_fee(o, p.fee, p.price_per_output),
+        .BlindTransfer(o) => BlindTransferOperation.calculate_fee(o, p.fee, p.price_per_output),
+        .TransferFromBlind(_) => p.fee,
+        .AssetSettleCancel(_) => p.fee,
+        .AssetClaimFees(_) => p.fee,
+        .FbaDistribute(_) => p.fee,
+        .BidCollateral(_) => p.fee,
+        .ExecuteBid(_) => p.fee,
+        .AssetClaimPool(_) => p.fee,
+        .AssetUpdateIssuer(_) => p.fee,
+        .HtlcCreate(o) => {
+            let transfer_fee = s.parameter(0).price_per_kbyte
+            HtlcCreateOperation.calculate_fee(o, p.fee, p.fee_per_day, transfer_fee)
+        },
+        .HtlcRedeem(o) => HtlcRedeemOperation.calculate_fee(o, p.fee, p.fee_per_kb),
+        .HtlcRedeemed(_) => p.fee,
+        .HtlcExtend(o) => HtlcExtendOperation.calculate_fee(o, p.fee, p.fee_per_day),
+        .HtlcRefund(_) => p.fee,
+        .CustomAuthorityCreate(o) => CustomAuthorityCreateOperation.calculate_fee(o, p.basic_fee, p.price_per_byte),
+        .CustomAuthorityUpdate(o) => CustomAuthorityUpdateOperation.calculate_fee(o, p.basic_fee, p.price_per_byte),
+        .CustomAuthorityDelete(_) => p.fee,
+        .TicketCreate(_) => p.fee,
+        .TicketUpdate(_) => p.fee,
+        .LiquidityPoolCreate(_) => p.fee,
+        .LiquidityPoolDelete(_) => p.fee,
+        .LiquidityPoolDeposit(_) => p.fee,
+        .LiquidityPoolWithdraw(_) => p.fee,
+        .LiquidityPoolExchange(_) => p.fee,
+        .SametFundCreate(_) => p.fee,
+        .SametFundDelete(_) => p.fee,
+        .SametFundUpdate(_) => p.fee,
+        .SametFundBorrow(_) => p.fee,
+        .SametFundRepay(_) => p.fee,
+        .CreditOfferCreate(o) => CreditOfferCreateOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .CreditOfferDelete(_) => p.fee,
+        .CreditOfferUpdate(o) => CreditOfferUpdateOperation.calculate_fee(o, p.fee, p.price_per_kbyte),
+        .CreditOfferAccept(_) => p.fee,
+        .CreditDealRepay(_) => p.fee,
+        .CreditDealExpired(_) => p.fee,
+        .LiquidityPoolUpdate(_) => p.fee,
+        .CreditDealUpdate(_) => p.fee,
+        .LimitOrderUpdate(_) => p.fee,
+    }
+}
+
+pub fn FeeSchedule.calculate_fee(s: FeeSchedule, op: Operation) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    let required_fee = fee_required_for_operation(s, op)
+    let scaled = if s.scale != GRAPHENE_100_PERCENT.to_u32() {
+        mul_div_floor(required_fee, s.scale.to_u64(), GRAPHENE_100_PERCENT)?
+    } else { required_fee }
+    if scaled > GRAPHENE_MAX_SHARE_SUPPLY.to_u64() {
+        fail AssertionFailed.new(ERR_OVERFLOW, "Required fee after scaling would exceed maximum possible supply")
+    }
+    Asset.new(scaled.to_i64(), asset_id(0))
+}
+
+pub fn FeeSchedule.calculate_fee_asset_for_operation(s: FeeSchedule, op: Operation, core_exchange_rate: Price) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    let base_fee = FeeSchedule.calculate_fee(s, op)?
+    Asset.mul_price_round_up(base_fee, core_exchange_rate)?
+}
+
 pub fn FeeSchedule.calculate_fee_core(s: FeeSchedule, op_tag: u8, op_fee: u64) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
     let required_fee = op_fee
     let scaled = if s.scale != GRAPHENE_100_PERCENT.to_u32() {
@@ -141,4 +256,21 @@ pub fn FeeSchedule.calculate_fee_core(s: FeeSchedule, op_tag: u8, op_fee: u64) -
 pub fn FeeSchedule.calculate_fee_asset(s: FeeSchedule, op_tag: u8, op_fee: u64, core_exchange_rate: Price) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
     let base_fee = FeeSchedule.calculate_fee_core(s, op_tag, op_fee)?
     Asset.mul_price_round_up(base_fee, core_exchange_rate)?
+}
+
+pub const MAX_FEE_STABILIZATION_ITERATION_LOCAL: u64 = 4
+
+pub fn FeeSchedule.set_fee(s: FeeSchedule, mut op: Operation, core_exchange_rate: Price) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    let mut_f = FeeSchedule.calculate_fee_asset_for_operation(s, op, core_exchange_rate)?
+    let i: u64 = 0
+    while i < MAX_FEE_STABILIZATION_ITERATION_LOCAL {
+        op = op.with_fee(mut_f)
+        let f2 = FeeSchedule.calculate_fee_asset_for_operation(s, op, core_exchange_rate)?
+        if mut_f.amount >= f2.amount {
+            return mut_f
+        }
+        mut_f = f2
+        i += 1
+    }
+    mut_f
 }

@@ -7,13 +7,14 @@ pub fn WalletApi.get_market_history(api: WalletApi, symbol: str, symbol2: str, b
 }
 
 pub fn WalletApi.get_collateral_bids(api: WalletApi, asset_symbol_or_id: str, limit: u32, start: u32) -> Vec<bitshares.chain.CollateralBidObject> {
-    let _ = start
     let asset_id = api.get_asset_id(asset_symbol_or_id)
     let out: Vec<bitshares.chain.CollateralBidObject> = []
     let ids = api.impl.db.collateral_bids.keys()
+    let skipped: u32 = 0
     for id in ids {
         let bid = api.impl.db.collateral_bids.lookup(id) ?? bitshares.chain.CollateralBidObject {}
         if bid.inv_swan_price.quote.asset_id == asset_id {
+            if skipped < start { skipped += 1; continue }
             out.push(bid)
             if out.len() >= limit.to_u64() { break }
         }
@@ -22,12 +23,18 @@ pub fn WalletApi.get_collateral_bids(api: WalletApi, asset_symbol_or_id: str, li
 }
 
 pub fn WalletApi.get_account_limit_orders(api: WalletApi, name_or_id: str, base: str, quote: str, limit: u32, ostart_id: Option<bitshares.protocol.ObjectId>, ostart_price: Option<bitshares.protocol.Price>) -> Vec<bitshares.chain.LimitOrderObject> {
-    let _ = (ostart_id, ostart_price)
     let acct = api.get_account_id(name_or_id) ?? bitshares.protocol.ObjectId { number: 0 }
     let base_id = api.get_asset_id(base)
     let quote_id = api.get_asset_id(quote)
     let out: Vec<bitshares.chain.LimitOrderObject> = []
     let ids = api.impl.db.limit_orders.keys()
+    let have_start = ostart_id is .Some(_)
+    if have_start {
+        let sid = match ostart_id { .Some(v) => v, .None => bitshares.protocol.ObjectId { number: 0 } }
+        let sorted: Vec<bitshares.protocol.ObjectId> = []
+        for id in ids { if id.number >= sid.number { sorted.push(id) } }
+        ids = sorted
+    }
     for id in ids {
         let o = api.impl.db.limit_orders.lookup(id) ?? bitshares.chain.LimitOrderObject {}
         if o.seller == acct && o.sell_price.base.asset_id == base_id && o.sell_price.quote.asset_id == quote_id {

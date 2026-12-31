@@ -70,10 +70,20 @@ pub fn WalletApi.get_order_book(api: WalletApi, base: str, quote: str, limit: u3
 }
 
 pub fn WalletApi.get_account_history_by_operations(api: WalletApi, account_name_or_id: str, operation_types: Vec<u16>, start: u32, limit: u32) -> AccountHistoryOperationDetail {
-    let _ = start
     let detail = AccountHistoryOperationDetail {}
     let hist = api.get_account_history(account_name_or_id, limit)
+    let acct_id = match api.get_account_id(account_name_or_id) { .Some(id) => id, .None => bitshares.protocol.ObjectId { number: 0 } }
+    let seqs: Map<bitshares.protocol.ObjectId, u64> = Map.new()
+    let ah_ids = api.impl.db.account_history.keys()
+    for am_id in ah_ids {
+        let ah = api.impl.db.account_history.lookup(am_id) ?? bitshares.chain.AccountHistoryObject {}
+        if ah.account == acct_id { seqs.insert(ah.operation_id, ah.sequence) }
+    }
     for od in hist {
+        if start > 0 {
+            let seq = seqs.lookup(od.op.id) ?? 0
+            if seq > start.to_u64() { continue }
+        }
         let matched = operation_types.len() == 0
         for t in operation_types { if t.to_u8() == od.op.op.tag() { matched = true } }
         if matched {
@@ -83,6 +93,7 @@ pub fn WalletApi.get_account_history_by_operations(api: WalletApi, account_name_
             ex.op = od.op.clone()
             detail.details.push(ex)
         }
+        if detail.details.len() >= limit.to_u64() { break }
     }
     detail.result_count = detail.details.len().to_u32()
     detail.total_count = detail.result_count
@@ -90,8 +101,24 @@ pub fn WalletApi.get_account_history_by_operations(api: WalletApi, account_name_
 }
 
 pub fn WalletApi.get_relative_account_history(api: WalletApi, account_name_or_id: str, stop: u32, limit: u32, start: u32) -> Vec<OperationDetail> {
-    let _ = (stop, start)
-    api.get_account_history(account_name_or_id, limit)
+    let all = api.get_account_history(account_name_or_id, limit)
+    if stop == 0 && start == 0 { return all }
+    let acct_id = match api.get_account_id(account_name_or_id) { .Some(id) => id, .None => return [] }
+    let seqs: Map<bitshares.protocol.ObjectId, u64> = Map.new()
+    let ah_ids = api.impl.db.account_history.keys()
+    for am_id in ah_ids {
+        let ah = api.impl.db.account_history.lookup(am_id) ?? bitshares.chain.AccountHistoryObject {}
+        if ah.account == acct_id { seqs.insert(ah.operation_id, ah.sequence) }
+    }
+    let out: Vec<OperationDetail> = []
+    for od in all {
+        let seq = seqs.lookup(od.op.id) ?? 0
+        if stop > 0 && seq > stop.to_u64() { continue }
+        if start > 0 && seq < start.to_u64() { continue }
+        out.push(od.clone())
+        if out.len() >= limit.to_u64() { break }
+    }
+    out
 }
 
 pub fn WalletApi.get_account_id_from_string(api: WalletApi, name_or_id: str) -> Option<bitshares.protocol.ObjectId> {

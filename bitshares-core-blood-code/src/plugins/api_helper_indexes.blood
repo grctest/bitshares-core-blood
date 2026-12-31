@@ -94,3 +94,27 @@ pub fn ApiHelperIndexesPlugin.refresh_from_db(mut p: ApiHelperIndexesPlugin, db:
     p.next_object_ids.refresh(db)
     p.next_ids_initialized = true
 }
+
+pub fn ApiHelperIndexesPlugin.plugin_set_program_options(p: ApiHelperIndexesPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("api-helper-indexes", "".clone()); m.insert("plugins", "".clone()); m }
+pub fn ApiHelperIndexesPlugin.refresh_next_ids(mut p: ApiHelperIndexesPlugin, db: bitshares.chain.Database) {
+    p.next_object_ids.refresh(db)
+    p.next_ids_initialized = true
+}
+pub fn ApiHelperIndexesPlugin.about_to_modify(mut p: ApiHelperIndexesPlugin, db: bitshares.chain.Database, id: bitshares.protocol.ObjectId) { let _ = db; let _ = id; p.initialized = p.initialized }
+pub fn ApiHelperIndexesPlugin.object_inserted(mut p: ApiHelperIndexesPlugin, db: bitshares.chain.Database, id: bitshares.protocol.ObjectId) {
+    let _ = id
+    // Refresh dependent secondary indexes after an object is inserted.
+    if db.call_orders.lookup(id) is .Some(_) { p.amount_in_collateral.refresh(db) }
+    if db.liquidity_pools.lookup(id) is .Some(_) { p.asset_in_liquidity_pools.refresh(db) }
+}
+pub fn ApiHelperIndexesPlugin.object_modified(mut p: ApiHelperIndexesPlugin, db: bitshares.chain.Database, id: bitshares.protocol.ObjectId) {
+    let _ = id
+    if db.call_orders.lookup(id) is .Some(_) { p.amount_in_collateral.refresh(db) }
+    if db.liquidity_pools.lookup(id) is .Some(_) { p.asset_in_liquidity_pools.refresh(db) }
+}
+pub fn ApiHelperIndexesPlugin.object_removed(mut p: ApiHelperIndexesPlugin, db: bitshares.chain.Database, id: bitshares.protocol.ObjectId) {
+    let _ = id
+    p.amount_in_collateral.refresh(db)
+    p.asset_in_liquidity_pools.refresh(db)
+}
+pub fn ApiHelperIndexesPlugin.cleanup(p: ApiHelperIndexesPlugin) -> () { let _ = p }

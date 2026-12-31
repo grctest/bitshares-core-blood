@@ -141,7 +141,26 @@ pub fn Database.clear_expired_proposals(mut db: Database) {
         match db.proposals.lookup(id) {
             .Some(p) => {
                 if p.expiration_time.sec_since_epoch <= now.sec_since_epoch {
-                    let _ = db.proposals.remove(id)
+                    if proposal_authorized(db, p) {
+                        let session = db.start_undo_session()
+                        let ok = try {
+                            for op in p.proposed_transaction.operations {
+                                let _ = db.apply_operation(op)? 
+                            }
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        if ok {
+                            db.merge_undo_session()
+                            let _ = db.proposals.remove(id)
+                        } else {
+                            db.undo_undo_session()
+                            let _ = db.proposals.remove(id)
+                        }
+                    } else {
+                        let _ = db.proposals.remove(id)
+                    }
                 }
             },
             .None => (),

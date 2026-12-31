@@ -170,9 +170,11 @@ test "global settlement and settlement fund payout" {
 test "proposal create approve execute and delete" {
     let db = bitshares.chain.Database.new()
     db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
-    let acct = bitshares.protocol.account_id(0)
+    let acct = bitshares.protocol.account_id(1)
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(100000, bitshares.protocol.asset_id(0)))?
     let inner = bitshares.protocol.CustomOperation {}
     inner.payer = acct
+    inner.fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
     let p = bitshares.protocol.ProposalCreateOperation {}
     p.fee_paying_account = acct
     p.expiration_time = bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }
@@ -191,6 +193,7 @@ test "proposal create approve execute and delete" {
     p2.expiration_time = bitshares.protocol.TimePointSec { sec_since_epoch: 3000 }
     let inner2 = bitshares.protocol.CustomOperation {}
     inner2.payer = acct
+    inner2.fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
     p2.proposed_ops.push(.Custom(inner2))
     let res2 = db.apply_operation(.ProposalCreate(p2))?
     let pid2 = match res2 { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
@@ -242,7 +245,8 @@ test "withdraw permissions vesting balances workers and governance accounts" {
     vw.owner = to
     vw.amount = bitshares.protocol.Asset.new(20_000, bitshares.protocol.asset_id(0))
     let _ = db.apply_operation(.VestingBalanceWithdraw(vw))?
-    assert db.vesting_balances.len() == 0
+    let vbo = db.vesting_balances.lookup(vbid) ?? bitshares.chain.VestingBalanceObject {}
+    assert vbo.balance.amount == 0
     let worker = bitshares.protocol.WorkerCreateOperation {}
     worker.owner = from
     worker.work_begin_date = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
@@ -268,7 +272,8 @@ test "withdraw permissions vesting balances workers and governance accounts" {
 
 test "custom authorities restrictions tickets and modern objects" {
     let db = bitshares.chain.Database.new()
-    let acct = bitshares.protocol.account_id(0)
+    let acct = bitshares.protocol.account_id(6)
+    db.accounts.insert(acct, bitshares.chain.AccountObject { id: acct, name: "custom.authority".clone() })
     let other = bitshares.protocol.account_id(1)
     fund_core(mut db, acct, 2_000_000)?
     let ca = bitshares.protocol.CustomAuthorityCreateOperation {}

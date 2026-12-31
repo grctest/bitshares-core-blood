@@ -1,0 +1,245 @@
+// Pedersen commitments over secp256k1, ported from fc::ecc::blind,
+// fc::ecc::blind_sum and fc::ecc::verify_sum (secp256k1-zkp's
+// secp256k1_pedersen_commit / secp256k1_pedersen_blind_sum /
+// secp256k1_pedersen_verify_tally).
+namespace bitshares.protocol
+
+/// x of zkp's second generator H: sha256(uncompressed G).
+const PEDERSEN_HX: [u8; 32] = [
+    0x50u8, 0x92, 0x9b, 0x74, 0xc1, 0xa0, 0x49, 0x54, 0xb7, 0x8b, 0x4b, 0x60, 0x35, 0xe9, 0x7a, 0x5e,
+    0x07, 0x8a, 0x5a, 0x0f, 0x28, 0xec, 0x96, 0xd5, 0x47, 0xbf, 0xee, 0x9a, 0xce, 0x80, 0x3a, 0xc0,
+]
+/// y of H: the even square root of x^3 + 7.
+const PEDERSEN_HY: [u8; 32] = [
+    0x31u8, 0xd3, 0xc6, 0x86, 0x39, 0x73, 0x92, 0x6e, 0x04, 0x9e, 0x63, 0x7c, 0xb1, 0xb5, 0xf4, 0x0a,
+    0x36, 0xda, 0xc2, 0x8a, 0xf1, 0x76, 0x69, 0x68, 0xc3, 0x0c, 0x23, 0x13, 0xf3, 0xa3, 0x89, 0x04,
+]
+
+pub fn pedersen_generator_g() -> ECPoint { ec_generator() }
+
+/// The second commitment generator H = zkp's `secp256k1_ge_const_g2`.
+pub fn pedersen_generator_h() -> ECPoint {
+    ECPoint { x: fe_from_bytes(PEDERSEN_HX), y: fe_from_bytes(PEDERSEN_HY), infinity: false }
+}
+
+fn pedersen_scalar_from_b32(bytes: [u8; 32]) -> Option<std.bigint.BigInt> {
+    let x = bi_from_bytes_be(bytes)
+    let n = secp_n()
+    if x >= n { return .None }
+    .Some(x)
+}
+
+fn pedersen_neg_point(p: ECPoint) -> ECPoint {
+    if p.infinity { return p }
+    ECPoint { x: p.x, y: fe_sub(fe_zero(), p.y), infinity: false }
+}
+
+fn mul_h(k: std.bigint.BigInt) -> ECPoint {
+    ec_scalar_mul(k, pedersen_generator_h())
+}
+
+/// `blind * G + value * H`, or None when it is the point at infinity.
+fn pedersen_commit_point(blind: std.bigint.BigInt, value: u64) -> Option<ECPoint> {
+    let g_part = ec_scalar_mul(blind, pedersen_generator_g())
+    let h_part = mul_h(bi_u(value))
+    let point = ec_add(g_part, h_part)
+    if point.infinity { return .None }
+    .Some(point)
+}
+
+/// `fc::ecc::blind`: the 33-byte compressed commitment `blind * G + value * H`.
+pub fn blind(blind_factor: [u8; 32], value: u64) -> Option<[u8; 33]> {
+    let scalar = match pedersen_scalar_from_b32(blind_factor) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    match pedersen_commit_point(scalar, value) {
+        .Some(p) => .Some(ec_compress(p)),
+        .None => .None,
+    }
+}
+
+/// `fc::ecc::blind_sum`: sum of the first `non_neg` blinds minus the rest.
+pub fn blind_sum(blinds: Vec<[u8; 32]>, non_neg: u32) -> Option<[u8; 32]> {
+    let n = secp_n()
+    let acc = bi_z()
+    let i: u64 = 0
+    for b in blinds {
+        let x = match pedersen_scalar_from_b32(b) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let term = if i >= non_neg.to_u64() { sc_sub(bi_z(), x, n) } else { x }
+        acc = sc_add(acc, term, n)
+        i += 1
+    }
+    .Some(bi_to_bytes32_be(acc))
+}
+
+fn pedersen_parse_commitment(bytes: [u8; 33]) -> Option<ECPoint> {
+    parse_public_point(PublicKey { bytes: bytes })
+}
+
+/// `fc::ecc::verify_sum`: sum(commits) - sum(neg_commits) == excess * H.
+pub fn verify_sum(commits: Vec<[u8; 33]>, neg_commits: Vec<[u8; 33]>, excess: i64) -> bool {
+    let acc = ec_inf()
+    if excess != 0 {
+        let magnitude: u64 = if excess < 0 { (0 - excess).to_u64() } else { excess.to_u64() }
+        let point = mul_h(bi_u(magnitude))
+        acc = if excess < 0 { pedersen_neg_point(point) } else { point }
+    }
+    for c in neg_commits {
+        match pedersen_parse_commitment(c) {
+            .Some(p) => acc = ec_add(acc, p),
+            .None => return false,
+        }
+    }
+    acc = pedersen_neg_point(acc)
+    for c in commits {
+        match pedersen_parse_commitment(c) {
+            .Some(p) => acc = ec_add(acc, p),
+            .None => return false,
+        }
+    }
+    acc.infinity
+}
+
+fn pedersen_hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    0u8
+}
+
+fn pedersen_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        out.push((pedersen_hex_nibble(b[i]) << 4) | pedersen_hex_nibble(b[i + 1]))
+        i += 2
+    }
+    out
+}
+
+fn pedersen_bytes32(s: str) -> [u8; 32] {
+    let src = pedersen_hex(s)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = src[i] }
+    out
+}
+
+fn pedersen_bytes33(s: str) -> [u8; 33] {
+    let src = pedersen_hex(s)
+    let out: [u8; 33] = [0u8; 33]
+    for i in 0..33u64 { out[i] = src[i] }
+    out
+}
+
+fn pedersen_eq33(a: [u8; 33], b: [u8; 33]) -> bool {
+    for i in 0..33u64 { if a[i] != b[i] { return false } }
+    true
+}
+
+fn pedersen_eq32(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 { if a[i] != b[i] { return false } }
+    true
+}
+
+test "pedersen generator H is zkp's second generator" {
+    let h = pedersen_generator_h()
+    assert !h.infinity
+    let c = ec_compress(h)
+    let expected = pedersen_bytes33("0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0")
+    assert pedersen_eq33(c, expected)
+    // H is not G, and n*H is the identity.
+    assert ec_compress(h) != ec_compress(ec_generator())
+    assert ec_scalar_mul(secp_n(), h).infinity
+}
+
+test "pedersen blind oracle vectors" {
+    // blind 0, value 1 -> H
+    let b0: [u8; 32] = [0; 32]
+    let c = match blind(b0, 1) { .Some(v) => v, .None => fail AssertionFailed.new(ERR_VALIDATION, "no commit") }
+    assert pedersen_eq33(c, pedersen_bytes33("0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"))
+    // blind 0, value 0 -> identity -> None
+    assert blind(b0, 0) is .None
+    // blind 1, value 0 -> G
+    let b1 = pedersen_bytes32("0000000000000000000000000000000000000000000000000000000000000001")
+    match blind(b1, 0) {
+        .Some(v) => assert pedersen_eq33(v, pedersen_bytes33("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")),
+        .None => assert false,
+    }
+    let mixed = pedersen_bytes32("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+    match blind(mixed, 18446744073709551615) {
+        .Some(v) => assert pedersen_eq33(v, pedersen_bytes33("02189faee53689c0de890e55390bb24bef26cd104ad0e7e44085018852645e2d4e")),
+        .None => assert false,
+    }
+    // blind == group order, value 5 -> None (out of range scalar)
+    let order = pedersen_bytes32("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+    assert blind(order, 5) is .None
+}
+
+test "pedersen blind_sum oracle vectors" {
+    let a = pedersen_bytes32("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+    let b = pedersen_bytes32("fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321")
+    // sum of one blind, non_neg 1 -> unchanged
+    match blind_sum([a], 1) {
+        .Some(s) => assert pedersen_eq32(s, a),
+        .None => assert false,
+    }
+    // negated single blind
+    match blind_sum([a], 0) {
+        .Some(s) => assert pedersen_eq32(s, pedersen_bytes32("edcba9876f543210edcba9876f54320fa87a866e1e9cd24cad9e08143f8a7352")),
+        .None => assert false,
+    }
+    // two blinds both positive
+    match blind_sum([a, b], 2) {
+        .Some(s) => assert pedersen_eq32(s, pedersen_bytes32("111110821811111111111082181111125662339b68c870d5513eb1f547dacfcf")),
+        .None => assert false,
+    }
+    // empty input sums to zero
+    match blind_sum([], 0) {
+        .Some(s) => assert pedersen_eq32(s, [0u8; 32]),
+        .None => assert false,
+    }
+    // out of range blind rejected
+    let order = pedersen_bytes32("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+    assert blind_sum([order], 0) is .None
+}
+
+test "pedersen verify_sum oracle vectors" {
+    let c_mixed = pedersen_bytes33("02bb50e2d89a4ed70663d080659fe0ad4b9bc3e06c17a227433966cb59ceee020d")
+    let c_3e = pedersen_bytes33("03e20c4858090a9281e03b25c6b028268d967ac2fe20797be448babebe0c03046a")
+    let c_2eb = pedersen_bytes33("02ebaeb8502f033c1b237353366c553275fa349241887a0f02949503ccb87fb68d")
+    // same commit on both sides cancels
+    assert verify_sum([c_mixed], [c_mixed], 0)
+    assert !verify_sum([c_3e], [c_2eb], 0)
+    // empty tallies
+    assert verify_sum([], [], 0)
+    assert !verify_sum([], [], 1)
+    // excess -2 case from the oracle
+    let c_a = pedersen_bytes33("037368654ea18854080e8cac1ecc76274e5cb6d0ad97f0a97f367a7dc3b0e5b79f")
+    let c_b = pedersen_bytes33("0257f870bc136f4534b8cea78624e3c8d20ffffc1dc110edbb49c071a29eb0c7d0")
+    assert verify_sum([c_a], [c_b], -2)
+    assert !verify_sum([c_a], [c_b], 2)
+    // invalid commitment rejected
+    let bad: [u8; 33] = [0; 33]
+    assert !verify_sum([bad], [], 0)
+    let bad_prefix = c_3e
+    bad_prefix[0] = 4
+    assert !verify_sum([bad_prefix], [], 0)
+}
+
+test "commitments add like their witnesses" {
+    let a = pedersen_bytes32("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+    let b = pedersen_bytes32("fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321")
+    let sum = match blind_sum([a, b], 2) { .Some(s) => s, .None => fail AssertionFailed.new(ERR_VALIDATION, "sum") }
+    let ca = match blind(a, 3) { .Some(v) => v, .None => fail AssertionFailed.new(ERR_VALIDATION, "a") }
+    let cb = match blind(b, 4) { .Some(v) => v, .None => fail AssertionFailed.new(ERR_VALIDATION, "b") }
+    let combined = match blind(sum, 7) { .Some(v) => v, .None => fail AssertionFailed.new(ERR_VALIDATION, "c") }
+    let pa = match pedersen_parse_commitment(ca) { .Some(p) => p, .None => fail AssertionFailed.new(ERR_VALIDATION, "pa") }
+    let pb = match pedersen_parse_commitment(cb) { .Some(p) => p, .None => fail AssertionFailed.new(ERR_VALIDATION, "pb") }
+    let pc = match pedersen_parse_commitment(combined) { .Some(p) => p, .None => fail AssertionFailed.new(ERR_VALIDATION, "pc") }
+    assert ec_add(pa, pb) == pc
+}

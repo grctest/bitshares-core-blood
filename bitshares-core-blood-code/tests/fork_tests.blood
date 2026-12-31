@@ -1,0 +1,133 @@
+// Tests for the fork/block lifecycle: push_block, pop_block and reorgs.
+namespace tests.fork
+
+fn chain_db() -> bitshares.chain.Database fails { std.Overflow, bitshares.chain.ChainError } {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000_000_000, bitshares.protocol.asset_id(0)))?
+    db
+}
+
+fn make_block(prev: bitshares.protocol.Ripemd160, timestamp: u32, witness: bitshares.protocol.ObjectId) -> bitshares.protocol.SignedBlock fails { std.Overflow } {
+    let b = bitshares.protocol.SignedBlock {}
+    b.header.header.previous = prev
+    b.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: timestamp }
+    b.header.header.witness = witness
+    b.header.header.transaction_merkle_root = bitshares.protocol.SignedBlock.calculate_merkle_root(b)
+    b
+}
+
+test "push_block extends the chain and pop_block rewinds it" {
+    let db = chain_db()?
+    let w = bitshares.protocol.ObjectId { number: 10 }
+    let genesis_id = db.dynamic_global_property.head_block_id
+    let t0 = db.dynamic_global_property.time.sec_since_epoch
+    let b1 = make_block(genesis_id, t0 + 5, w)?
+    let switched = db.push_block(b1)?
+    assert !switched
+    assert db.head_block_num() == 1
+    let id1 = bitshares.protocol.SignedBlockHeader.id(b1.header)
+    assert db.dynamic_global_property.head_block_id == id1
+    assert db.block_database.contains(id1)
+    // The fork database knows the block.
+    assert db.fork_db.is_known_block(id1)
+
+    let b2 = make_block(id1, t0 + 10, w)?
+    let switched2 = db.push_block(b2)?
+    assert !switched2
+    assert db.head_block_num() == 2
+
+    // Popping rewinds the head to block 1.
+    db.pop_block()?
+    assert db.head_block_num() == 1
+    assert db.dynamic_global_property.head_block_id == id1
+}
+
+test "push_block switches to a longer fork and pops the old branch" {
+    let db = chain_db()?
+    let w = bitshares.protocol.ObjectId { number: 10 }
+    let genesis_id = db.dynamic_global_property.head_block_id
+    let t0 = db.dynamic_global_property.time.sec_since_epoch
+    let b1 = make_block(genesis_id, t0 + 5, w)?
+    let _ = db.push_block(b1)?
+    let id1 = bitshares.protocol.SignedBlockHeader.id(b1.header)
+
+    // Branch A: two blocks
+    let a2 = make_block(id1, t0 + 10, w)?
+    let _ = db.push_block(a2)?
+    let a2_id = bitshares.protocol.SignedBlockHeader.id(a2.header)
+    assert db.head_block_num() == 2
+
+    // Branch B: three blocks (longer), built from block 1
+    let b2 = make_block(id1, t0 + 15, w)?
+    let b2_id = bitshares.protocol.SignedBlockHeader.id(b2.header)
+    let b3 = make_block(b2_id, t0 + 20, w)?
+    let b3_id = bitshares.protocol.SignedBlockHeader.id(b3.header)
+    let sw2 = db.push_block(b2)?
+    assert !sw2
+    assert db.dynamic_global_property.head_block_id == a2_id
+    let sw3 = db.push_block(b3)?
+    assert sw3
+    assert db.head_block_num() == 3
+    assert db.dynamic_global_property.head_block_id == b3_id
+}
+
+test "push_block rejects an unlinked block" {
+    let db = chain_db()?
+    let w = bitshares.protocol.ObjectId { number: 10 }
+    let genesis_id = db.dynamic_global_property.head_block_id
+    let t0 = db.dynamic_global_property.time.sec_since_epoch
+    let b1 = make_block(genesis_id, t0 + 5, w)?
+    let _ = db.push_block(b1)?
+    // A block whose previous is a random unknown id cannot link.
+    let bogus = bitshares.protocol.Ripemd160 {}
+    bogus.bytes[0] = 7
+    let bad = make_block(bogus, t0 + 10, w)?
+    let failed = try {
+        let _ = db.push_block(bad)?
+        false
+    } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert failed
+}
+
+test "apply_block rejects a mismatched merkle root" {
+    let db = chain_db()?
+    let w = bitshares.protocol.ObjectId { number: 10 }
+    let genesis_id = db.dynamic_global_property.head_block_id
+    let t0 = db.dynamic_global_property.time.sec_since_epoch
+    let b1 = make_block(genesis_id, t0 + 5, w)?
+    let bogus_root = bitshares.protocol.Ripemd160 {}
+    bogus_root.bytes[0] = 0xab
+    b1.header.header.transaction_merkle_root = bogus_root
+    let failed = try {
+        db.apply_block(b1)?
+        false
+    } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert failed
+}
+
+test "checkpoints pin block ids" {
+    let db = chain_db()?
+    let w = bitshares.protocol.ObjectId { number: 10 }
+    let genesis_id = db.dynamic_global_property.head_block_id
+    let t0 = db.dynamic_global_property.time.sec_since_epoch
+    let b1 = make_block(genesis_id, t0 + 5, w)?
+    let _ = db.push_block(b1)?
+    let id1 = bitshares.protocol.SignedBlockHeader.id(b1.header)
+    // Adding a checkpoint for a known block succeeds.
+    assert db.add_checkpoints([(1u32, id1)])
+    // A wrong id at the same height is rejected.
+    let wrong = bitshares.protocol.Ripemd160 {}
+    wrong.bytes[1] = 9
+    assert !db.add_checkpoints([(2u32, wrong)])
+    assert db.checkpoints.lookup(1) is .Some(_)
+}

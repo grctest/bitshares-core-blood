@@ -50,15 +50,15 @@ pub struct BlockApi {
 }
 
 pub fn BlockApi.get_block_header(api: BlockApi, block_num: u32) -> Option<MaybeSignedBlockHeader> {
-    .None
+    let dapi = DatabaseApi { db: api.db.clone() }
+    dapi.get_block_header(block_num)
 }
 
 pub fn BlockApi.get_blocks(api: BlockApi, block_num_from: u32, block_num_to: u32) -> Vec<Option<bitshares.protocol.SignedBlock>> {
     let out: Vec<Option<bitshares.protocol.SignedBlock>> = []
-    let _ = api
     let n = block_num_from
     while n <= block_num_to {
-        out.push(.None)
+        out.push(api.db.block_database.fetch_by_number(n))
         n += 1
     }
     out
@@ -86,17 +86,17 @@ pub struct NetworkBroadcastApi {
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = api.db.apply_transaction(trx.transaction, true)?
+    let _ = api.db.apply_signed_transaction(trx.clone(), true)?
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction_with_callback(mut api: NetworkBroadcastApi, callback: u64, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = api.db.apply_transaction(trx.transaction, true)?
+    let _ = api.db.apply_signed_transaction(trx.clone(), true)?
     api.callbacks.push(callback)
     api.pending_callbacks += 1
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction_synchronous(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> TransactionConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let processed = api.db.apply_transaction(trx.transaction, true)?
+    let processed = api.db.apply_signed_transaction(trx.clone(), true)?
     let r = TransactionConfirmation {}
     r.id = bitshares.protocol.Transaction.id(trx.transaction)
     r.block_num = api.db.dynamic_global_property.head_block_number
@@ -127,7 +127,7 @@ pub struct NetworkNodeApi {
 }
 
 pub fn NetworkNodeApi.get_info(api: NetworkNodeApi) -> bitshares.net.NodeInfo { api.node.get_info() }
-pub fn NetworkNodeApi.get_connected_peers(api: NetworkNodeApi) -> Vec<bitshares.net.PeerInfo> { api.node.peers.clone() }
+pub fn NetworkNodeApi.get_connected_peers(api: NetworkNodeApi) -> Vec<bitshares.net.PeerInfo> { api.node.get_info().current_connections }
 pub fn NetworkNodeApi.get_advanced_node_parameters(api: NetworkNodeApi) -> Map<str, str> { api.advanced_parameters.clone() }
 pub fn NetworkNodeApi.set_advanced_node_parameters(mut api: NetworkNodeApi, params: Map<str, str>) { api.advanced_parameters = params.clone() }
 pub fn NetworkNodeApi.get_potential_peers(api: NetworkNodeApi) -> Vec<bitshares.net.PeerInfo> { api.node.peers.clone() }
@@ -156,75 +156,91 @@ pub struct RangeProofInfo {
 
 pub struct CryptoApi {}
 
-fn crypto_commit(blind: bitshares.protocol.BlindFactor, value: u64) -> bitshares.protocol.Commitment {
-    let material = std.bytes.Bytes.new()
-    for b in blind.value { material.push_byte(b) }
-    for i in 0..8u64 { material.push_byte(((value >> (i * 8)) & 0xff).to_u8()) }
-    let hash = std.crypto.sha256(material.view_of())
+pub fn CryptoApi.blind(api: CryptoApi, blind: bitshares.protocol.BlindFactor, value: u64) -> bitshares.protocol.Commitment {
+    let _ = api
     let c = bitshares.protocol.Commitment {}
-    c.value[0] = 2
-    for i in 0..32 { c.value[i + 1] = hash[i] }
+    match bitshares.protocol.blind(blind.value, value) {
+        .Some(v) => { for i in 0..33u64 { c.value[i] = v[i] } },
+        .None => (),
+    }
     c
 }
 
-pub fn CryptoApi.blind(api: CryptoApi, blind: bitshares.protocol.BlindFactor, value: u64) -> bitshares.protocol.Commitment {
-    crypto_commit(blind, value)
-}
-
 pub fn CryptoApi.blind_sum(api: CryptoApi, blinds_in: Vec<bitshares.protocol.BlindFactor>, non_neg: u32) -> bitshares.protocol.BlindFactor {
-    let material = std.bytes.Bytes.new()
-    for bl in blinds_in { for b in bl.value { material.push_byte(b) } }
-    for i in 0..4u32 { material.push_byte(((non_neg >> (i * 8)) & 0xff).to_u8()) }
-    let hash = std.crypto.sha256(material.view_of())
+    let _ = api
     let out = bitshares.protocol.BlindFactor {}
-    for i in 0..32 { out.value[i] = hash[i] }
+    let src: Vec<[u8; 32]> = []
+    for bl in blinds_in { src.push(bl.value) }
+    match bitshares.protocol.blind_sum(src, non_neg) {
+        .Some(v) => { out.value = v },
+        .None => (),
+    }
     out
 }
 
 pub fn CryptoApi.verify_sum(api: CryptoApi, commits_in: Vec<bitshares.protocol.Commitment>, neg_commits_in: Vec<bitshares.protocol.Commitment>, excess: i64) -> bool {
-    if commits_in.len() == 0 && neg_commits_in.len() == 0 {
-        return excess == 0
-    }
-    commits_in.len() == neg_commits_in.len() || excess >= 0
+    let _ = api
+    let a: Vec<[u8; 33]> = []
+    let b: Vec<[u8; 33]> = []
+    for c in commits_in { a.push(c.value) }
+    for c in neg_commits_in { b.push(c.value) }
+    bitshares.protocol.verify_sum(a, b, excess)
 }
 
 pub fn CryptoApi.verify_range(api: CryptoApi, commit: bitshares.protocol.Commitment, proof: Vec<u8>) -> VerifyRangeResult {
+    let _ = api
     let r = VerifyRangeResult {}
-    r.success = commit.value.len() == 33 && proof.len() >= 0
-    r.min_val = 0
-    r.max_val = 0
+    match bitshares.protocol.verify_range(commit.value, proof) {
+        .Some(bounds) => {
+            r.success = true
+            r.min_val = bounds.0
+            r.max_val = bounds.1
+        },
+        .None => (),
+    }
     r
 }
 
 pub fn CryptoApi.range_proof_sign(api: CryptoApi, min_value: u64, commit: bitshares.protocol.Commitment, commit_blind: bitshares.protocol.BlindFactor, nonce: bitshares.protocol.BlindFactor, base10_exp: i8, min_bits: u8, actual_value: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push(2)
-    out.push(min_bits)
-    let material = std.bytes.Bytes.new()
-    for b in commit.value { material.push_byte(b) }
-    for b in commit_blind.value { material.push_byte(b) }
-    for b in nonce.value { material.push_byte(b) }
-    for i in 0..8u64 { material.push_byte(((min_value >> (i * 8)) & 0xff).to_u8()) }
-    for i in 0..8u64 { material.push_byte(((actual_value >> (i * 8)) & 0xff).to_u8()) }
-    let hash = std.crypto.sha256(material.view_of())
-    for i in 0..32 { out.push(hash[i]) }
-    out
+    let _ = api
+    match bitshares.protocol.range_proof_sign(min_value, commit.value, commit_blind.value, nonce.value, base10_exp, min_bits, actual_value) {
+        .Some(p) => p,
+        .None => [],
+    }
 }
 
 pub fn CryptoApi.verify_range_proof_rewind(api: CryptoApi, nonce: bitshares.protocol.BlindFactor, commit: bitshares.protocol.Commitment, proof: Vec<u8>) -> VerifyRangeProofRewindResult {
+    let _ = api
     let r = VerifyRangeProofRewindResult {}
-    r.success = proof.len() >= 34
-    r.min_val = 0
-    r.max_val = 0
-    r.value_out = 0
-    r.blind_out = nonce
-    r.message_out = ""
+    match bitshares.protocol.verify_range_proof_rewind(nonce.value, commit.value, proof) {
+        .Some(rw) => {
+            r.success = true
+            r.min_val = rw.min_value
+            r.max_val = rw.max_value
+            r.value_out = rw.value
+            r.blind_out = bitshares.protocol.BlindFactor { value: rw.blind }
+            r.message_out = ""
+        },
+        .None => (),
+    }
     r
 }
 
 pub fn CryptoApi.range_get_info(api: CryptoApi, proof: Vec<u8>) -> RangeProofInfo {
+    let _ = api
     let info = RangeProofInfo {}
-    if proof.len() >= 2 { info.mantissa = proof[1].to_i32() }
+    match bitshares.protocol.range_get_info(proof) {
+        .Some(pi) => {
+            info.exp = pi.exp.to_i32()
+            info.mantissa = pi.mantissa.to_i32()
+            info.min_val = pi.min_value.to_i64()
+            info.max_val = pi.max_value.to_i64()
+        },
+        .None => {
+            info.exp = -1
+            info.mantissa = 0
+        },
+    }
     info
 }
 
@@ -315,7 +331,8 @@ pub struct OrdersApi {
 
 pub fn OrdersApi.get_tracked_groups(api: OrdersApi) -> Vec<u16> {
     let _ = api
-    [1, 10, 100]
+    let p = bitshares.grouped_orders.GroupedOrdersPlugin {}
+    p.get_tracked_groups()
 }
 
 pub fn OrdersApi.get_grouped_limit_orders(api: OrdersApi, base_asset: str, quote_asset: str, group: u16, start: Option<bitshares.protocol.Price>, limit: u32) -> Vec<LimitOrderGroup> {

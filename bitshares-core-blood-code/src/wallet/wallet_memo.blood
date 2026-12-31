@@ -1,24 +1,48 @@
 // Memo and signed-message helpers from graphene/wallet/wallet.cpp
 namespace bitshares.wallet
 
+/// Build an encrypted memo exactly as `memo_data::set_message` does, using the
+/// wallet's stored private key for `from` and the recipient's memo key.
 pub fn WalletApi.sign_memo(api: WalletApi, from: str, to: str, memo: str) -> bitshares.protocol.MemoData {
     let md = bitshares.protocol.MemoData {}
-    match api.get_account(from) {
-        .Some(a) => md.from = a.options.memo_key,
-        .None => (),
+    let from_key = match api.get_account(from) {
+        .Some(a) => a.options.memo_key,
+        .None => bitshares.protocol.PublicKey {},
     }
     match api.get_account(to) {
         .Some(a) => md.to = a.options.memo_key,
         .None => (),
     }
-    md.message = std.bytes.of_str(memo)
-    md.nonce = 0
+    match api.impl.keys.lookup(from_key) {
+        .Some(pk) => {
+            let recipient = md.to
+            try { md.set_message(pk, recipient, memo, 0)? } catch {
+                bitshares.protocol.AssertionFailed { .. } => (),
+            }
+        },
+        .None => {
+            try { md.set_message(bitshares.protocol.PrivateKey {}, bitshares.protocol.PublicKey {}, memo, 0)? } catch {
+                bitshares.protocol.AssertionFailed { .. } => (),
+            }
+        },
+    }
     md
 }
 
+/// Decrypt a memo with the wallet's private key (C++ `get_message`).
 pub fn WalletApi.read_memo(api: WalletApi, memo: bitshares.protocol.MemoData) -> str {
-    let _ = api
-    std.text.from_utf8(memo.message.clone()) ?? ""
+    match api.impl.keys.lookup(memo.to) {
+        .Some(pk) => try {
+            memo.get_message(pk, memo.from)?
+        } catch {
+            bitshares.protocol.AssertionFailed { .. } => "",
+        },
+        .None => try {
+            memo.get_message(bitshares.protocol.PrivateKey {}, memo.from)?
+        } catch {
+            bitshares.protocol.AssertionFailed { .. } => "",
+        },
+    }
 }
 
 pub fn WalletApi.sign_message(api: WalletApi, signer: str, message: str) -> SignedMessage {

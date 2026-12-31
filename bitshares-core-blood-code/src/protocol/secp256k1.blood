@@ -726,3 +726,18 @@ test "secp256k1 RFC6979 known vector verify" {
     assert rec is .Some(_)
     match rec { .Some(k) => assert k == pubkey, .None => assert false }
 }
+
+pub fn secp256k1_shared_secret(priv_bytes: [u8; 32], pubkey: PublicKey) -> Option<[u8; 32]> {
+    let point = match parse_public_point(pubkey) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let scalar = bi_from_bytes_be(priv_bytes)
+    let n = secp_n()
+    if scalar == bi_z() || scalar >= n { return .None }
+    let shared = ec_scalar_mul(scalar, point)
+    if shared.infinity { return .None }
+    // fc get_shared_secret hashes the compressed shared
+    // point with its prefix byte stripped, i.e. the 32-byte x coordinate.
+    .Some(fe_to_bytes32(shared.x))
+}

@@ -27,12 +27,33 @@ pub fn TransferOperation.validate(op: TransferOperation) -> () fails { Assertion
     if op.from == op.to { fail AssertionFailed.new(ERR_INVALID_OPERATION, "from and to must differ") }
 }
 
-pub fn TransferOperation.calculate_fee(op: TransferOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    // memo size contributes kbyte fee; inline payload bytes approximated from memo message
-    let memo_len: u64 = match op.memo {
-        .Some(m) => m.message.len(),
-        .None => 0,
+pub fn OverrideTransferOperation.validate(op: OverrideTransferOperation) -> () fails { AssertionFailed } {
+    if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_OPERATION, "amount must be positive") }
+    if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.from == op.to { fail AssertionFailed.new(ERR_INVALID_OPERATION, "from and to must differ") }
+    if op.issuer == op.from { fail AssertionFailed.new(ERR_INVALID_OPERATION, "issuer must differ from from") }
+}
+
+/// Exact fc::raw::pack_size(optional<memo_data>) including the 1-byte optional marker.
+fn optional_memo_packed_size(memo: Option<MemoData>) -> u64 {
+    let w = Writer.new()
+    match memo {
+        .Some(m) => { w.write_bool(true); w.write_memo_data(m) },
+        .None => w.write_bool(false),
     }
-    let fee_base: u64 = if fee > 0 { fee } else { 20 * GRAPHENE_BLOCKCHAIN_PRECISION }
-    fee_base + calculate_data_fee(memo_len, price_per_kbyte.to_u64())
+    w.finish().len()
+}
+
+pub fn TransferOperation.calculate_fee(op: TransferOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    if op.memo is .Some(_) {
+        return fee + calculate_data_fee(optional_memo_packed_size(op.memo), price_per_kbyte.to_u64())
+    }
+    fee
+}
+
+pub fn OverrideTransferOperation.calculate_fee(op: OverrideTransferOperation, fee: u64, price_per_kbyte: u32) -> u64 {
+    if op.memo is .Some(_) {
+        return fee + calculate_data_fee(optional_memo_packed_size(op.memo), price_per_kbyte.to_u64())
+    }
+    fee
 }

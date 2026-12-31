@@ -2,7 +2,7 @@ namespace tests.wallet
 
 test "wallet registers accounts and transfers balances" {
     let db = bitshares.chain.Database.new()
-    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(2_000_000, bitshares.protocol.asset_id(0)))?
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000_000_000, bitshares.protocol.asset_id(0)))?
     let api = bitshares.wallet.WalletApi.new(db)
     api.impl.unlocked = true
     let _trx1 = api.create_account_with_brain_key("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi", "alice.bob", "committee-account", "committee-account", true)?
@@ -17,6 +17,7 @@ test "wallet registers accounts and transfers balances" {
 
 test "wallet creates asset and issues supply" {
     let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000_000_000, bitshares.protocol.asset_id(0)))?
     let api = bitshares.wallet.WalletApi.new(db)
     api.impl.unlocked = true
     let common = bitshares.protocol.AssetOptions {}
@@ -33,7 +34,7 @@ test "wallet creates asset and issues supply" {
 
 test "wallet builder creates and signs transaction" {
     let db = bitshares.chain.Database.new()
-    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000_000, bitshares.protocol.asset_id(0)))?
     let api = bitshares.wallet.WalletApi.new(db)
     api.impl.unlocked = true
     let handle = api.begin_builder_transaction()
@@ -63,9 +64,13 @@ test "wallet signs messages and derives brain keys" {
 
 test "wallet votes and proposals helpers" {
     let db = bitshares.chain.Database.new()
+    db.node_properties.skip_flags = bitshares.chain.SKIP_TRANSACTION_SIGNATURES
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000_000_000, bitshares.protocol.asset_id(0)))?
     let api = bitshares.wallet.WalletApi.new(db)
     api.impl.unlocked = true
     let _ = api.create_account_with_brain_key("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi", "voter.one", "committee-account", "committee-account", true)?
+    let voter_id = api.get_account_id("voter.one") ?? bitshares.protocol.account_id(0)
+    api.impl.db.adjust_balance(voter_id, bitshares.protocol.Asset.new(1_000_000_000, bitshares.protocol.asset_id(0)))? 
     // Create a witness for committee-account and vote for it.
     let wop = bitshares.protocol.WitnessCreateOperation {}
     wop.witness_account = bitshares.protocol.account_id(0)

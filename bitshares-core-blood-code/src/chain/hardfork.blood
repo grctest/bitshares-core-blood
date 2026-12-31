@@ -15,6 +15,7 @@ pub const HARDFORK_607_TIME: u32 = 1458752400
 pub const HARDFORK_613_TIME: u32 = 1458752400
 pub const HARDFORK_615_TIME: u32 = 1458752400
 pub const HARDFORK_BSIP_40_TIME: u32 = 1893456000
+pub const HARDFORK_CORE_1774_TIME: u32 = 1596117300
 pub const HARDFORK_BSIP_48_75_TIME: u32 = 1596117300
 pub const HARDFORK_BSIP_77_TIME: u32 = 1596117300
 pub const HARDFORK_BSIP_81_TIME: u32 = 1596117300
@@ -112,6 +113,26 @@ pub fn operation_hardfork_check(op_tag: u8, now: bitshares.protocol.TimePointSec
 
 pub fn operation_hardfork_check_op(op: bitshares.protocol.Operation, now: bitshares.protocol.TimePointSec) -> bool {
     operation_hardfork_check(op.tag(), now)
+}
+
+/// Mirror of the HARDFORK_*_PASSED macros: block time has reached the fork.
+pub fn hardfork_bsip_48_75_passed(now: bitshares.protocol.TimePointSec) -> bool {
+    hardfork_passed(now, HARDFORK_BSIP_48_75_TIME)
+}
+pub fn hardfork_bsip_77_passed(now: bitshares.protocol.TimePointSec) -> bool {
+    hardfork_passed(now, HARDFORK_BSIP_77_TIME)
+}
+pub fn hardfork_bsip_81_passed(now: bitshares.protocol.TimePointSec) -> bool {
+    hardfork_passed(now, HARDFORK_BSIP_81_TIME)
+}
+pub fn hardfork_core_2281_passed(next_maintenance_time: bitshares.protocol.TimePointSec) -> bool {
+    hardfork_next_maintenance_passed(next_maintenance_time, HARDFORK_CORE_2281_TIME)
+}
+pub fn hardfork_core_2467_passed(next_maintenance_time: bitshares.protocol.TimePointSec) -> bool {
+    hardfork_next_maintenance_passed(next_maintenance_time, HARDFORK_CORE_2467_TIME)
+}
+pub fn hardfork_core_bsip64_passed(now: bitshares.protocol.TimePointSec) -> bool {
+    hardfork_passed(now, HARDFORK_CORE_BSIP64_TIME)
 }
 
 test "hardfork constants and operation gating" {

@@ -118,6 +118,12 @@ pub fn Price.min_price(base: ObjectId, quote: ObjectId) -> Price {
     Price { base: Asset.new(1, base), quote: Asset.new(GRAPHENE_MAX_SHARE_SUPPLY, quote) }
 }
 
+/// `price::max()` instance: the maximum representable price for these assets.
+pub fn Price.max(p: Price) -> Price { Price.max_price(p.base.asset_id, p.quote.asset_id) }
+
+/// `price::min()` instance: the minimum representable price for these assets.
+pub fn Price.min(p: Price) -> Price { Price.min_price(p.base.asset_id, p.quote.asset_id) }
+
 /// asset * price, rounding down.
 pub fn Price.mul_asset(p: Price, amount: Asset) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
     if amount.asset_id == p.base.asset_id {
@@ -135,7 +141,12 @@ pub fn Price.mul_asset(p: Price, amount: Asset) -> Asset fails { AssertionFailed
     }
 }
 
-/// asset.multiply_and_round_up(price)
+/// asset.multiply_and_round_up(price): the C++ name for mul_price_round_up.
+pub fn Asset.multiply_and_round_up(amount: Asset, p: Price) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
+    Asset.mul_price_round_up(amount, p)?
+}
+
+/// asset.mul_price_round_up(price): multiply and round up.
 pub fn Asset.mul_price_round_up(amount: Asset, p: Price) -> Asset fails { AssertionFailed, std.DivByZero, std.Overflow } {
     if amount.asset_id == p.base.asset_id {
         if p.base.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "base amount must be positive") }
@@ -150,6 +161,29 @@ pub fn Asset.mul_price_round_up(amount: Asset, p: Price) -> Asset fails { Assert
     } else {
         fail AssertionFailed.new(ERR_INVALID_ASSET_PRICE, "invalid asset::multiply_and_round_up(price)")
     }
+}
+
+fn bi_from_u64(v: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(v) }
+fn bi_from_i64(v: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(v) }
+fn bi_gcd(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let x = a.abs()
+    let y = b.abs()
+    while !y.is_zero() {
+        let pair = x.div_rem(y) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+        x = y
+        y = pair.1
+    }
+    x
+}
+fn rat_reduce(num: std.bigint.BigInt, den: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let n = num.abs()
+    let d = den.abs()
+    let g = bi_gcd(n, d)
+    if g.is_zero() { return (std.bigint.BigInt.zero(), std.bigint.BigInt.one()) }
+    (n.div(g) ?? n, d.div(g) ?? d)
+}
+fn bi_min(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    if a < b { a.clone() } else { b.clone() }
 }
 
 fn shrink_u128_pair(num: U128, den: U128) -> (U128, U128) {
@@ -171,29 +205,75 @@ fn shrink_u128_pair(num: U128, den: U128) -> (U128, U128) {
     (n, d)
 }
 
-/// price * rational; matches operator*(price, ratio_type) with shrinking to max share supply.
+/// price * rational; exact C++ boost::rational<uint128_t> semantics.
 pub fn Price.mul_ratio(p: Price, r_num: i64, r_den: i64) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
     Price.validate(p, false)?
     if r_num <= 0 || r_den <= 0 { fail AssertionFailed.new(ERR_INVALID_PRICE, "ratio must be positive") }
     if r_num == r_den { return p }
-    let g = gcd_u64(r_num.to_u64(), r_den.to_u64())
-    let rn0 = (r_num.to_u64() / g)
-    let rd0 = (r_den.to_u64() / g)
-    let gbase = gcd_u64(p.base.amount.to_u64(), p.quote.amount.to_u64())
-    let b0 = p.base.amount.to_u64() / gbase
-    let q0 = p.quote.amount.to_u64() / gbase
-    let gc1 = gcd_u64(b0, rd0)
-    let b1 = b0 / gc1
-    let rd1 = rd0 / gc1
-    let gc2 = gcd_u64(q0, rn0)
-    let q1 = q0 / gc2
-    let rn1 = rn0 / gc2
-    let num = mul_u128(b1, rn1)
-    let den = mul_u128(q1, rd1)
-    let (sn, sd) = shrink_u128_pair(num, den)
-    let n = match sn.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
-    let d = match sd.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
-    let np = Price.from_assets(Asset.new(n.to_i64(), p.base.asset_id), Asset.new(d.to_i64(), p.quote.asset_id))?
+    let pn = bi_from_i64(p.base.amount)
+    let pd = bi_from_i64(p.quote.amount)
+    let rn = bi_from_i64(r_num)
+    let rd = bi_from_i64(r_den)
+    let (ocp_n, ocp_d) = rat_reduce(pn.mul(rn), pd.mul(rd))
+    let mut_cp_n = ocp_n.clone()
+    let mut_cp_d = ocp_d.clone()
+    let max = bi_from_u64(GRAPHENE_MAX_SHARE_SUPPLY.to_u64())
+    let one = std.bigint.BigInt.one()
+    let shrinked = false
+    let using_max = false
+    while mut_cp_n > max || mut_cp_d > max {
+        if mut_cp_n == one {
+            mut_cp_n = one
+            mut_cp_d = max.clone()
+            using_max = true
+            break
+        } else if mut_cp_d == one {
+            mut_cp_n = max.clone()
+            mut_cp_d = one
+            using_max = true
+            break
+        } else {
+            let r = rat_reduce(mut_cp_n.shr(1), mut_cp_d.shr(1))
+            mut_cp_n = r.0
+            mut_cp_d = r.1
+            shrinked = true
+        }
+    }
+    if shrinked {
+        let num0 = ocp_n.clone()
+        let den0 = ocp_d.clone()
+        if num0.is_zero() || den0.is_zero() { fail AssertionFailed.new(ERR_INVALID_PRICE, "Internal error") }
+        let ncp_n = std.bigint.BigInt.one()
+        let ncp_d = std.bigint.BigInt.one()
+        if num0 > den0 {
+            ncp_n = bi_min(num0.div(den0) ?? num0, max.clone())
+            ncp_d = std.bigint.BigInt.one()
+        } else {
+            ncp_n = std.bigint.BigInt.one()
+            ncp_d = bi_min(den0.div(num0) ?? den0, max.clone())
+        }
+        if ncp_n == max || ncp_d == max {
+            mut_cp_n = ncp_n
+            mut_cp_d = ncp_d
+        } else {
+            // Compare |ncp - ocp| and |cp - ocp|.
+            let d1_num = ncp_n.mul(ocp_d.clone()).sub(ocp_n.clone().mul(ncp_d.clone())).abs()
+            let d1_den = ncp_d.clone().mul(ocp_d.clone())
+            let d2_num = mut_cp_n.mul(ocp_d.clone()).sub(ocp_n.clone().mul(mut_cp_d.clone())).abs()
+            let d2_den = mut_cp_d.clone().mul(ocp_d.clone())
+            if d1_num.mul(d2_den) < d2_num.mul(d1_den) {
+                mut_cp_n = ncp_n
+                mut_cp_d = ncp_d
+            }
+        }
+    }
+    let n = mut_cp_n.to_i64_checked()?
+    let d = mut_cp_d.to_i64_checked()?
+    let np = Price.from_assets(Asset.new(n, p.base.asset_id), Asset.new(d, p.quote.asset_id))?
+    if shrinked || using_max {
+        let flipped = if r_num > r_den { np.lt_price(p) } else { np.gt_price(p) }
+        if flipped { return p }
+    }
     Price.validate(np, false)?
     np
 }
@@ -207,21 +287,23 @@ pub fn Price.div_ratio(p: Price, r_num: i64, r_den: i64) -> Price fails { std.Di
 /// Legacy pre-HF-1270 call price calculation.
 pub fn Price.call_price(debt: Asset, collateral: Asset, collateral_ratio: u16) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
     if collateral.amount <= 0 || debt.amount <= 0 { fail AssertionFailed.new(ERR_INVALID_PRICE, "amounts must be positive") }
-    let num = mul_u128(debt.amount.to_u64(), collateral_ratio.to_u64())
-    let den = mul_u128(collateral.amount.to_u64(), GRAPHENE_COLLATERAL_RATIO_DENOM)
-    // reduce if both even by gcd on low values (approximate boost rational normalization)
-    let mut_n = num
-    let mut_d = den
-    while mut_n.hi == 0 && mut_d.hi == 0 {
-        let g = gcd_u64(mut_n.lo, mut_d.lo)
-        if g <= 1 { break }
-        mut_n = U128.from_u64(mut_n.lo / g)
-        mut_d = U128.from_u64(mut_d.lo / g)
+    let ratio = rat_reduce(
+        bi_from_i64(debt.amount).mul(bi_from_u64(collateral_ratio.to_u64())),
+        bi_from_i64(collateral.amount).mul(bi_from_u64(GRAPHENE_COLLATERAL_RATIO_DENOM))
+    )
+    let mut_n = ratio.0.clone()
+    let mut_d = ratio.1.clone()
+    let max = bi_from_u64(GRAPHENE_MAX_SHARE_SUPPLY.to_u64())
+    while mut_n > max || mut_d > max {
+        let n2 = mut_n.shr(1).add(std.bigint.BigInt.one())
+        let d2 = mut_d.shr(1).add(std.bigint.BigInt.one())
+        let r2 = rat_reduce(n2, d2)
+        mut_n = r2.0
+        mut_d = r2.1
     }
-    let (pn, pd) = shrink_u128_pair(mut_n, mut_d)
-    let n = match pn.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
-    let d = match pd.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
-    Price.from_assets(Asset.new(d.to_i64(), collateral.asset_id), Asset.new(n.to_i64(), debt.asset_id))? 
+    let n = mut_n.to_i64_checked()?
+    let d = mut_d.to_i64_checked()?
+    Price.from_assets(Asset.new(d, collateral.asset_id), Asset.new(n, debt.asset_id))?
 }
 
 @derive(Copy, Eq)
@@ -248,27 +330,31 @@ pub fn PriceFeed.is_for(pf: PriceFeed, asset: ObjectId) -> bool {
 
 pub fn PriceFeed.max_short_squeeze_price_before_hf_1270(pf: PriceFeed) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
     let sp = pf.settlement_price
-    let num = mul_u128(sp.base.amount.to_u64(), GRAPHENE_COLLATERAL_RATIO_DENOM)
-    let den = mul_u128(sp.quote.amount.to_u64(), pf.maximum_short_squeeze_ratio.to_u64())
-    let mut_n = num
-    let mut_d = den
-    while mut_n.hi == 0 && mut_d.hi == 0 {
-        let g = gcd_u64(mut_n.lo, mut_d.lo)
-        if g <= 1 { break }
-        mut_n = U128.from_u64(mut_n.lo / g)
-        mut_d = U128.from_u64(mut_d.lo / g)
+    let ratio = rat_reduce(
+        bi_from_i64(sp.base.amount).mul(bi_from_u64(GRAPHENE_COLLATERAL_RATIO_DENOM)),
+        bi_from_i64(sp.quote.amount).mul(bi_from_u64(pf.maximum_short_squeeze_ratio.to_u64()))
+    )
+    let mut_n = ratio.0.clone()
+    let mut_d = ratio.1.clone()
+    let max = bi_from_u64(GRAPHENE_MAX_SHARE_SUPPLY.to_u64())
+    while mut_n > max || mut_d > max {
+        // (x >> 1) + (x & 1)
+        let n2 = mut_n.shr(1).add(if (mut_n.rem(std.bigint.BigInt.from_u64(2)) ?? std.bigint.BigInt.zero()) == std.bigint.BigInt.one() { std.bigint.BigInt.one() } else { std.bigint.BigInt.zero() })
+        let d2 = mut_d.shr(1).add(if (mut_d.rem(std.bigint.BigInt.from_u64(2)) ?? std.bigint.BigInt.zero()) == std.bigint.BigInt.one() { std.bigint.BigInt.one() } else { std.bigint.BigInt.zero() })
+        let r2 = rat_reduce(n2, d2)
+        mut_n = r2.0
+        mut_d = r2.1
     }
-    let (pn, pd) = shrink_u128_pair(mut_n, mut_d)
-    let n = match pn.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
-    let d = match pd.to_u64_checked() { .Some(v) => v, .None => fail std.Overflow {} }
-    Price.from_assets(Asset.new(n.to_i64(), sp.base.asset_id), Asset.new(d.to_i64(), sp.quote.asset_id))?
+    let n = mut_n.to_i64_checked()?
+    let d = mut_d.to_i64_checked()?
+    Price.from_assets(Asset.new(n, sp.base.asset_id), Asset.new(d, sp.quote.asset_id))?
 }
 
 pub fn PriceFeed.max_short_squeeze_price(pf: PriceFeed) -> Price fails { std.DivByZero, std.Overflow, AssertionFailed } {
     Price.mul_ratio(pf.settlement_price, GRAPHENE_COLLATERAL_RATIO_DENOM.to_i64(), pf.maximum_short_squeeze_ratio.to_i64())?
 }
 
-fn margin_call_numerator(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> u16 {
+pub fn PriceFeed.get_margin_call_price_numerator(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> u16 {
     let mcfr: u16 = margin_call_fee_ratio ?? 0
     let numerator: u16 = if mcfr < pf.maximum_short_squeeze_ratio {
         pf.maximum_short_squeeze_ratio - mcfr
@@ -283,7 +369,7 @@ fn margin_call_numerator(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> u
 }
 
 pub fn PriceFeed.margin_call_order_ratio(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> Ratio {
-    let n = margin_call_numerator(pf, margin_call_fee_ratio)
+    let n = pf.get_margin_call_price_numerator(margin_call_fee_ratio)
     Ratio { numerator: n.to_i64(), denominator: GRAPHENE_COLLATERAL_RATIO_DENOM.to_i64() }
 }
 
@@ -293,7 +379,7 @@ pub fn PriceFeed.margin_call_order_price(pf: PriceFeed, margin_call_fee_ratio: O
 }
 
 pub fn PriceFeed.margin_call_pays_ratio(pf: PriceFeed, margin_call_fee_ratio: Option<u16>) -> Ratio {
-    let n = margin_call_numerator(pf, margin_call_fee_ratio)
+    let n = pf.get_margin_call_price_numerator(margin_call_fee_ratio)
     Ratio { numerator: n.to_i64(), denominator: pf.maximum_short_squeeze_ratio.to_i64() }
 }
 

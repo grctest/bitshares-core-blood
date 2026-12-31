@@ -3,7 +3,31 @@ namespace bitshares.chain
 
 pub fn apply_asset_create(mut db: Database, op: bitshares.protocol.AssetCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.AssetCreateOperation.validate(op)?
+    let now = db.head_block_time()
+    let next_maint_time = db.dynamic_global_property.next_maintenance_time
+    check_asset_options_hf_1774(now, op.common_options)?
+    check_asset_options_hf_bsip_48_75(now, op.common_options)?
+    check_asset_options_hf_bsip81(now, op.common_options)?
+    check_asset_options_hf_core2281(next_maint_time, op.common_options)?
+    check_asset_options_hf_core2467(next_maint_time, op.common_options)?
+    match op.bitasset_opts {
+        .Some(bo) => {
+            check_bitasset_options_hf_bsip_48_75(now, bo)?
+            check_bitasset_options_hf_bsip74(now, bo)?
+            check_bitasset_options_hf_bsip77(now, bo)?
+            check_bitasset_options_hf_bsip87(now, bo)?
+            check_bitasset_opts_hf_core2467(next_maint_time, bo)?
+        },
+        .None => (),
+    }
+    if hardfork_core_2281_passed(next_maint_time) {
+        bitshares.protocol.AssetOptions.validate_flags(op.common_options, op.bitasset_opts is .Some(_), true)?
+    } else if hardfork_bsip_48_75_passed(now) {
+        bitshares.protocol.AssetOptions.validate_flags(op.common_options, op.bitasset_opts is .Some(_), false)?
+    }
     let _issuer = db.require_account(op.issuer)?
+    let core = bitshares.protocol.asset_id(0)
+    if op.bitasset_opts is .Some(bo) { let _ = db.require_asset(bo.short_backing_asset)? }
     if (asset_by_symbol(db, op.symbol)) is .Some(_) {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset symbol already exists: ${op.symbol}")
     }
@@ -43,9 +67,87 @@ pub fn apply_asset_create(mut db: Database, op: bitshares.protocol.AssetCreateOp
 
 pub fn apply_asset_update(mut db: Database, op: bitshares.protocol.AssetUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.AssetUpdateOperation.validate(op)?
+    let now = db.head_block_time()
+    let next_maint_time = db.dynamic_global_property.next_maintenance_time
+    check_asset_options_hf_1774(now, op.new_options)?
+    check_asset_options_hf_bsip_48_75(now, op.new_options)?
+    check_asset_options_hf_bsip81(now, op.new_options)?
+    check_asset_options_hf_core2281(next_maint_time, op.new_options)?
+    check_asset_options_hf_core2467(next_maint_time, op.new_options)?
+    check_asset_update_extensions_hf_bsip_48_75(now, op)?
     let asset = db.require_asset(op.asset_to_update)?
     if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
     let old_options = asset.options.clone()
+    let is_mia = asset.is_market_issued()
+    if hardfork_core_2281_passed(next_maint_time) {
+        bitshares.protocol.AssetOptions.validate_flags(op.new_options, is_mia, true)?
+    } else if hardfork_bsip_48_75_passed(now) {
+        bitshares.protocol.AssetOptions.validate_flags(op.new_options, is_mia, false)?
+    }
+    if !is_mia && (op.new_options.issuer_permissions & bitshares.protocol.NON_UIA_ONLY_ISSUER_PERMISSION_MASK) != 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Unable to set non-UIA issuer permission bits on UIA")
+    }
+    let dyn = db.require_dynamic(asset.id)?
+    let enabled_mask = old_options.get_enabled_issuer_permissions_mask()
+    let new_enabled = op.new_options.get_enabled_issuer_permissions_mask()
+    if dyn.current_supply != 0 {
+        if (new_enabled & ~enabled_mask) != 0 {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot reinstate previously revoked issuer permissions")
+        }
+        if op.new_precision is .Some(_) {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot update precision if current supply is non-zero")
+        }
+        if dyn.current_supply > op.new_options.max_supply {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Max supply should not be smaller than current supply")
+        }
+    }
+    let flags_diff = (op.new_options.flags ^ old_options.flags) & (if is_mia { bitshares.protocol.VALID_FLAGS_MASK } else { bitshares.protocol.UIA_VALID_FLAGS_MASK })
+    if (flags_diff & ~enabled_mask) != 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Flag change is forbidden by issuer permissions")
+    }
+    if !asset.can_update_max_supply() && old_options.max_supply != op.new_options.max_supply {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not update max supply")
+    }
+    match op.new_issuer {
+        .Some(ni) => {
+            let _ = db.require_account(ni)?
+            if ni.is_null() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "invalid new issuer") }
+        },
+        .None => (),
+    }
+    if (old_options.flags & bitshares.protocol.ASSET_FLAG_DISABLE_FORCE_SETTLE) == 0
+        && (op.new_options.flags & bitshares.protocol.ASSET_FLAG_DISABLE_FORCE_SETTLE) != 0 {
+        let fs_ids = db.force_settlements.keys()
+        for fid in fs_ids {
+            match db.force_settlements.lookup(fid) {
+                .Some(fs) => {
+                    if fs.balance.asset_id == asset.id {
+                        let owner = fs.owner
+                        let amount = fs.balance
+                        let _ = db.force_settlements.remove(fid)
+                        db.adjust_balance(owner, amount)?
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if (old_options.flags & bitshares.protocol.ASSET_FLAG_DISABLE_COLLATERAL_BIDDING) == 0
+        && (op.new_options.flags & bitshares.protocol.ASSET_FLAG_DISABLE_COLLATERAL_BIDDING) != 0 {
+        let bid_ids = db.collateral_bids.keys()
+        for bid_id in bid_ids {
+            match db.collateral_bids.lookup(bid_id) {
+                .Some(bid) => {
+                    if bid.inv_swan_price.quote.asset_id == asset.id {
+                        let coll = bid.get_additional_collateral()
+                        if coll.amount > 0 { db.adjust_balance(bid.bidder, coll)? }
+                        let _ = db.collateral_bids.remove(bid_id)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
     match op.skip_core_exchange_rate {
         .Some(true) => {
             let mut_opts = op.new_options.clone()
@@ -54,9 +156,20 @@ pub fn apply_asset_update(mut db: Database, op: bitshares.protocol.AssetUpdateOp
         },
         _ => asset.options = op.new_options.clone(),
     }
+    if !is_mia || op.skip_core_exchange_rate is .None {
+        if old_options.core_exchange_rate.base.amount != asset.options.core_exchange_rate.base.amount
+            || old_options.core_exchange_rate.quote.amount != asset.options.core_exchange_rate.quote.amount {
+            if is_mia {
+                if asset.bitasset_data_id is .Some(bid) {
+                    let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+                    bad.asset_cer_updated = true
+                    db.asset_bitasset.insert(bid, bad)
+                }
+            }
+        }
+    }
     match op.new_precision {
         .Some(p) => {
-            let dyn = db.require_dynamic(asset.id)?
             if dyn.current_supply != 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "cannot change precision with supply") }
             asset.precision = p
         },
@@ -72,24 +185,110 @@ pub fn apply_asset_update(mut db: Database, op: bitshares.protocol.AssetUpdateOp
 
 pub fn apply_asset_update_bitasset(mut db: Database, op: bitshares.protocol.AssetUpdateBitassetOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.BitassetOptions.validate(op.new_options)?
+    let hf_now = db.head_block_time()
+    let hf_next_maint = db.dynamic_global_property.next_maintenance_time
+    check_bitasset_options_hf_bsip74(hf_now, op.new_options)?
+    check_bitasset_options_hf_bsip77(hf_now, op.new_options)?
+    check_bitasset_options_hf_bsip87(hf_now, op.new_options)?
+    check_bitasset_opts_hf_core2467(hf_next_maint, op.new_options)?
     let asset = db.require_asset(op.asset_to_update)?
+    if !asset.is_market_issued() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot update BitAsset-specific settings on a non-BitAsset.") }
     if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
     let bid = match asset.bitasset_data_id {
         .Some(id) => id,
         .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset is not market issued"),
     }
+    let _backing = db.require_asset(op.new_options.short_backing_asset)?
     let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+    if bad.is_globally_settled() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot update a bitasset after a global settlement has executed") }
+    if bad.is_prediction_market && op.new_options.extensions.black_swan_response_method is .Some(_) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not set black_swan_response_method for Prediction Markets")
+    }
+    if bad.is_prediction_market && (op.new_options.extensions.black_swan_response_method is .Some(_)) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "invalid BSRM")
+    }
+    if !asset.can_owner_update_mcr() {
+        let old_mcr = bad.options.extensions.maintenance_collateral_ratio
+        let new_mcr = op.new_options.extensions.maintenance_collateral_ratio
+        let changed = match old_mcr { .Some(a) => match new_mcr { .Some(b) => a != b, .None => true }, .None => new_mcr is .Some(_) }
+        if changed { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Owner can not update MCR") }
+    }
+    if !asset.can_owner_update_icr() {
+        let old_icr = bad.options.extensions.initial_collateral_ratio
+        let new_icr = op.new_options.extensions.initial_collateral_ratio
+        let changed = match old_icr { .Some(a) => match new_icr { .Some(b) => a != b, .None => true }, .None => new_icr is .Some(_) }
+        if changed { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Owner can not update ICR") }
+    }
+    if !asset.can_owner_update_mssr() {
+        let old_r = bad.options.extensions.maximum_short_squeeze_ratio
+        let new_r = op.new_options.extensions.maximum_short_squeeze_ratio
+        let changed = match old_r { .Some(a) => match new_r { .Some(b) => a != b, .None => true }, .None => new_r is .Some(_) }
+        if changed { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Owner can not update MSSR") }
+    }
+    if !asset.can_owner_update_bsrm() {
+        let old_b = bad.options.extensions.black_swan_response_method
+        let new_b = op.new_options.extensions.black_swan_response_method
+        let changed = match old_b { .Some(a) => match new_b { .Some(b) => a != b, .None => true }, .None => new_b is .Some(_) }
+        if changed { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Owner can not update BSRM") }
+    }
+    let old_options = bad.options.clone()
     bad.options = op.new_options.clone()
+    let needs_feed_update = op.new_options.minimum_feeds != old_options.minimum_feeds
+        || op.new_options.feed_lifetime_sec != old_options.feed_lifetime_sec
+        || op.new_options.short_backing_asset != old_options.short_backing_asset
+        || op.new_options.extensions.initial_collateral_ratio != old_options.extensions.initial_collateral_ratio
+        || op.new_options.extensions.maintenance_collateral_ratio != old_options.extensions.maintenance_collateral_ratio
+        || op.new_options.extensions.maximum_short_squeeze_ratio != old_options.extensions.maximum_short_squeeze_ratio
+    if op.new_options.short_backing_asset != old_options.short_backing_asset && (asset.options.flags & (bitshares.protocol.ASSET_FLAG_WITNESS_FED_ASSET | bitshares.protocol.ASSET_FLAG_COMMITTEE_FED_ASSET)) != 0 {
+        bad.feeds = []
+    }
+    if needs_feed_update {
+        bad.update_median_feeds(db.head_block_time(), db.dynamic_global_property.next_maintenance_time)
+        bad.current_feed = bad.median_feed.clone()
+    } else {
+        bad.refresh_cache()
+    }
     db.asset_bitasset.insert(bid, bad)
+    let _ = db.check_call_orders_for_asset(asset.id)?
     bitshares.protocol.OperationResult.VoidResult
 }
 
 pub fn apply_asset_update_feed_producers(mut db: Database, op: bitshares.protocol.AssetUpdateFeedProducersOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let asset = db.require_asset(op.asset_to_update)?
+    if op.new_feed_producers.len() > db.global_property.parameters.maximum_asset_feed_publishers.to_u64() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot specify more feed producers than maximum allowed")
+    }
+    if !asset.is_market_issued() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot update feed producers on a non-BitAsset.") }
+    if (asset.options.flags & bitshares.protocol.ASSET_FLAG_COMMITTEE_FED_ASSET) != 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot set feed producers on a committee-fed asset.")
+    }
+    if (asset.options.flags & bitshares.protocol.ASSET_FLAG_WITNESS_FED_ASSET) != 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot set feed producers on a witness-fed asset.")
+    }
     if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
-    if asset.bitasset_data_id is .None { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
+    let bid = match asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
     for a in op.new_feed_producers { let _ = db.require_account(a)? }
+    let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+    let new_feeds: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.TimePointSec, PriceFeedWithIcr)> = []
+    for f in bad.feeds {
+        if contains_account(op.new_feed_producers, f.0) { new_feeds.push(f.clone()) }
+    }
+    for a in op.new_feed_producers {
+        let exists = false
+        for f in new_feeds { if f.0 == a { exists = true } }
+        if !exists { new_feeds.push((a, bitshares.protocol.TimePointSec {}, PriceFeedWithIcr {})) }
+    }
+    bad.feeds = new_feeds
+    bad.update_median_feeds(db.head_block_time(), db.dynamic_global_property.next_maintenance_time)
+    bad.current_feed = bad.median_feed.clone()
+    db.asset_bitasset.insert(bid, bad)
+    let _ = db.check_call_orders_for_asset(asset.id)?
     bitshares.protocol.OperationResult.VoidResult
+}
+
+fn contains_account(xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) -> bool {
+    for x in xs { if x == id { return true } }
+    false
 }
 
 pub fn apply_asset_issue(mut db: Database, op: bitshares.protocol.AssetIssueOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
@@ -181,12 +380,23 @@ pub fn apply_asset_global_settle(mut db: Database, op: bitshares.protocol.AssetG
     let bid = match asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
     let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
     if bad.is_globally_settled() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset already globally settled") }
+    let dyn = db.require_dynamic(asset.id)?
+    if dyn.current_supply <= 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not globally settle an asset with zero supply") }
+    match db.find_least_collateralized_short(bad, true) {
+        .Some(call) => {
+            if call.debt > 0 && call.collateral <= 0 {
+                fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "least collateralized short lacks sufficient collateral")
+            }
+        },
+        .None => (),
+    }
     db.globally_settle_asset(asset, bad, op.settle_price)?
     bitshares.protocol.OperationResult.VoidResult
 }
 
 pub fn apply_asset_publish_feed(mut db: Database, op: bitshares.protocol.AssetPublishFeedOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.AssetPublishFeedOperation.validate(op)?
+    check_asset_publish_feed_extensions_hf_bsip77(db.head_block_time(), op)?
     let _publisher = db.require_account(op.publisher)?
     let asset = db.require_asset(op.asset_id)?
     let bid = match asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
@@ -212,6 +422,7 @@ pub fn apply_asset_publish_feed(mut db: Database, op: bitshares.protocol.AssetPu
 
 pub fn apply_asset_claim_fees(mut db: Database, op: bitshares.protocol.AssetClaimFeesOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.AssetClaimFeesOperation.validate(op)?
+    check_asset_claim_fees_hardfork_87_74_collatfee(db.head_block_time(), op)?
     let _issuer = db.require_account(op.issuer)?
     let asset = db.require_asset(op.amount_to_claim.asset_id)?
     if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }

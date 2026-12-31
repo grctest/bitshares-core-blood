@@ -88,3 +88,45 @@ pub fn WalletApi.update_account(mut api: WalletApi, account_name_or_id: str, own
     tx.operations.push(.AccountUpdate(op))
     api.submit_transaction(tx, broadcast)?
 }
+
+pub fn WalletApi.import_balance(mut api: WalletApi, account_name_or_id: str, wif_keys: Vec<str>, broadcast: bool) -> Vec<bitshares.protocol.SignedTransaction> fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let claimer = api.require_account(account_name_or_id)?
+    let owned_keys: Vec<bitshares.protocol.PublicKey> = []
+    let owned_addrs: Vec<bitshares.protocol.Address> = []
+    for wif in wif_keys {
+        match bitshares.utilities.wif_to_key(wif) {
+            .Some(k) => {
+                let pk = private_key_to_public_key(k)
+                api.impl.keys.insert(pk, k)
+                owned_keys.push(pk)
+                owned_addrs.push(bitshares.protocol.Address.from_public_key(pk))
+                owned_addrs.push(bitshares.protocol.Address.from_pts_address(bitshares.protocol.PtsAddress.from_public_key(pk, false, 56)))
+                owned_addrs.push(bitshares.protocol.Address.from_pts_address(bitshares.protocol.PtsAddress.from_public_key(pk, true, 56)))
+                owned_addrs.push(bitshares.protocol.Address.from_pts_address(bitshares.protocol.PtsAddress.from_public_key(pk, false, 0)))
+                owned_addrs.push(bitshares.protocol.Address.from_pts_address(bitshares.protocol.PtsAddress.from_public_key(pk, true, 0)))
+            },
+            .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "invalid private key"),
+        }
+    }
+    let out: Vec<bitshares.protocol.SignedTransaction> = []
+    let ids = api.impl.db.balance_objects.keys()
+    let now = api.impl.db.head_block_time()
+    for bid in ids {
+        let bal = api.impl.db.balance_objects.lookup(bid) ?? bitshares.chain.BalanceObject {}
+        let matches = false
+        for addr in owned_addrs { if addr == bal.owner { matches = true } }
+        if !matches { continue }
+        let available = bal.available(now)
+        if available.amount <= 0 { continue }
+        let op = bitshares.protocol.BalanceClaimOperation {}
+        op.deposit_to_account = claimer.id
+        op.balance_to_claim = bal.id
+        op.total_claimed = available
+        if owned_keys.len() > 0 { op.balance_owner_key = owned_keys[0] }
+        let tx = bitshares.protocol.Transaction {}
+        tx.operations.push(.BalanceClaim(op))
+        let signed = api.submit_transaction(tx, broadcast)?
+        out.push(signed)
+    }
+    out
+}

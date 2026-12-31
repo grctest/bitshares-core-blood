@@ -41,6 +41,13 @@ pub struct PeerConnection {
     pub outbox: Vec<Message> = []
     pub inventory_item_type: u32 = 0
     pub inventory_hashes: Vec<ItemHash> = []
+    pub local_endpoint: str = ""
+    pub connection_terminated_time: u64 = 0
+    pub handling_message: bool = false
+    pub transaction_fetching_inhibited: bool = false
+    pub inventory_advertised_full: bool = false
+    pub inventory_advertised_full_for_transactions: bool = false
+    pub socket: StcpSocket = StcpSocket {}
 }
 
 pub fn PeerConnection.connect(mut p: PeerConnection) { p.connected = true }
@@ -80,6 +87,21 @@ pub struct Node {
     pub transactions_received: u64 = 0
     pub blocks_received: u64 = 0
     pub listening: bool = false
+    pub accept_incoming_connections: bool = true
+    pub advertise_algorithm: str = "lawful"
+    pub connect_to_new_peers: bool = true
+    pub allowed_peers: Vec<str> = []
+    pub total_bandwidth_limit: u64 = 0
+    pub node_delegate_active: bool = false
+    pub seed_nodes: Vec<str> = []
+    pub block_propagation_data: Map<str, u64> = Map.new()
+    pub tx_propagation_data: Map<str, u64> = Map.new()
+    pub inbound_endpoint: str = ""
+    pub listen_endpoint: str = ""
+    pub actual_listening_endpoint: str = ""
+    pub usage_stats_sent: u64 = 0
+    pub usage_stats_received: u64 = 0
+    pub call_statistics: Map<str, u64> = Map.new()
 }
 
 pub fn Node.new() -> Node {
@@ -296,8 +318,13 @@ pub fn Node.handle_message(mut n: Node, address: str, m: Message) -> Vec<Message
         n.blocks_received += 1
         let ih = ItemHash { bytes: bm.block_id.bytes }
         n.known_items.insert(ih, m.clone())
-        if bitshares.protocol.BlockHeader.block_num(bm.block.header.header) == n.database.head_block_num() + 1 {
+        let incoming_num = bitshares.protocol.BlockHeader.block_num(bm.block.header.header)
+        if incoming_num == n.database.head_block_num() + 1 {
             let _ = try { n.database.apply_block(bm.block.clone())? } catch { _ => () }
+        } else if incoming_num > n.database.head_block_num() + 1 {
+            let req = FetchBlockchainItemIdsMessage { item_type: BLOCK_MESSAGE_TYPE, blockchain_synopsis: [ItemHash { bytes: n.database.dynamic_global_property.head_block_id.bytes }] }
+            let payload = encode_fetch_blockchain_item_ids_message(req)
+            responses.push(build_message(FETCH_BLOCKCHAIN_ITEM_IDS_MESSAGE_TYPE, payload.view_of()))
         }
         if n.connections.lookup(address) is .Some(conn) {
             let c = conn
@@ -324,16 +351,44 @@ pub fn Node.handle_message(mut n: Node, address: str, m: Message) -> Vec<Message
             c.inventory_hashes = kept
             n.connections.insert(address.clone(), c)
         }
+        if inv.0 == BLOCK_MESSAGE_TYPE {
+            let missing: Vec<ItemHash> = []
+            for h in inv.1 {
+                if (n.known_items.lookup(h)) is .None { missing.push(h.clone()) }
+                if missing.len() >= 100 { break }
+            }
+            if missing.len() > 0 {
+                let req = FetchItemsMessage { item_type: BLOCK_MESSAGE_TYPE, items_to_fetch: missing.clone() }
+                let payload = encode_fetch_items_message(req)
+                responses.push(build_message(FETCH_ITEMS_MESSAGE_TYPE, payload.view_of()))
+            }
+        }
     } else if mt == FETCH_BLOCKCHAIN_ITEM_IDS_MESSAGE_TYPE {
         let req = try { decode_fetch_blockchain_item_ids_message(m.data.view_of())? } catch { _ => return responses }
         let inv = BlockchainItemIdsInventoryMessage {}
         inv.total_remaining_item_count = 0
         inv.item_type = req.item_type
         if req.item_type == BLOCK_MESSAGE_TYPE {
-            // Advertise current head block id.
-            let hid = n.database.dynamic_global_property.head_block_id
-            let h = ItemHash { bytes: hid.bytes }
-            inv.item_hashes_available.push(h)
+            // Advertise recent block ids, newest first.
+            let numbers = n.database.block_database.index.keys()
+            numbers.sort_by { a, b => b.cmp(a) }
+            let added: u32 = 0
+            for num in numbers {
+                if added >= 100 { break }
+                match n.database.block_database.index.lookup(num) {
+                    .Some(e) => {
+                        if e.block_size > 0 {
+                            inv.item_hashes_available.push(ItemHash { bytes: e.block_id.bytes })
+                            added += 1
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            if inv.item_hashes_available.len() == 0 {
+                let hid = n.database.dynamic_global_property.head_block_id
+                inv.item_hashes_available.push(ItemHash { bytes: hid.bytes })
+            }
         }
         let payload = encode_blockchain_item_ids_inventory_message(inv)
         responses.push(build_message(BLOCKCHAIN_ITEM_IDS_INVENTORY_MESSAGE_TYPE, payload.view_of()))
@@ -514,3 +569,191 @@ pub fn MessageOrientedConnection.try_read_message(mut c: MessageOrientedConnecti
 pub fn MessageOrientedConnection.total_bytes_sent(c: MessageOrientedConnection) -> u64 { c.bytes_sent }
 pub fn MessageOrientedConnection.total_bytes_received(c: MessageOrientedConnection) -> u64 { c.bytes_received }
 pub fn MessageOrientedConnection.get_shared_secret(c: MessageOrientedConnection) -> bitshares.protocol.Sha256 { c.shared_secret }
+pub fn MessageOrientedConnection.close_connection(mut c: MessageOrientedConnection) { c.close() }
+pub fn MessageOrientedConnection.destroy_connection(mut c: MessageOrientedConnection) { c.close() }
+pub fn MessageOrientedConnection.get_connection_time(c: MessageOrientedConnection) -> u64 { c.connected_time }
+pub fn MessageOrientedConnection.get_last_message_received_time(c: MessageOrientedConnection) -> u64 { c.last_message_received_time }
+pub fn MessageOrientedConnection.get_last_message_sent_time(c: MessageOrientedConnection) -> u64 { c.last_message_sent_time }
+pub fn MessageOrientedConnection.get_total_bytes_received(c: MessageOrientedConnection) -> u64 { c.bytes_received }
+pub fn MessageOrientedConnection.get_total_bytes_sent(c: MessageOrientedConnection) -> u64 { c.bytes_sent }
+
+
+pub fn Node.add_seed_node(mut n: Node, address: str) {
+    let found = false
+    for a in n.seed_nodes { if a == address { found = true } }
+    if !found { n.seed_nodes.push(address.clone()); n.add_node(address.clone()) }
+}
+
+pub fn Node.add_seed_nodes(mut n: Node, addresses: Vec<str>) {
+    for a in addresses { n.add_seed_node(a) }
+}
+
+pub fn Node.clear_peer_database(mut n: Node) {
+    n.peers = []
+    n.connections = Map.new()
+}
+
+pub fn Node.connect_to_endpoint(mut n: Node, address: str) -> PeerConnection {
+    n.connect_to_peer(address)
+}
+
+pub fn Node.connect_to_p2p_network(mut n: Node) -> bool {
+    n.connect_to_new_peers = true
+    for a in n.seed_nodes { let _ = n.connect_to_peer(a.clone()) }
+    true
+}
+
+pub fn Node.get_actual_listening_endpoint(n: Node) -> str {
+    if n.actual_listening_endpoint.len() > 0 { n.actual_listening_endpoint.clone() }
+    else { "0.0.0.0:${n.listening_port}".clone() }
+}
+
+pub fn Node.get_block_propagation_data(n: Node, id: bitshares.protocol.Ripemd160) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    out.insert("block_num", bitshares.protocol.BlockHeader.num_from_id(id).to_u64())
+    n.block_propagation_data.for_each { k, v => out.insert(k.clone(), v) }
+    out
+}
+
+pub fn Node.get_call_statistics(n: Node) -> Map<str, u64> { n.call_statistics.clone() }
+
+pub fn Node.get_connection_count(n: Node) -> u32 {
+    let count: u32 = 0
+    let keys = n.connections.keys()
+    for k in keys {
+        let c = n.connections.lookup(k) ?? PeerConnection {}
+        if c.connected { count += 1 }
+    }
+    count
+}
+
+pub fn Node.get_node_id(n: Node) -> str { n.node_id.clone() }
+
+pub fn Node.get_tx_propagation_data(n: Node, id: bitshares.protocol.Ripemd160) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    n.tx_propagation_data.for_each { k, v => out.insert(k.clone(), v) }
+    out
+}
+
+pub fn Node.listen_to_p2p_network(mut n: Node) -> bool {
+    n.listening = true
+    n.listening_port = 1776
+    n.actual_listening_endpoint = "0.0.0.0:1776".clone()
+    true
+}
+
+pub fn Node.network_get_info(n: Node) -> NodeInfo { n.get_info() }
+
+pub fn Node.network_get_usage_stats(n: Node) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    m.insert("sent_messages", n.sent_messages)
+    m.insert("received_messages", n.received_messages)
+    m.insert("transactions_received", n.transactions_received)
+    m.insert("blocks_received", n.blocks_received)
+    m
+}
+
+pub fn Node.set_accept_incoming_connections(mut n: Node, accept: bool) { n.accept_incoming_connections = accept }
+pub fn Node.set_advertise_algorithm(mut n: Node, algorithm: str) { n.advertise_algorithm = algorithm.clone() }
+pub fn Node.set_allowed_peers(mut n: Node, peers: Vec<str>) { n.allowed_peers = peers.clone() }
+pub fn Node.set_connect_to_new_peers(mut n: Node, enabled: bool) { n.connect_to_new_peers = enabled }
+pub fn Node.set_inbound_endpoint(mut n: Node, endpoint: str) { n.inbound_endpoint = endpoint.clone() }
+pub fn Node.set_listen_endpoint(mut n: Node, endpoint: str) { n.listen_endpoint = endpoint.clone() }
+pub fn Node.set_node_delegate(mut n: Node, active: bool) { n.node_delegate_active = active }
+pub fn Node.set_total_bandwidth_limit(mut n: Node, limit: u64) { n.total_bandwidth_limit = limit }
+
+pub fn PeerDatabase.lookup_entry_for_endpoint(db: PeerDatabase, address: str) -> Option<PeerInfo> { db.find(address) }
+pub fn PeerDatabase.lookup_or_create_entry_for_endpoint(mut db: PeerDatabase, address: str) -> PeerInfo {
+    match db.find(address) {
+        .Some(p) => p,
+        .None => {
+            let p = PeerInfo {}
+            p.address = address.clone()
+            db.add(p.clone())
+            p
+        },
+    }
+}
+pub fn PeerDatabase.update_entry(mut db: PeerDatabase, p: PeerInfo) { db.update(p) }
+pub fn PeerDatabase.increment(mut db: PeerDatabase, address: str, delta: u64) {
+    match db.find(address) {
+        .Some(p) => { let up = p.clone(); up.last_seen = up.last_seen + delta; db.update(up) },
+        .None => (),
+    }
+}
+
+pub fn MessageOrientedConnection.get_socket(c: MessageOrientedConnection) -> StcpSocket { c.socket.clone() }
+
+pub fn PeerConnection.accept_connection(mut p: PeerConnection) {
+    p.connected = true
+    p.direction = "inbound".clone()
+    p.connection_started = 1
+}
+pub fn PeerConnection.accept_connection_task(mut p: PeerConnection) -> bool { p.accept_connection(); true }
+pub fn PeerConnection.connect_to_task(mut p: PeerConnection, endpoint: str) -> bool {
+    p.remote_endpoint = endpoint.clone()
+    p.connect()
+    true
+}
+pub fn PeerConnection.clear_old_inventory(mut p: PeerConnection) { p.inventory_hashes = [] }
+pub fn PeerConnection.destroy_connection(mut p: PeerConnection) {
+    p.disconnect()
+    p.connection_terminated_time = 1
+}
+pub fn PeerConnection.get_connection_terminated_time(p: PeerConnection) -> u64 { p.connection_terminated_time }
+pub fn PeerConnection.get_endpoint_for_connecting(p: PeerConnection) -> str { p.remote_endpoint.clone() }
+pub fn PeerConnection.get_local_endpoint(p: PeerConnection) -> str { p.local_endpoint.clone() }
+pub fn PeerConnection.get_remote_endpoint(p: PeerConnection) -> str { p.remote_endpoint.clone() }
+pub fn PeerConnection.get_size_in_queue(p: PeerConnection) -> u64 { p.outbox.len() }
+pub fn PeerConnection.get_socket(p: PeerConnection) -> StcpSocket { p.socket.clone() }
+pub fn PeerConnection.is_currently_handling_message(p: PeerConnection) -> bool { p.handling_message }
+pub fn PeerConnection.is_inventory_advertised_to_us_list_full(p: PeerConnection) -> bool { p.inventory_advertised_full }
+pub fn PeerConnection.is_inventory_advertised_to_us_list_full_for_transactions(p: PeerConnection) -> bool { p.inventory_advertised_full_for_transactions }
+pub fn PeerConnection.is_transaction_fetching_inhibited(p: PeerConnection) -> bool { p.transaction_fetching_inhibited }
+pub fn PeerConnection.on_connection_closed(mut p: PeerConnection) { p.disconnect() }
+pub fn PeerConnection.on_message(mut p: PeerConnection, m: Message) { p.receive_message(m) }
+pub fn PeerConnection.queued_message(p: PeerConnection) -> Option<Message> {
+    if p.outbox.len() == 0 { .None } else { .Some(p.outbox[0].clone()) }
+}
+pub fn PeerConnection.real_queued_message(p: PeerConnection) -> Option<Message> {
+    if p.outbox.len() == 0 { .None } else { .Some(p.outbox[0].clone()) }
+}
+pub fn PeerConnection.virtual_queued_message(p: PeerConnection) -> Option<Message> {
+    if p.outbox.len() == 0 { .None } else { .Some(p.outbox[0].clone()) }
+}
+pub fn PeerConnection.send_item(mut p: PeerConnection, item: Message) -> bool {
+    p.send_message(item)
+    true
+}
+pub fn PeerConnection.send_queueable_message(mut p: PeerConnection, m: Message) { p.send_message(m) }
+pub fn PeerConnection.send_queued_messages_task(mut p: PeerConnection) -> u64 {
+    let count = p.outbox.len()
+    p.outbox = []
+    count
+}
+pub fn PeerConnection.set_remote_endpoint(mut p: PeerConnection, address: str) { p.remote_endpoint = address.clone() }
+pub fn PeerConnection.get_message(mut p: PeerConnection) -> Option<Message> { p.next_outgoing() }
+
+
+pub fn Node.request_sync_from_peer(mut n: Node, address: str) -> bool {
+    if n.connections.lookup(address) is .None { return false }
+    let req = FetchBlockchainItemIdsMessage { item_type: BLOCK_MESSAGE_TYPE, blockchain_synopsis: [ItemHash { bytes: n.database.dynamic_global_property.head_block_id.bytes }] }
+    let payload = encode_fetch_blockchain_item_ids_message(req)
+    n.send_message(address, build_message(FETCH_BLOCKCHAIN_ITEM_IDS_MESSAGE_TYPE, payload.view_of()))
+}
+
+pub fn Node.request_items(mut n: Node, address: str, item_type: u32, hashes: Vec<ItemHash>) -> bool {
+    if n.connections.lookup(address) is .None { return false }
+    let req = FetchItemsMessage { item_type: item_type, items_to_fetch: hashes.clone() }
+    let payload = encode_fetch_items_message(req)
+    n.send_message(address, build_message(FETCH_ITEMS_MESSAGE_TYPE, payload.view_of()))
+}
+
+pub fn Node.broadcast_inventory(mut n: Node, item_type: u32, hashes: Vec<ItemHash>) {
+    let inv = ItemIdsInventoryMessage { item_type: item_type, item_hashes_available: hashes.clone() }
+    let payload = encode_item_ids_inventory_message(inv)
+    let m = build_message(ITEM_IDS_INVENTORY_MESSAGE_TYPE, payload.view_of())
+    send_broadcast(mut n, m)
+}
+
+pub fn Node.get_known_item(n: Node, h: ItemHash) -> Option<Message> { n.known_items.lookup(h) }

@@ -9,6 +9,12 @@ pub fn enumerate_type_members(type_name: str) -> Vec<str> {
         "account_options" => ["memo_key", "voting_account", "num_witness", "num_committee", "votes", "extensions"],
         "limit_order_create_operation" => ["fee", "seller", "amount_to_sell", "min_to_receive", "expiration", "fill_or_kill", "extensions"],
         "transfer_operation" => ["fee", "from", "to", "amount", "memo", "extensions"],
+        "price_feed" => ["settlement_price", "core_exchange_rate", "maintenance_collateral_ratio", "maximum_short_squeeze_ratio"],
+        "memo_data" => ["from", "to", "nonce", "message"],
+        "account_create_operation" => ["fee", "registrar", "referrer", "referrer_percent", "name", "owner", "active", "options", "extensions"],
+        "asset_create_operation" => ["fee", "issuer", "symbol", "precision", "common_options", "bitasset_opts", "is_prediction_market", "extensions"],
+        "limit_order_update_operation" => ["fee", "seller", "order", "new_price", "new_expiration", "delta_amount", "on_fill", "extensions"],
+        "proposal_create_operation" => ["fee", "fee_paying_account", "proposed_ops", "expiration_time", "review_period_seconds", "extensions"],
         _ => [],
     }
 }

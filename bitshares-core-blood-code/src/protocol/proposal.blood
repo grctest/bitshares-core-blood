@@ -9,8 +9,14 @@ pub struct ProposalCreateOperation {
     pub review_period_seconds: Option<u32> = .None
 }
 pub fn ProposalCreateOperation.fee_payer(op: ProposalCreateOperation) -> ObjectId { op.fee_paying_account }
+fn proposal_create_packed_size(op: ProposalCreateOperation) -> u64 {
+    let w = Writer.new()
+    w.write_proposal_create_operation(op)
+    w.finish().len()
+}
+
 pub fn ProposalCreateOperation.calculate_fee(op: ProposalCreateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    fee + calculate_data_fee(64 + op.proposed_ops.len() * 64, price_per_kbyte.to_u64())
+    fee + calculate_data_fee(proposal_create_packed_size(op), price_per_kbyte.to_u64())
 }
 pub fn ProposalCreateOperation.committee_proposal(param: ChainParameters, head_block_time: TimePointSec) -> ProposalCreateOperation {
     let p = ProposalCreateOperation {}
@@ -19,9 +25,10 @@ pub fn ProposalCreateOperation.committee_proposal(param: ChainParameters, head_b
     p.review_period_seconds = .Some(param.committee_proposal_review_period)
     p
 }
-pub fn ProposalCreateOperation.validate(op: ProposalCreateOperation) -> () fails { AssertionFailed } {
+pub fn ProposalCreateOperation.validate(op: ProposalCreateOperation) -> () fails { AssertionFailed, std.DivByZero, std.Overflow } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.proposed_ops.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "proposal must contain operations") }
+    for sub in op.proposed_ops { operation_validate(sub)? }
     if op.review_period_seconds is .Some(r) && r == 0 { fail AssertionFailed.new(ERR_VALIDATION, "review period must be positive") }
 }
 
@@ -37,8 +44,14 @@ pub struct ProposalUpdateOperation {
     pub key_approvals_to_remove: Vec<PublicKey> = []
 }
 pub fn ProposalUpdateOperation.fee_payer(op: ProposalUpdateOperation) -> ObjectId { op.fee_paying_account }
+fn proposal_update_packed_size(op: ProposalUpdateOperation) -> u64 {
+    let w = Writer.new()
+    w.write_proposal_update_operation(op)
+    w.finish().len()
+}
+
 pub fn ProposalUpdateOperation.calculate_fee(op: ProposalUpdateOperation, fee: u64, price_per_kbyte: u32) -> u64 {
-    fee + calculate_data_fee(128, price_per_kbyte.to_u64())
+    fee + calculate_data_fee(proposal_update_packed_size(op), price_per_kbyte.to_u64())
 }
 pub fn ProposalUpdateOperation.validate(op: ProposalUpdateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
@@ -46,6 +59,15 @@ pub fn ProposalUpdateOperation.validate(op: ProposalUpdateOperation) -> () fails
         + op.owner_approvals_to_add.len() + op.owner_approvals_to_remove.len()
         + op.key_approvals_to_add.len() + op.key_approvals_to_remove.len() > 0
     if !has_action { fail AssertionFailed.new(ERR_VALIDATION, "proposal update has no action") }
+    for a in op.active_approvals_to_add {
+        for b in op.active_approvals_to_remove { if a == b { fail AssertionFailed.new(ERR_VALIDATION, "Cannot add and remove approval at the same time.") } }
+    }
+    for a in op.owner_approvals_to_add {
+        for b in op.owner_approvals_to_remove { if a == b { fail AssertionFailed.new(ERR_VALIDATION, "Cannot add and remove approval at the same time.") } }
+    }
+    for a in op.key_approvals_to_add {
+        for b in op.key_approvals_to_remove { if a == b { fail AssertionFailed.new(ERR_VALIDATION, "Cannot add and remove approval at the same time.") } }
+    }
 }
 
 pub struct ProposalDeleteOperation {
@@ -57,4 +79,43 @@ pub struct ProposalDeleteOperation {
 pub fn ProposalDeleteOperation.fee_payer(op: ProposalDeleteOperation) -> ObjectId { op.fee_paying_account }
 pub fn ProposalDeleteOperation.validate(op: ProposalDeleteOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+}
+
+/// `proposal_update_operation::get_required_active_authorities`
+pub fn ProposalUpdateOperation.get_required_active_authorities(op: ProposalUpdateOperation) -> Vec<ObjectId> {
+    let out: Vec<ObjectId> = []
+    for i in op.active_approvals_to_add { push_unique_oid(mut out, i) }
+    for i in op.active_approvals_to_remove { push_unique_oid(mut out, i) }
+    out
+}
+
+/// `proposal_update_operation::get_required_owner_authorities`
+pub fn ProposalUpdateOperation.get_required_owner_authorities(op: ProposalUpdateOperation) -> Vec<ObjectId> {
+    let out: Vec<ObjectId> = []
+    for i in op.owner_approvals_to_add { push_unique_oid(mut out, i) }
+    for i in op.owner_approvals_to_remove { push_unique_oid(mut out, i) }
+    out
+}
+
+/// `proposal_update_operation::get_required_authorities` builds one authority
+/// whose keys are every key approval being added or removed, each weight 1,
+/// with a threshold equal to the key count.
+pub fn ProposalUpdateOperation.get_required_key_authority(op: ProposalUpdateOperation) -> Option<Authority> {
+    let auth = Authority.new()
+    let count: u32 = 0
+    for k in op.key_approvals_to_add {
+        auth.add_authority(k, 1)
+    }
+    for k in op.key_approvals_to_remove {
+        auth.add_authority(k, 1)
+    }
+    count = auth.key_auths.len().to_u32()
+    auth.weight_threshold = count
+    if count == 0 { return .None }
+    .Some(auth)
+}
+
+fn push_unique_oid(mut xs: Vec<ObjectId>, id: ObjectId) {
+    for x in xs { if x == id { return } }
+    xs.push(id)
 }

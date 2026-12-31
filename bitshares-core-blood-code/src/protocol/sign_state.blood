@@ -1,0 +1,381 @@
+// Partial authority satisfaction state, ported from the `sign_state` helper in
+// graphene/protocol/transaction.cpp, plus the transaction-level
+// get_required_signatures / minimize_required_signatures / verify_authority.
+namespace bitshares.protocol
+
+pub struct SignState {
+    pub provided: Map<PublicKey, bool> = Map.new()
+    pub approved_by: Vec<ObjectId> = []
+    pub available_keys: Vec<PublicKey> = []
+    pub active_map: Map<u64, Authority> = Map.new()
+    pub owner_map: Map<u64, Authority> = Map.new()
+    pub allow_non_immediate_owner: bool = false
+    pub max_recursion: u32 = GRAPHENE_MAX_SIG_CHECK_DEPTH
+}
+
+fn ss_has_account(xs: Vec<ObjectId>, id: ObjectId) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+fn ss_has_key(xs: Vec<PublicKey>, k: PublicKey) -> bool {
+    for x in xs { if x == k { return true } }
+    false
+}
+
+pub fn sign_state_new(
+    sigs: Vec<PublicKey>,
+    active_map: Map<u64, Authority>,
+    owner_map: Map<u64, Authority>,
+    allow_owner: bool,
+    max_recursion: u32,
+    keys: Vec<PublicKey>
+) -> SignState {
+    let s = SignState {}
+    s.active_map = active_map.clone()
+    s.owner_map = owner_map.clone()
+    s.allow_non_immediate_owner = allow_owner
+    s.max_recursion = max_recursion
+    s.available_keys = keys.clone()
+    for k in sigs { s.provided.insert(k, false) }
+    s.approved_by.push(account_id(GRAPHENE_TEMP_ACCOUNT))
+    s
+}
+
+/// True when a signature for `k` is present, or `k` is one of the available keys.
+pub fn sign_state_signed_by(mut s: SignState, k: PublicKey) -> bool {
+    match s.provided.lookup(k) {
+        .Some(v) => {
+            let _ = v
+            s.provided.insert(k, true)
+            true
+        },
+        .None => {
+            if ss_has_key(s.available_keys, k) {
+                s.provided.insert(k, true)
+                return true
+            }
+            false
+        },
+    }
+}
+
+fn sign_state_signed_by_address(mut s: SignState, addr: Address) -> bool {
+    let keys = s.provided.keys()
+    for k in keys {
+        if public_key_matches_address(k, addr) {
+            s.provided.insert(k, true)
+            return true
+        }
+    }
+    for k in s.available_keys {
+        if public_key_matches_address(k, addr) {
+            s.provided.insert(k, true)
+            return true
+        }
+    }
+    false
+}
+
+/// `sign_state::check_authority(account_id_type)`.
+pub fn sign_state_check_account(mut s: SignState, id: ObjectId) -> bool {
+    if ss_has_account(s.approved_by, id) { return true }
+    match s.active_map.lookup(id.number) {
+        .Some(auth) => {
+            if sign_state_check_authority(mut s, auth, 0) { return true }
+        },
+        .None => (),
+    }
+    if s.allow_non_immediate_owner {
+        match s.owner_map.lookup(id.number) {
+            .Some(auth) => {
+                if sign_state_check_authority(mut s, auth, 0) { return true }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+/// `sign_state::check_authority(const authority*, depth)`.
+pub fn sign_state_check_authority(mut s: SignState, auth: Authority, depth: u32) -> bool {
+    let total: u64 = 0
+    for k in auth.key_auths.keys() {
+        let w = (auth.key_auths.lookup(k) ?? 0).to_u64()
+        if sign_state_signed_by(mut s, k) {
+            total += w
+            if total >= auth.weight_threshold.to_u64() { return true }
+        }
+    }
+    for addr in auth.address_auths.keys() {
+        let w = (auth.address_auths.lookup(addr) ?? 0).to_u64()
+        if sign_state_signed_by_address(mut s, addr) {
+            total += w
+            if total >= auth.weight_threshold.to_u64() { return true }
+        }
+    }
+    for acct in auth.account_auths.keys() {
+        let w = (auth.account_auths.lookup(acct) ?? 0).to_u64()
+        if !ss_has_account(s.approved_by, acct) {
+            if depth == s.max_recursion { continue }
+            let ok = sign_state_check_account_at_depth(mut s, acct, depth + 1)
+            if ok {
+                s.approved_by.push(acct)
+                total += w
+                if total >= auth.weight_threshold.to_u64() { return true }
+            }
+        } else {
+            total += w
+            if total >= auth.weight_threshold.to_u64() { return true }
+        }
+    }
+    total >= auth.weight_threshold.to_u64()
+}
+
+/// Same as check_account but propagating an explicit recursion depth.
+fn sign_state_check_account_at_depth(mut s: SignState, id: ObjectId, depth: u32) -> bool {
+    match s.active_map.lookup(id.number) {
+        .Some(auth) => {
+            if sign_state_check_authority(mut s, auth, depth) { return true }
+        },
+        .None => (),
+    }
+    if s.allow_non_immediate_owner {
+        match s.owner_map.lookup(id.number) {
+            .Some(auth) => {
+                if sign_state_check_authority(mut s, auth, depth) { return true }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+/// Removes signatures that were never used; returns true if any were removed.
+pub fn sign_state_remove_unused_signatures(mut s: SignState) -> bool {
+    let remove_sigs: Vec<PublicKey> = []
+    for k in s.provided.keys() {
+        let used = s.provided.lookup(k) ?? false
+        if !used { remove_sigs.push(k) }
+    }
+    for k in remove_sigs {
+        let _ = s.provided.remove(k)
+    }
+    remove_sigs.len() != 0
+}
+
+/// The keys of the signatures that were needed (all remaining provided sigs).
+pub fn sign_state_used_signatures(s: SignState) -> Vec<PublicKey> {
+    let out: Vec<PublicKey> = []
+    for k in s.provided.keys() {
+        let used = s.provided.lookup(k) ?? false
+        if used { out.push(k) }
+    }
+    out
+}
+
+/// Port of `verify_authority(ops, sigs, ...)`. Returns `()` when the signatures
+/// satisfy the required authorities, otherwise fails with AssertionFailed.
+pub fn verify_authority_ops(
+    ops: Vec<Operation>,
+    sigs: Vec<PublicKey>,
+    active_map: Map<u64, Authority>,
+    owner_map: Map<u64, Authority>,
+    allow_non_immediate_owner: bool,
+    ignore_custom_operation_required_auths: bool,
+    max_recursion_depth: u32,
+    active_approvals: Vec<ObjectId>,
+    owner_approvals: Vec<ObjectId>
+) -> () fails { AssertionFailed } {
+    let required_active: Vec<ObjectId> = []
+    let required_owner: Vec<ObjectId> = []
+    let other: Vec<Authority> = []
+    let s = sign_state_new(sigs, active_map, owner_map, allow_non_immediate_owner, max_recursion_depth, [])
+    for id in active_approvals { s.approved_by.push(id) }
+    for id in owner_approvals { s.approved_by.push(id) }
+
+    for op in ops {
+        let r = operation_get_required_authorities(op, ignore_custom_operation_required_auths)
+        for a in r.active { push_unique_id(mut required_active, a) }
+        for o in r.owner { push_unique_id(mut required_owner, o) }
+        for o in r.other { other.push(o.clone()) }
+    }
+    for a in other {
+        if !sign_state_check_authority(mut s, a, 0) {
+            fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Missing Authority")
+        }
+    }
+    for id in required_owner {
+        let approved = ss_has_account(owner_approvals, id)
+        if !approved {
+            let ok = match s.owner_map.lookup(id.number) {
+                .Some(auth) => sign_state_check_authority(mut s, auth, 0),
+                .None => false,
+            }
+            if !ok { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Missing Owner Authority") }
+        }
+    }
+    for id in required_active {
+        let ok = sign_state_check_account(mut s, id)
+        if !ok {
+            let owner_ok = match s.owner_map.lookup(id.number) {
+                .Some(auth) => sign_state_check_authority(mut s, auth, 0),
+                .None => false,
+            }
+            if !owner_ok { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Missing Active Authority") }
+        }
+    }
+    if sign_state_remove_unused_signatures(mut s) {
+        fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Unnecessary signature(s) detected")
+    }
+}
+
+fn push_unique_id(mut xs: Vec<ObjectId>, id: ObjectId) {
+    for x in xs { if x == id { return } }
+    xs.push(id)
+}
+
+/// `signed_transaction::get_required_signatures`.
+pub fn SignedTransaction.get_required_signatures(
+    s: SignedTransaction,
+    chain_id: Sha256,
+    available_keys: Vec<PublicKey>,
+    active_map: Map<u64, Authority>,
+    owner_map: Map<u64, Authority>,
+    allow_non_immediate_owner: bool,
+    ignore_custom_operation_required_authorities: bool,
+    max_recursion_depth: u32
+) -> Vec<PublicKey> {
+    let required_active: Vec<ObjectId> = []
+    let required_owner: Vec<ObjectId> = []
+    let other: Vec<Authority> = []
+    for op in s.transaction.operations {
+        let r = operation_get_required_authorities(op, ignore_custom_operation_required_authorities)
+        for a in r.active { push_unique_id(mut required_active, a) }
+        for o in r.owner { push_unique_id(mut required_owner, o) }
+        for o in r.other { other.push(o.clone()) }
+    }
+    let signature_keys = s.get_signature_keys(chain_id)
+    let st = sign_state_new(signature_keys, active_map, owner_map, allow_non_immediate_owner,
+        max_recursion_depth, available_keys)
+    for auth in other {
+        let _ = sign_state_check_authority(mut st, auth, 0)
+    }
+    for owner in required_owner {
+        match st.owner_map.lookup(owner.number) {
+            .Some(auth) => { let _ = sign_state_check_authority(mut st, auth, 0) },
+            .None => (),
+        }
+    }
+    for active in required_active {
+        let ok = sign_state_check_account(mut st, active)
+        if !ok {
+            match st.owner_map.lookup(active.number) {
+                .Some(auth) => { let _ = sign_state_check_authority(mut st, auth, 0) },
+                .None => (),
+            }
+        }
+    }
+    let _ = sign_state_remove_unused_signatures(mut st)
+    let out: Vec<PublicKey> = []
+    for k in st.provided.keys() {
+        let used = st.provided.lookup(k) ?? false
+        if used { out.push(k) }
+    }
+    out
+}
+
+/// `signed_transaction::minimize_required_signatures`.
+pub fn SignedTransaction.minimize_required_signatures(
+    s: SignedTransaction,
+    chain_id: Sha256,
+    available_keys: Vec<PublicKey>,
+    active_map: Map<u64, Authority>,
+    owner_map: Map<u64, Authority>,
+    allow_non_immediate_owner: bool,
+    ignore_custom_operation_required_auths: bool,
+    max_recursion: u32
+) -> Vec<PublicKey> {
+    let candidates = s.get_required_signatures(chain_id, available_keys, active_map.clone(), owner_map.clone(),
+        allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion)
+    let result: Vec<PublicKey> = []
+    for k in candidates { result.push(k) }
+    let out: Vec<PublicKey> = []
+    for e in result { out.push(e) }
+    let keep: Vec<PublicKey> = []
+    for k in out {
+        // try without k
+        let trial: Vec<PublicKey> = []
+        for x in keep { trial.push(x) }
+        for x in out {
+            if x != k {
+                let mut_in = false
+                for t in trial { if t == x { mut_in = true } }
+                if !mut_in { trial.push(x) }
+            }
+        }
+        let ok = try {
+            verify_authority_ops(s.transaction.operations, trial, active_map.clone(), owner_map.clone(),
+                allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion, [], [])?
+            true
+        } catch {
+            AssertionFailed { .. } => false
+        }
+        if !ok { keep.push(k) }
+    }
+    keep
+}
+
+/// `signed_transaction::verify_authority`.
+pub fn SignedTransaction.verify_authority(
+    s: SignedTransaction,
+    chain_id: Sha256,
+    active_map: Map<u64, Authority>,
+    owner_map: Map<u64, Authority>,
+    allow_non_immediate_owner: bool,
+    ignore_custom_operation_required_auths: bool,
+    max_recursion: u32
+) -> () fails { AssertionFailed } {
+    let sigs = s.get_signature_keys(chain_id)
+    verify_authority_ops(s.transaction.operations, sigs, active_map, owner_map,
+        allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion, [], [])?
+}
+
+test "sign state satisfies a weighted key authority" {
+    let k = PublicKey {}
+    let auth = Authority {}
+    auth.weight_threshold = 2
+    auth.add_authority(k, 2)
+    let amap: Map<u64, Authority> = Map.new()
+    let omap: Map<u64, Authority> = Map.new()
+    amap.insert(account_id(1).number, auth)
+    let st = sign_state_new([k], amap.clone(), omap.clone(), false, 6, [])
+    assert sign_state_check_account(mut st, account_id(1))
+    let st2 = sign_state_new([], amap.clone(), omap.clone(), false, 6, [k])
+    assert sign_state_check_account(mut st2, account_id(1))
+    let st3 = sign_state_new([], amap, omap, false, 6, [])
+    assert !sign_state_check_account(mut st3, account_id(1))
+}
+
+test "verify_authority_ops accepts and rejects a signed transfer" {
+    let k = PublicKey {}
+    let auth = Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(k, 1)
+    let amap: Map<u64, Authority> = Map.new()
+    let omap: Map<u64, Authority> = Map.new()
+    amap.insert(account_id(0).number, auth.clone())
+    omap.insert(account_id(0).number, auth.clone())
+    let op = TransferOperation { from: account_id(0), to: account_id(1) }
+    verify_authority_ops([.Transfer(op.clone())], [k], amap.clone(), omap.clone(), false, false, 6, [], [])?
+    // no signature: must fail
+    let bad = try {
+        verify_authority_ops([.Transfer(op.clone())], [], amap.clone(), omap.clone(), false, false, 6, [], [])?
+        false
+    } catch {
+        AssertionFailed { .. } => true,
+    }
+    assert bad
+    // approved account bypasses signature needs
+    verify_authority_ops([.Transfer(op.clone())], [], amap, omap, false, false, 6, [account_id(0)], [])?
+}

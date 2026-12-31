@@ -6,6 +6,7 @@ pub struct BlockHeader {
     pub timestamp: TimePointSec = TimePointSec {}
     pub witness: ObjectId = ObjectId { number: 0 }
     pub transaction_merkle_root: Ripemd160 = Ripemd160 {}
+    pub extensions: Vec<u8> = []
 }
 
 pub fn BlockHeader.num_from_id(id: Ripemd160) -> u32 {

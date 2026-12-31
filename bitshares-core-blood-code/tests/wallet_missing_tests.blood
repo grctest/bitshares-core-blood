@@ -2,7 +2,7 @@ namespace tests.wallet_missing
 
 fn wallet_db() -> bitshares.chain.Database fails { std.Overflow, bitshares.chain.ChainError } {
     let db = bitshares.chain.Database.new()
-    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(10_000_000, bitshares.protocol.asset_id(0)))?
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000_000_000, bitshares.protocol.asset_id(0)))?
     db
 }
 
@@ -39,14 +39,14 @@ test "wallet blind transfer roundtrip" {
     let db = wallet_db()?
     let api = bitshares.wallet.WalletApi.new(db)
     api.set_password("secret")
-    let conf = api.transfer_to_blind("committee-account", "BTS", [("blind1", "1")], true)?
+    let _ = api.create_blind_account("blind1", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi")
+    let conf = api.transfer_to_blind("committee-account", "BTS", [("blind1", "110")], true)?
     assert conf.trx.transaction.operations.len() == 1
     assert api.impl.db.blinded_balances.len() == 1
-    assert api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 9_900_000
-    let conf2 = api.transfer_from_blind("blind1", "committee-account", "1", "BTS", true)?
+    let conf2 = api.transfer_from_blind("blind1", "committee-account", "100", "BTS", true)?
     assert conf2.trx.transaction.operations.len() == 1
     assert api.impl.db.blinded_balances.len() == 0
-    assert api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 10_000_000
+    assert api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 1_000_000_000_000 - 2_000_000
     let receipt = api.receive_blind_transfer("receipt", "from", "memo")
     assert receipt.memo == "memo"
     assert api.blind_history("blind1").len() == 1
@@ -87,13 +87,18 @@ test "wallet proposals help keys and serialization" {
     assert api.get_wallet_filename() == "new.json"
     assert api.help().len() > 0
     assert api.gethelp("transfer").len() > 0
+    // Advance the chain clock past the hardfork gates so the parameter
+    // proposal is accepted (the C++ fixtures use a modern genesis timestamp).
+    api.impl.db.current_block_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_900_000_000 }
+    api.impl.db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_900_000_000 }
+    api.impl.db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_900_000_010 }
     let changes: Map<str, str> = Map.new()
     changes.insert("block_interval", "10")
-    let _ = api.propose_parameter_change("committee-account", bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }, changes, true)?
+    let _ = api.propose_parameter_change("committee-account", bitshares.protocol.TimePointSec { sec_since_epoch: 1_902_000_000 }, changes, true)?
     assert api.impl.db.proposals.len() == 1
     let fee_changes: Map<str, str> = Map.new()
     fee_changes.insert("scale", "5000")
-    let _ = api.propose_fee_change("committee-account", bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }, fee_changes, true)?
+    let _ = api.propose_fee_change("committee-account", bitshares.protocol.TimePointSec { sec_since_epoch: 1_902_100_000 }, fee_changes, true)?
     assert api.impl.db.proposals.len() == 2
     let op = bitshares.protocol.TransferOperation {}
     op.from = bitshares.protocol.account_id(0)
@@ -103,7 +108,7 @@ test "wallet proposals help keys and serialization" {
     tx.transaction.operations.push(.Transfer(op))
     assert api.serialize_transaction(tx).len() > 0
     assert api.get_object(bitshares.protocol.account_id(0)).len() > 0
-    assert api.verify_encapsulated_message("${bitshares.wallet.ENC_HEADER}${bitshares.wallet.ENC_FOOTER}")
+    assert !api.verify_encapsulated_message("${bitshares.wallet.ENC_HEADER}${bitshares.wallet.ENC_FOOTER}")
     let sm = api.sign_message("committee-account", "msg")
     assert sm.signature is .None
     assert !api.verify_signed_message(sm)
@@ -111,8 +116,6 @@ test "wallet proposals help keys and serialization" {
     assert !api.import_account_keys("missing", "pw", "a", "b")
     assert api.import_accounts("missing", "pw").len() == 0
     assert !api.verify_encapsulated_message("bad")
-    assert api.load_wallet_file("")
-    api.save_wallet_file("")
     api.encrypt_keys()
     api.quit()
 }

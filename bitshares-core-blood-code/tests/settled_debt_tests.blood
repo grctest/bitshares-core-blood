@@ -1,0 +1,177 @@
+// Tests for settled-debt matching (match_limit_settled_debt /
+// match_settled_debt_limit) and individually_settle.
+namespace tests.settled_debt
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+fn setup_bitasset(mut db: bitshares.chain.Database) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) {
+    // MIA asset 1.3.0 backed by CORE.
+    let mia_id = bitshares.protocol.ObjectId { number: (1u64 << 56) | (3u64 << 48) | 5 }
+    let dyn = bitshares.chain.AssetDynamicDataObject {}
+    dyn.id = bitshares.protocol.ObjectId { number: (2u64 << 56) | (3u64 << 48) }
+    dyn.current_supply = 1000
+    db.asset_dynamic.insert(dyn.id, dyn.clone())
+    let asset = bitshares.chain.AssetObject {}
+    asset.id = mia_id
+    asset.symbol = "MIA".clone()
+    asset.precision = 5
+    asset.issuer = bitshares.protocol.account_id(1)
+    asset.dynamic_asset_data_id = dyn.id
+    asset.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, mia_id),
+    }
+    let bad_id = bitshares.protocol.ObjectId { number: (2u64 << 56) | (6u64 << 48) }
+    asset.bitasset_data_id = .Some(bad_id)
+    db.assets.insert(mia_id, asset.clone())
+    let bad = bitshares.chain.AssetBitassetDataObject {}
+    bad.id = bad_id
+    bad.asset_id = mia_id
+    bad.options.short_backing_asset = bitshares.protocol.asset_id(0)
+    bad.individual_settlement_debt = 1000
+    bad.individual_settlement_fund = 500
+    db.asset_bitasset.insert(bad_id, bad.clone())
+    // The two trading accounts.
+    for n in [10u64, 11u64] {
+        let a = bitshares.chain.AccountObject {}
+        a.id = oid(n)
+        a.name = "acct${n}"
+        a.statistics = oid(n + 1000)
+        db.accounts.insert(a.id, a.clone())
+        let st = bitshares.chain.AccountStatisticsObject {}
+        st.id = oid(n + 1000)
+        st.owner = oid(n)
+        db.account_stats.insert(st.id, st.clone())
+    }
+    (mia_id, bad_id)
+}
+
+test "match_limit_settled_debt fills a taker against settled debt" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_bitasset(mut db)
+    // settled-debt maker: sells 500 CORE for 1000 MIA (price 500 CORE / 1000 MIA)
+    let maker = bitshares.chain.LimitOrderObject {}
+    maker.id = oid(200)
+    maker.seller = oid(10)
+    maker.for_sale = 500
+    maker.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(500, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1000, mia_id),
+    }
+    maker.is_settled_debt = true
+    db.limit_orders.insert(maker.id, maker.clone())
+    // taker: sells 400 MIA for CORE
+    let taker = bitshares.chain.LimitOrderObject {}
+    taker.id = oid(201)
+    taker.seller = oid(11)
+    taker.for_sale = 400
+    taker.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(400, mia_id),
+        quote: bitshares.protocol.Asset.new(200, bitshares.protocol.asset_id(0)),
+    }
+    db.limit_orders.insert(taker.id, taker.clone())
+
+    let result = db.match_limit_pair(oid(201), oid(200), maker.sell_price)?
+    assert result is .OnlyTakerFilled
+    // The taker is gone, the settled debt order remains with the reduced fund.
+    assert db.limit_orders.lookup(oid(201)) is .None
+    match db.limit_orders.lookup(oid(200)) {
+        .Some(m) => {
+            assert m.for_sale == 300
+            assert m.is_settled_debt
+        },
+        .None => assert false,
+    }
+    // Bitasset pool and supply are reduced by the matched amounts.
+    match db.asset_bitasset.lookup(bad_id) {
+        .Some(b) => {
+            assert b.individual_settlement_debt == 600
+            assert b.individual_settlement_fund == 300
+        },
+        .None => assert false,
+    }
+    let dyn = db.require_dynamic(mia_id)?
+    assert dyn.current_supply == 600
+}
+
+test "match_settled_debt_limit fills a settled-debt taker" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_bitasset(mut db)
+    // settled debt taker
+    let taker = bitshares.chain.LimitOrderObject {}
+    taker.id = oid(210)
+    taker.seller = oid(10)
+    taker.for_sale = 500
+    taker.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(500, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1000, mia_id),
+    }
+    taker.is_settled_debt = true
+    db.limit_orders.insert(taker.id, taker.clone())
+    // normal maker: sells 400 MIA for CORE
+    let maker = bitshares.chain.LimitOrderObject {}
+    maker.id = oid(211)
+    maker.seller = oid(11)
+    maker.for_sale = 400
+    maker.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(400, mia_id),
+        quote: bitshares.protocol.Asset.new(200, bitshares.protocol.asset_id(0)),
+    }
+    db.limit_orders.insert(maker.id, maker.clone())
+
+    let result = db.match_limit_pair(oid(210), oid(211), maker.sell_price)?
+    // The settled-debt taker has more debt (1000) than the maker sells (400),
+    // so only the maker limit order is fully filled.
+    assert result is .OnlyMakerFilled
+    assert db.limit_orders.lookup(oid(211)) is .None
+    assert db.limit_orders.lookup(oid(210)) is .Some(_)
+    match db.asset_bitasset.lookup(bad_id) {
+        .Some(b) => {
+            assert b.individual_settlement_debt == 600
+            assert b.individual_settlement_fund == 300
+        },
+        .None => assert false,
+    }
+}
+
+test "individually_settle to order creates a settled debt order" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_bitasset(mut db)
+    // Turn on BSRM individual_settlement_to_order (3).
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    bad.options.extensions.black_swan_response_method = .Some(bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_ORDER)
+    bad.individual_settlement_debt = 0
+    bad.individual_settlement_fund = 0
+    // A feed with a settlement price so the margin call pays ratio is sane.
+    bad.current_feed.feed.settlement_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, mia_id),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+    }
+    bad.current_feed.feed.maintenance_collateral_ratio = 1750
+    bad.current_feed.feed.maximum_short_squeeze_ratio = 1500
+    db.asset_bitasset.insert(bad_id, bad.clone())
+    // A call order below the maintenance ratio.
+    let call = bitshares.chain.CallOrderObject {}
+    call.id = oid(300)
+    call.borrower = oid(10)
+    call.debt = 100
+    call.collateral = 150
+    call.call_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(150, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(100, mia_id),
+    }
+    db.call_orders.insert(call.id, call)
+
+    db.individually_settle_impl(bad_id, oid(300))?
+    // The settled debt order exists on the book and the pool is populated.
+    match db.find_settled_debt_order(mia_id) {
+        .Some(o) => {
+            assert o.is_settled_debt
+            assert o.for_sale > 0
+        },
+        .None => assert false,
+    }
+    let after = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert after.individual_settlement_debt == 100
+    assert after.individual_settlement_fund > 0
+}

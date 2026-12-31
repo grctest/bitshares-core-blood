@@ -6,7 +6,10 @@ pub fn apply_htlc_create(mut db: Database, op: bitshares.protocol.HtlcCreateOper
     bitshares.protocol.HtlcCreateOperation.validate(op)?
     let _from = db.require_account(op.from)?
     let _to = db.require_account(op.to)?
-    let _asset = db.require_asset(op.amount.asset_id)?
+    let asset_obj = db.require_asset(op.amount.asset_id)?
+    check_htlc_create_hf_bsip64(db.head_block_time(), op,
+        (asset_obj.options.flags & bitshares.protocol.ASSET_FLAG_TRANSFER_RESTRICTED) != 0,
+        asset_obj.issuer)?
     if db.get_balance(op.from, op.amount.asset_id).amount < op.amount.amount {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for HTLC")
     }
@@ -36,9 +39,7 @@ pub fn apply_htlc_redeem(mut db: Database, op: bitshares.protocol.HtlcRedeemOper
     if db.head_block_time().sec_since_epoch >= h.conditions.expiration.sec_since_epoch {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "htlc has expired")
     }
-    if h.conditions.preimage_size != 0 && op.preimage.len() != h.conditions.preimage_size.to_u64() {
-        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "preimage size mismatch")
-    }
+    check_htlc_redeem_hf_bsip64(db.head_block_time(), op, h.conditions.preimage_size)?
     let payout = bitshares.protocol.Asset.new(h.transfer.amount, h.transfer.asset_id)
     db.adjust_balance(h.transfer.to, payout)?
     let _ = db.htlc_objects.remove(op.htlc_id)
@@ -126,6 +127,22 @@ pub fn apply_custom_authority_delete(mut db: Database, op: bitshares.protocol.Cu
     bitshares.protocol.OperationResult.VoidResult
 }
 
+fn ticket_seconds_to_downgrade(t: u32) -> u32 {
+    if t == 0 { 180 * 86400 } else if t == 1 { 180 * 86400 } else { 360 * 86400 }
+}
+
+fn ticket_version_for(db: Database) -> u8 {
+    if db.dynamic_global_property.next_maintenance_time.sec_since_epoch >= HARDFORK_CORE_2262_TIME { 2 } else { 1 }
+}
+
+fn ticket_update_value(t: TicketObject, version: u8) -> TicketObject {
+    let out = t.clone()
+    if out.current_type != bitshares.protocol.TICKET_LOCK_FOREVER {
+        out.value = out.amount.amount * TicketObject.value_multiplier(out.current_type, version).to_i64()
+    }
+    out
+}
+
 pub fn apply_ticket_create(mut db: Database, op: bitshares.protocol.TicketCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.TicketCreateOperation.validate(op)?
     let _acct = db.require_account(op.account)?
@@ -135,32 +152,105 @@ pub fn apply_ticket_create(mut db: Database, op: bitshares.protocol.TicketCreate
     }
     let neg = bitshares.protocol.Asset.neg(op.amount)?
     db.adjust_balance(op.account, neg)?
+    let now = db.head_block_time()
+    let version = ticket_version_for(db)
     let t = TicketObject {}
     t.id = db.next_id(1, bitshares.protocol.TICKET_OBJECT_TYPE)
     t.account = op.account
     t.target_type = op.target_type
     t.amount = op.amount
-    t.current_type = op.target_type
+    t.current_type = bitshares.protocol.TICKET_LIQUID
     t.status = TICKET_STATUS_CHARGING
-    let mult = TicketObject.value_multiplier(op.target_type, 2)
-    t.value = op.amount.amount * mult.to_i64()
-    let tid = t.id
-    db.tickets.insert(t.id, t)
+    t.next_auto_update_time = bitshares.protocol.TimePointSec { sec_since_epoch: now.sec_since_epoch + 15 * 86400 }
+    t.next_type_downgrade_time = bitshares.protocol.TimePointSec.maximum()
+    let t2 = ticket_update_value(t, version)
+    let tid = t2.id
+    db.tickets.insert(t2.id, t2.clone())
+    match db.get_account_stats_by_owner(op.account) {
+        .Some(stat) => {
+            let s = stat.clone()
+            s.total_core_pol += op.amount.amount
+            s.total_pol_value += t2.value
+            db.account_stats.insert(s.id, s)
+        },
+        .None => (),
+    }
     bitshares.protocol.OperationResult.ObjectId(tid)
+}
+
+fn ticket_update_target_type(t: TicketObject, now: bitshares.protocol.TimePointSec, new_target: u32, version: u8) -> TicketObject {
+    let out = t.clone()
+    if out.current_type < new_target {
+        if out.status != TICKET_STATUS_CHARGING {
+            out.status = TICKET_STATUS_CHARGING
+            out.next_auto_update_time = bitshares.protocol.TimePointSec { sec_since_epoch: now.sec_since_epoch + 15 * 86400 }
+        }
+    } else {
+        out.status = TICKET_STATUS_WITHDRAWING
+        if out.next_type_downgrade_time.sec_since_epoch == 0xffffffff {
+            if out.current_type == new_target {
+                out.next_type_downgrade_time = bitshares.protocol.TimePointSec { sec_since_epoch: now.sec_since_epoch + 7 * 86400 }
+            } else {
+                out.current_type = if out.current_type > 0 { out.current_type - 1 } else { 0 }
+                out.next_type_downgrade_time = bitshares.protocol.TimePointSec { sec_since_epoch: now.sec_since_epoch + ticket_seconds_to_downgrade(out.current_type) }
+            }
+        }
+        out.next_auto_update_time = out.next_type_downgrade_time
+    }
+    out.target_type = new_target
+    ticket_update_value(out, version)
 }
 
 pub fn apply_ticket_update(mut db: Database, op: bitshares.protocol.TicketUpdateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.TicketUpdateOperation.validate(op)?
-    let t = match db.tickets.lookup(op.ticket) {
+    let t0 = match db.tickets.lookup(op.ticket) {
         .Some(x) => x,
         .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "ticket not found"),
     }
-    if t.account != op.account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "ticket account mismatch") }
-    t.target_type = op.target_type
-    t.current_type = op.target_type
-    let mult = TicketObject.value_multiplier(op.target_type, 2)
-    t.value = t.amount.amount * mult.to_i64()
-    db.tickets.insert(t.id, t)
+    if t0.account != op.account { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "ticket account mismatch") }
+    if t0.current_type == bitshares.protocol.TICKET_LOCK_FOREVER { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not update a ticket that is locked forever") }
+    if t0.target_type == op.target_type { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Target type does not change") }
+    let now = db.head_block_time()
+    let version = ticket_version_for(db)
+    let old_value = t0.value
+    let delta_value: i64 = 0
+    if op.amount_for_new_target is .Some(amt) {
+        if amt.amount > t0.amount.amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Insufficient amount in ticket to be updated") }
+        if amt.amount < t0.amount.amount {
+            let nt = TicketObject {}
+            nt.id = db.next_id(1, bitshares.protocol.TICKET_OBJECT_TYPE)
+            nt.account = t0.account
+            nt.target_type = t0.target_type
+            nt.amount = amt
+            nt.current_type = t0.current_type
+            nt.status = t0.status
+            nt.next_auto_update_time = t0.next_auto_update_time
+            nt.next_type_downgrade_time = t0.next_type_downgrade_time
+            nt.value = t0.value
+            let nt2 = ticket_update_target_type(nt, now, op.target_type, version)
+            db.tickets.insert(nt2.id, nt2.clone())
+            let rem = t0.clone()
+            rem.amount.amount -= amt.amount
+            let rem2 = ticket_update_value(rem, version)
+            db.tickets.insert(t0.id, rem2.clone())
+            delta_value = nt2.value + rem2.value - old_value
+        } else {
+            let upd = ticket_update_target_type(t0.clone(), now, op.target_type, version)
+            db.tickets.insert(t0.id, upd.clone())
+            delta_value = upd.value - old_value
+        }
+    } else {
+        let upd = ticket_update_target_type(t0.clone(), now, op.target_type, version)
+        db.tickets.insert(t0.id, upd.clone())
+        delta_value = upd.value - old_value
+    }
+    if delta_value != 0 {
+        match db.get_account_stats_by_owner(op.account) {
+            .Some(stat) => { let s = stat.clone(); s.total_pol_value += delta_value; db.account_stats.insert(s.id, s) },
+            .None => (),
+        }
+    }
+    db.process_tickets()
     bitshares.protocol.OperationResult.VoidResult
 }
 

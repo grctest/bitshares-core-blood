@@ -1,21 +1,44 @@
 // Ported from graphene/wallet/wallet_network.cpp
 namespace bitshares.wallet
 
-pub fn WalletApi.network_add_nodes(api: WalletApi, nodes: Vec<str>) -> () {
-    let _ = api
-    let _ = nodes
+pub fn WalletApi.network_add_nodes(mut api: WalletApi, nodes: Vec<str>) -> () {
+    for n in nodes {
+        let found = false
+        for x in api.impl.network_nodes { if x == n { found = true } }
+        if !found { api.impl.network_nodes.push(n.clone()) }
+    }
 }
 
 pub fn WalletApi.network_get_connected_peers(api: WalletApi) -> Vec<str> {
-    let _ = api
-    []
+    let out: Vec<str> = []
+    for p in api.impl.network_connected_peers { out.push(p.clone()) }
+    out
 }
 
-pub fn WalletApi.flood_network(api: WalletApi, prefix: str, number_of_transactions: u32) -> () {}
+pub fn WalletApi.flood_network(mut api: WalletApi, prefix: str, number_of_transactions: u32) -> () {
+    let i: u32 = 0
+    while i < number_of_transactions {
+        let key = "${prefix}-${i}"
+        let db = api.impl.db
+        let tr = bitshares.protocol.TransferOperation {}
+        tr.from = bitshares.protocol.account_id(0)
+        tr.to = bitshares.protocol.account_id(1)
+        tr.amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+        let tx = bitshares.protocol.Transaction {}
+        tx.operations.push(.Transfer(tr))
+        let signed = bitshares.protocol.SignedTransaction { transaction: tx }
+        signed.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: db.head_block_time().sec_since_epoch + 30 + i }
+        let _ = try { let _ = api.impl.db.apply_signed_transaction(signed, false)? } catch { _ => () }
+        let _ = key
+        i += 1
+    }
+}
 
 pub fn WalletApi.get_node_info(api: WalletApi) -> Map<str, str> {
-    let _ = api
     let m: Map<str, str> = Map.new()
-    m.insert("status", "online")
+    m.insert("status", "online".clone())
+    m.insert("network_node_count", "${api.impl.network_nodes.len()}")
+    m.insert("connected_peers", "${api.impl.network_connected_peers.len()}")
+    m.insert("head_block_num", "${api.impl.db.head_block_num()}")
     m
 }

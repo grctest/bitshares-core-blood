@@ -9,6 +9,9 @@ pub struct DatabaseApi {
     pub pending_transaction_events: bool = false
     pub block_applied_events: bool = false
     pub market_subscriptions: Vec<str> = []
+    pub subscribe_callbacks: Vec<u64> = []
+    pub pending_transaction_callbacks: Vec<u64> = []
+    pub block_applied_callbacks: Vec<u64> = []
 }
 
 pub fn DatabaseApi.new(db: bitshares.chain.Database) -> DatabaseApi {
@@ -16,7 +19,15 @@ pub fn DatabaseApi.new(db: bitshares.chain.Database) -> DatabaseApi {
 }
 
 pub fn DatabaseApi.set_auto_subscription(mut api: DatabaseApi, enable: bool) { api.auto_subscription = enable }
-pub fn DatabaseApi.cancel_all_subscriptions(api: DatabaseApi) -> () { let _ = api }
+pub fn DatabaseApi.cancel_all_subscriptions(mut api: DatabaseApi) -> () {
+    api.subscribed_events = false
+    api.pending_transaction_events = false
+    api.block_applied_events = false
+    api.market_subscriptions = []
+    api.subscribe_callbacks = []
+    api.pending_transaction_callbacks = []
+    api.block_applied_callbacks = []
+}
 
 pub fn DatabaseApi.get_chain_properties(api: DatabaseApi) -> bitshares.chain.ChainPropertyObject {
     api.db.chain_property.clone()
@@ -273,19 +284,29 @@ pub fn DatabaseApi.lookup_accounts(api: DatabaseApi, lowerbound: str, limit: u32
 }
 
 pub fn DatabaseApi.get_block_header(api: DatabaseApi, block_num: u32) -> Option<MaybeSignedBlockHeader> {
-    if block_num == api.db.dynamic_global_property.head_block_number {
-        .Some(MaybeSignedBlockHeader { header: bitshares.protocol.BlockHeader {} })
-    } else {
-        .None
+    match api.db.block_database.fetch_by_number(block_num) {
+        .Some(block) => {
+            let r = MaybeSignedBlockHeader {}
+            r.header = block.header.header.clone()
+            r.witness_signature = .Some(block.header.witness_signature)
+            .Some(r)
+        },
+        .None => .None,
     }
 }
 
 pub fn DatabaseApi.get_transaction(api: DatabaseApi, block_num: u32, trx_in_block: u32) -> bitshares.protocol.ProcessedTransaction {
-    let _ = (block_num, trx_in_block)
-    let _ = api
+    match api.db.block_database.fetch_by_number(block_num) {
+        .Some(block) => {
+            if trx_in_block.to_u64() < block.transactions.len() {
+                return block.transactions[trx_in_block.to_u64()].clone()
+            }
+        },
+        .None => (),
+    }
     bitshares.protocol.ProcessedTransaction {}
 }
 
 pub fn DatabaseApi.get_block(api: DatabaseApi, block_num: u32) -> Option<bitshares.protocol.SignedBlock> {
-        .None
+    api.db.block_database.fetch_by_number(block_num)
 }

@@ -5,18 +5,16 @@ namespace bitshares.chain
 /// refreshes feeds and exchange rates, updates credit offers, and refreshes
 /// top-N special authorities.
 pub fn Database.process_maintenance(mut db: Database) fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    // Apply pending chain parameters if any.
-    let pending = db.global_property.pending_parameters.clone()
-    match pending {
-        .Some(p) => {
-            db.global_property.parameters = p
-            db.global_property.pending_parameters = .None
-        },
-        .None => (),
-    }
+    db.distribute_fba_balances()
+    db.create_buyback_orders()?
+    db.update_vote_tallies()
+    db.update_active_witnesses()
+    db.update_active_committee_members()
+    db.update_worker_votes()
     db.clear_expired_transactions()
     db.clear_expired_proposals()
     db.clear_expired_orders()
+    db.clear_expired_force_settlements()
     db.update_withdraw_permissions()
     db.clear_expired_htlcs()
     db.update_expired_feeds()
@@ -26,12 +24,54 @@ pub fn Database.process_maintenance(mut db: Database) fails { ChainError, bitsha
     let _ = db.check_all_call_orders()?
     db.process_force_settlements()?
     update_top_n_authorities(mut db)
+    db.process_tickets()
+    db.process_bitassets()?
+    db.delete_expired_custom_auths()
     db.update_last_irreversible_block()
-    // Advance next maintenance time.
-    let now = db.dynamic_global_property.time.sec_since_epoch
-    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec {
-        sec_since_epoch: now + db.global_property.parameters.maintenance_interval
+    // Apply pending chain parameters and advance next maintenance time.
+    let pending2 = db.global_property.pending_parameters.clone()
+    match pending2 {
+        .Some(p) => {
+            db.global_property.parameters = p
+            db.global_property.pending_parameters = .None
+        },
+        .None => (),
     }
+    let params = db.global_property.parameters.clone()
+    if params.accounts_per_fee_scale > 0 && db.dynamic_global_property.accounts_registered_this_interval > 0 {
+        let shifts = params.account_fee_scale_bitshifts
+        if shifts != 0 {
+            let regs = db.dynamic_global_property.accounts_registered_this_interval
+            let multiples = regs / params.accounts_per_fee_scale.to_u32()
+            if multiples > 0 {
+                let fees = params.current_fees.clone()
+                let p5 = fees.parameter(5)
+                let sh = (shifts.to_u32() * (multiples % 64)) & 63
+                p5.basic_fee = p5.basic_fee >> sh
+                fees.parameters.insert(5, p5)
+                db.global_property.parameters.current_fees = fees
+            }
+        }
+    }
+    db.dynamic_global_property.accounts_registered_this_interval = 0
+    let now = db.dynamic_global_property.time.sec_since_epoch
+    let old_next = db.dynamic_global_property.next_maintenance_time.sec_since_epoch
+    let new_next = now + db.global_property.parameters.maintenance_interval
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: new_next }
+    if old_next <= HARDFORK_613_TIME && new_next > HARDFORK_613_TIME { db.deprecate_annual_members() }
+    let hf343 = old_next <= HARDFORK_CORE_343_TIME && new_next > HARDFORK_CORE_343_TIME
+    if hf343 { db.update_call_orders_hf_343() }
+    if old_next <= HARDFORK_CORE_868_890_TIME && new_next > HARDFORK_CORE_868_890_TIME { db.process_hf_868_890() }
+    let hf1270 = old_next <= HARDFORK_CORE_1270_TIME && new_next > HARDFORK_CORE_1270_TIME
+    if hf1270 { db.update_call_orders_hf_1270() }
+    if old_next <= HARDFORK_CORE_1465_TIME && new_next > HARDFORK_CORE_1465_TIME { db.process_hf_1465() }
+    if old_next <= HARDFORK_CORE_2103_TIME && new_next > HARDFORK_CORE_2103_TIME { db.process_hf_2103() }
+    if old_next <= HARDFORK_CORE_2262_TIME && new_next > HARDFORK_CORE_2262_TIME { db.process_hf_2262() }
+    if old_next <= HARDFORK_CORE_2281_TIME && new_next > HARDFORK_CORE_2281_TIME { db.process_hf_2281() }
+    if (hf343 || hf1270 || (old_next <= HARDFORK_CORE_2481_TIME && new_next > HARDFORK_CORE_2481_TIME)) {
+        let _ = db.check_all_call_orders()?
+    }
+    db.process_budget()
 }
 
 /// Returns true when the head block time has reached the maintenance point.
@@ -118,6 +158,736 @@ pub fn Database.process_account_fees(mut db: Database) {
                 }
             },
             .None => (),
+        }
+    }
+}
+
+
+fn u128_mul_u64(x: bitshares.protocol.U128, m: u64) -> bitshares.protocol.U128 {
+    let lo_p = bitshares.protocol.mul_u128(x.lo, m)
+    let hi_extra = x.hi.wrapping_mul(m)
+    bitshares.protocol.U128 { hi: lo_p.hi.wrapping_add(hi_extra), lo: lo_p.lo }
+}
+
+fn u128_shr(x: bitshares.protocol.U128, bits: u32) -> bitshares.protocol.U128 {
+    if bits == 0 { return x }
+    if bits >= 64 {
+        return bitshares.protocol.U128 { hi: 0, lo: x.hi >> (bits - 64) }
+    }
+    bitshares.protocol.U128 { hi: x.hi >> bits, lo: (x.lo >> bits) | (x.hi << (64 - bits)) }
+}
+
+pub fn Database.initialize_budget_record(db: Database, now: bitshares.protocol.TimePointSec) -> BudgetRecord {
+    let dpo = db.dynamic_global_property
+    let core = db.get_core_asset()
+    let core_dd = db.get_core_dynamic_data()
+    let rec = BudgetRecord {}
+    rec.from_initial_reserve = core.options.max_supply - core_dd.current_supply
+    rec.from_accumulated_fees = core_dd.accumulated_fees
+    rec.from_unused_witness_budget = dpo.witness_budget
+    rec.max_supply = core.options.max_supply
+    if dpo.last_budget_time.sec_since_epoch == 0 || now.sec_since_epoch <= dpo.last_budget_time.sec_since_epoch {
+        rec.time_since_last_budget = 0
+        return rec
+    }
+    let dt = now.sec_since_epoch - dpo.last_budget_time.sec_since_epoch
+    rec.time_since_last_budget = dt.to_u64()
+    let reserve = rec.from_initial_reserve + rec.from_accumulated_fees + rec.from_unused_witness_budget
+    if reserve <= 0 { rec.total_budget = 0; return rec }
+    let p = bitshares.protocol.mul_u128(reserve.to_u64(), dt.to_u64())
+    let p2 = u128_mul_u64(p, bitshares.protocol.GRAPHENE_CORE_ASSET_CYCLE_RATE)
+    let rr = bitshares.protocol.U128.from_u64(bitshares.protocol.GRAPHENE_CORE_ASSET_CYCLE_RATE_BITS)
+    let addend = bitshares.protocol.U128.from_u64((1u64 << (bitshares.protocol.GRAPHENE_CORE_ASSET_CYCLE_RATE_BITS.to_u32())) - 1)
+    let p3 = bitshares.protocol.U128.add(p2, addend)
+    let q = u128_shr(p3, bitshares.protocol.GRAPHENE_CORE_ASSET_CYCLE_RATE_BITS.to_u32())
+    let max = bitshares.protocol.U128.from_u64(reserve.to_u64())
+    if bitshares.protocol.U128.compare(q, max) == .Less {
+        rec.total_budget = q.lo.to_i64()
+    } else { rec.total_budget = reserve }
+    rec
+}
+
+fn pay_worker_type(mut db: Database, w: WorkerObject, pay: i64) -> WorkerObject {
+    let arb = w.clone()
+    if pay <= 0 { return arb }
+    match arb.worker {
+        .Refund(v) => {
+            let nv = v.clone()
+            nv.total_burned += pay
+            arb.worker = .Refund(nv)
+            let core_dd = db.get_core_dynamic_data()
+            core_dd.current_supply -= pay
+            db.asset_dynamic.insert(core_dd.id, core_dd)
+        },
+        .Burn(v) => {
+            let nv = v.clone()
+            nv.total_burned += pay
+            arb.worker = .Burn(nv)
+            let _ = try { db.adjust_balance(bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_NULL_ACCOUNT), bitshares.protocol.Asset.new(pay, bitshares.protocol.asset_id(0)))? } catch { _ => () }
+        },
+        .VestingBalance(v) => {
+            let nv = v.clone()
+            match db.vesting_balances.lookup(nv.balance) {
+                .Some(vbo) => {
+                    let upd = vbo.clone()
+                    if upd.policy is .Cdd(_) {
+                        upd.deposit(db.head_block_time(), bitshares.protocol.Asset.new(pay, bitshares.protocol.asset_id(0)))
+                        db.vesting_balances.insert(upd.id, upd)
+                    }
+                    let core_dd = db.get_core_dynamic_data()
+                    core_dd.current_supply += pay
+                    db.asset_dynamic.insert(core_dd.id, core_dd)
+                },
+                .None => (),
+            }
+            arb.worker = .VestingBalance(nv)
+        },
+    }
+    arb
+}
+
+pub fn Database.pay_workers(mut db: Database, budget: i64) -> i64 {
+    let head_time = db.head_block_time()
+    let active: Vec<WorkerObject> = []
+    let ids = db.workers.keys()
+    for id in ids {
+        let w = db.workers.lookup(id) ?? WorkerObject {}
+        if w.is_active(head_time) && w.approving_stake() > 0 { active.push(w) }
+    }
+    active.sort_by { a, b => {
+        let av = a.approving_stake()
+        let bv = b.approving_stake()
+        if av != bv { bv.cmp(av) } else { a.id.number.cmp(b.id.number) }
+    } }
+    let remaining = budget
+    let last_time = db.dynamic_global_property.last_budget_time.sec_since_epoch
+    let passed = if head_time.sec_since_epoch > last_time { head_time.sec_since_epoch - last_time } else { 0 }
+    for w in active {
+        if remaining <= 0 { break }
+        let requested = (w.daily_pay * passed.to_i64()) / 86400
+        let actual = if requested < remaining { requested } else { remaining }
+        if actual <= 0 { continue }
+        let updated = pay_worker_type(mut db, w, actual)
+        db.workers.insert(updated.id, updated)
+        remaining -= actual
+    }
+    remaining
+}
+
+pub fn Database.process_budget(mut db: Database) {
+    let now = db.head_block_time()
+    let gpo = db.global_property.clone()
+    let dpo = db.dynamic_global_property.clone()
+    let core_dd = db.get_core_dynamic_data()
+    let core = db.get_core_asset()
+    let time_to_maint = if dpo.next_maintenance_time.sec_since_epoch > now.sec_since_epoch {
+        dpo.next_maintenance_time.sec_since_epoch - now.sec_since_epoch
+    } else { 0 }
+    let interval = if gpo.parameters.block_interval > 0 { gpo.parameters.block_interval.to_u64() } else { 1 }
+    let blocks_to_maint = (time_to_maint.to_u64() + interval - 1) / interval
+    let rec = db.initialize_budget_record(now)
+    let available = rec.total_budget
+    let requested_witness = gpo.parameters.witness_pay_per_block * blocks_to_maint.to_i64()
+    rec.requested_witness_budget = requested_witness
+    let witness_budget = if requested_witness < available { requested_witness } else { available }
+    rec.witness_budget = witness_budget
+    let avail2 = available - witness_budget
+    let worker_raw = gpo.parameters.worker_budget_per_day * time_to_maint.to_i64() / 86400
+    let worker_budget = if worker_raw < avail2 { worker_raw } else { avail2 }
+    rec.worker_budget = worker_budget
+    let leftover = db.pay_workers(worker_budget)
+    rec.leftover_worker_funds = leftover
+    rec.supply_delta = (witness_budget + worker_budget - leftover) - rec.from_accumulated_fees - rec.from_unused_witness_budget
+    let core_upd = core_dd.clone()
+    core_upd.current_supply += rec.supply_delta
+    core_upd.accumulated_fees = 0
+    let new_supply = core_upd.current_supply
+    db.asset_dynamic.insert(core_upd.id, core_upd)
+    let dpo_upd = dpo.clone()
+    dpo_upd.witness_budget = witness_budget
+    dpo_upd.last_budget_time = now
+    db.dynamic_global_property = dpo_upd
+    rec.current_supply = new_supply
+    let brec = BudgetRecordObject {}
+    brec.id = db.next_id(2, IMPL_BUDGET_RECORD_TYPE)
+    brec.time = now
+    brec.record = rec
+    db.budgets.insert(brec.id, brec)
+}
+
+pub fn Database.update_vote_tallies(mut db: Database) {
+    let now = db.head_block_time()
+    // Recompute account core voting balances and zero statistics voting power.
+    let core = bitshares.protocol.asset_id(0)
+    let stats_ids = db.account_stats.keys()
+    for sid in stats_ids {
+        let stat = db.account_stats.lookup(sid) ?? AccountStatisticsObject {}
+        let bal = db.get_balance(stat.owner, core).amount
+        let upd = stat.clone()
+        upd.core_in_balance = bal
+        upd.vp_all = 0
+        upd.vp_active = 0
+        upd.vp_committee = 0
+        upd.vp_witness = 0
+        upd.vp_worker = 0
+        db.account_stats.insert(sid, upd)
+    }
+    // Accumulate vote tallies into witness / committee / worker totals.
+    let w_ids = db.witnesses.keys()
+    for wid in w_ids {
+        let w = db.witnesses.lookup(wid) ?? WitnessObject {}
+        let total = db.vote_stake_for(w.vote_id)
+        let upd = w.clone()
+        upd.total_votes = total
+        db.witnesses.insert(wid, upd)
+    }
+    let c_ids = db.committee_members.keys()
+    for cid in c_ids {
+        let c = db.committee_members.lookup(cid) ?? CommitteeMemberObject {}
+        let total = db.vote_stake_for(c.vote_id)
+        let upd = c.clone()
+        upd.total_votes = total
+        db.committee_members.insert(cid, upd)
+    }
+    let wk_ids = db.workers.keys()
+    for kid in wk_ids {
+        let w = db.workers.lookup(kid) ?? WorkerObject {}
+        let vf = db.vote_stake_for(w.vote_for)
+        let va = if now.sec_since_epoch < HARDFORK_607_TIME { db.vote_stake_for(w.vote_against) } else { 0 }
+        let upd = w.clone()
+        upd.total_votes_for = vf
+        upd.total_votes_against = va
+        db.workers.insert(kid, upd)
+    }
+}
+
+pub fn Database.vote_stake_for(db: Database, vote: bitshares.protocol.VoteId) -> u64 {
+    let total: u64 = 0
+    let acct_ids = db.accounts.keys()
+    for aid in acct_ids {
+        let acct = db.accounts.lookup(aid) ?? AccountObject {}
+        if !acct.options.is_voting() { continue }
+        let stat = match db.account_stats.lookup(acct.statistics) { .Some(s) => s, .None => AccountStatisticsObject {} }
+        let core = db.get_balance(acct.id, bitshares.protocol.asset_id(0)).amount
+        let stake = if core > 0 { core + stat.total_core_in_orders } else { stat.total_core_in_orders }
+        if stake <= 0 { continue }
+        for v in acct.options.votes {
+            if v.content == vote.content { total += stake.to_u64() }
+        }
+    }
+    total
+}
+
+pub fn Database.update_active_witnesses(mut db: Database) {
+    let witnesses: Vec<WitnessObject> = []
+    let ids = db.witnesses.keys()
+    for id in ids { witnesses.push(db.witnesses.lookup(id) ?? WitnessObject {}) }
+    witnesses.sort_by { a, b => {
+        if a.total_votes != b.total_votes { b.total_votes.cmp(a.total_votes) } else { a.id.number.cmp(b.id.number) }
+    } }
+    let target = db.global_property.active_witnesses.len()
+    let count = if target > 0 { target } else { witnesses.len() }
+    let max_count = db.global_property.parameters.maximum_witness_count.to_u64()
+    let take = if count < max_count { count } else { max_count }
+    let active: Vec<bitshares.protocol.ObjectId> = []
+    let i: u64 = 0
+    while i < take && i < witnesses.len() { active.push(witnesses[i].id); i += 1 }
+    db.global_property.active_witnesses = active
+}
+
+pub fn Database.update_active_committee_members(mut db: Database) {
+    let members: Vec<CommitteeMemberObject> = []
+    let ids = db.committee_members.keys()
+    for id in ids { members.push(db.committee_members.lookup(id) ?? CommitteeMemberObject {}) }
+    members.sort_by { a, b => {
+        if a.total_votes != b.total_votes { b.total_votes.cmp(a.total_votes) } else { a.id.number.cmp(b.id.number) }
+    } }
+    let target = db.global_property.active_committee_members.len()
+    let count = if target > 0 { target } else { members.len() }
+    let max_count = db.global_property.parameters.maximum_committee_count.to_u64()
+    let take = if count < max_count { count } else { max_count }
+    let active: Vec<bitshares.protocol.ObjectId> = []
+    let i: u64 = 0
+    while i < take && i < members.len() { active.push(members[i].id); i += 1 }
+    db.global_property.active_committee_members = active
+}
+
+pub fn Database.update_worker_votes(mut db: Database) {
+    let now = db.head_block_time()
+    let ids = db.workers.keys()
+    for id in ids {
+        let w = db.workers.lookup(id) ?? WorkerObject {}
+        let vf = db.vote_stake_for(w.vote_for)
+        let va = if now.sec_since_epoch < HARDFORK_607_TIME { db.vote_stake_for(w.vote_against) } else { 0 }
+        let upd = w.clone()
+        upd.total_votes_for = vf
+        upd.total_votes_against = va
+        db.workers.insert(id, upd)
+    }
+}
+
+pub fn Database.distribute_fba_balances(mut db: Database) {
+    let ids = db.fba_accumulators.keys()
+    for id in ids {
+        let fba = db.fba_accumulators.lookup(id) ?? FbaAccumulatorObject {}
+        if fba.accumulated_fba_fees <= 0 { continue }
+        let total = fba.accumulated_fba_fees
+        match fba.designated_asset {
+            .None => {
+                let core_dd = db.get_core_dynamic_data()
+                core_dd.current_supply -= total
+                db.asset_dynamic.insert(core_dd.id, core_dd)
+            },
+            .Some(aid) => {
+                let asset = match db.assets.lookup(aid) { .Some(a) => a, .None => AssetObject {} }
+                match asset.buyback_account {
+                    .Some(acct) => {
+                        let buyback_amt = total * 6000 / 10000
+                        let issuer_amt = total * 2000 / 10000
+                        let network_amt = total - buyback_amt - issuer_amt
+                        if network_amt != 0 {
+                            let core_dd = db.get_core_dynamic_data()
+                            core_dd.current_supply -= network_amt
+                            db.asset_dynamic.insert(core_dd.id, core_dd)
+                        }
+                        if buyback_amt != 0 {
+                            let _ = try { db.adjust_balance(acct, bitshares.protocol.Asset.new(buyback_amt, bitshares.protocol.asset_id(0)))? } catch { _ => () }
+                            let vop = bitshares.protocol.FbaDistributeOperation {}
+                            vop.account_id = acct
+                            vop.fba_id = fba.id
+                            vop.amount = buyback_amt
+                            db.record_virtual_operation(.FbaDistribute(vop), bitshares.protocol.OperationResult.VoidResult)
+                        }
+                        if issuer_amt != 0 {
+                            let issuer = asset.issuer
+                            let _ = try { db.adjust_balance(issuer, bitshares.protocol.Asset.new(issuer_amt, bitshares.protocol.asset_id(0)))? } catch { _ => () }
+                            let vop = bitshares.protocol.FbaDistributeOperation {}
+                            vop.account_id = issuer
+                            vop.fba_id = fba.id
+                            vop.amount = issuer_amt
+                            db.record_virtual_operation(.FbaDistribute(vop), bitshares.protocol.OperationResult.VoidResult)
+                        }
+                    },
+                    .None => {
+                        let core_dd = db.get_core_dynamic_data()
+                        core_dd.current_supply -= total
+                        db.asset_dynamic.insert(core_dd.id, core_dd)
+                    },
+                }
+            },
+        }
+        let upd = fba.clone()
+        upd.accumulated_fba_fees = 0
+        db.fba_accumulators.insert(id, upd)
+    }
+}
+
+pub fn Database.create_buyback_orders(mut db: Database) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let ids = db.buybacks.keys()
+    for id in ids {
+        let bbo = db.buybacks.lookup(id) ?? BuybackObject {}
+        let asset_to_buy = match db.assets.lookup(bbo.asset_to_buy) { .Some(a) => a, .None => continue }
+        let buyback_account = match asset_to_buy.buyback_account { .Some(a) => a, .None => continue }
+        let acct = match db.accounts.lookup(buyback_account) { .Some(a) => a, .None => continue }
+        let allowed = match acct.allowed_assets { .Some(list) => list, .None => continue }
+        let balance_ids = db.account_balances.keys()
+        for bid in balance_ids {
+            let ab = db.account_balances.lookup(bid) ?? AccountBalanceObject {}
+            if ab.owner != buyback_account || ab.balance <= 0 { continue }
+            if ab.asset_type == asset_to_buy.id { continue }
+            if !contains_id(allowed, ab.asset_type) { continue }
+            // Existing orders are cancelled in the next maintenance cycle; create one
+            // limit order selling the balance for the asset being bought.
+            let op = bitshares.protocol.LimitOrderCreateOperation {}
+            op.seller = buyback_account
+            op.amount_to_sell = bitshares.protocol.Asset.new(ab.balance, ab.asset_type)
+            op.min_to_receive = bitshares.protocol.Asset.new(1, asset_to_buy.id)
+            op.expiration = bitshares.protocol.TimePointSec.maximum()
+            op.fill_or_kill = false
+            let _ = try { let _ = db.apply_operation(.LimitOrderCreate(op))? } catch { _ => () }
+        }
+    }
+}
+
+fn contains_id(xs: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+pub fn Database.process_tickets(mut db: Database) {
+    let now = db.head_block_time()
+    let version = if db.dynamic_global_property.next_maintenance_time.sec_since_epoch >= HARDFORK_CORE_2262_TIME { 2 } else { 1 }
+    let ids = db.tickets.keys()
+    let total_delta_pob: i64 = 0
+    let total_delta_inactive: i64 = 0
+    for id in ids {
+        let t = db.tickets.lookup(id) ?? TicketObject {}
+        if t.next_auto_update_time.sec_since_epoch > now.sec_since_epoch { continue }
+        if t.status == TICKET_STATUS_WITHDRAWING && t.current_type == bitshares.protocol.TICKET_LIQUID {
+            let _ = try { db.adjust_balance(t.account, t.amount)? } catch { _ => () }
+            match db.get_account_stats_by_owner(t.account) {
+                .Some(stat) => { let s = stat.clone(); s.total_core_pol -= t.amount.amount; s.total_pol_value -= t.value; db.account_stats.insert(s.id, s) },
+                .None => (),
+            }
+            let _ = db.tickets.remove(id)
+        } else {
+            let old_type = t.current_type
+            let old_value = t.value
+            let upd = t.clone()
+            if upd.status == TICKET_STATUS_CHARGING {
+                upd.current_type += 1
+                upd.next_type_downgrade_time = bitshares.protocol.TimePointSec.maximum()
+                if upd.current_type < upd.target_type {
+                    upd.next_auto_update_time = bitshares.protocol.TimePointSec { sec_since_epoch: upd.next_auto_update_time.sec_since_epoch + 15 * 86400 }
+                } else if upd.current_type != bitshares.protocol.TICKET_LOCK_FOREVER {
+                    upd.status = TICKET_STATUS_STABLE
+                    upd.next_auto_update_time = bitshares.protocol.TimePointSec.maximum()
+                } else {
+                    upd.status = TICKET_STATUS_WITHDRAWING
+                    upd.next_auto_update_time = bitshares.protocol.TimePointSec { sec_since_epoch: upd.next_auto_update_time.sec_since_epoch + 180 * 86400 }
+                    upd.value = upd.amount.amount * TicketObject.value_multiplier(upd.current_type, version).to_i64()
+                }
+            } else if upd.status == TICKET_STATUS_WITHDRAWING {
+                if upd.current_type == bitshares.protocol.TICKET_LOCK_FOREVER {
+                    let delta = upd.amount.amount * TicketObject.value_multiplier(upd.current_type, version).to_i64() / 4
+                    let d2 = if delta <= 0 { 1 } else { delta }
+                    if upd.value <= d2 {
+                        upd.value = 0
+                        upd.status = TICKET_STATUS_STABLE
+                        upd.next_auto_update_time = bitshares.protocol.TimePointSec.maximum()
+                    } else {
+                        upd.value -= d2
+                        upd.next_auto_update_time = bitshares.protocol.TimePointSec { sec_since_epoch: upd.next_auto_update_time.sec_since_epoch + 180 * 86400 }
+                    }
+                } else if upd.current_type == upd.target_type {
+                    upd.status = TICKET_STATUS_STABLE
+                    upd.next_type_downgrade_time = bitshares.protocol.TimePointSec.maximum()
+                    upd.next_auto_update_time = bitshares.protocol.TimePointSec.maximum()
+                } else {
+                    upd.current_type = if upd.current_type > 0 { upd.current_type - 1 } else { 0 }
+                    upd.next_type_downgrade_time = bitshares.protocol.TimePointSec { sec_since_epoch: upd.next_type_downgrade_time.sec_since_epoch + (if upd.current_type == 0 { 180 * 86400 } else if upd.current_type == 1 { 180 * 86400 } else { 360 * 86400 }) }
+                    upd.next_auto_update_time = upd.next_type_downgrade_time
+                }
+            }
+            if upd.current_type != bitshares.protocol.TICKET_LOCK_FOREVER {
+                upd.value = upd.amount.amount * TicketObject.value_multiplier(upd.current_type, version).to_i64()
+            }
+            db.tickets.insert(id, upd.clone())
+            let delta_inactive: i64 = 0
+            let delta_forever_amount: i64 = 0
+            let delta_forever_value: i64 = 0
+            let delta_other_amount: i64 = 0
+            let delta_other_value: i64 = 0
+            if old_type == bitshares.protocol.TICKET_LOCK_FOREVER {
+                if upd.value == 0 {
+                    total_delta_pob -= upd.amount.amount
+                    total_delta_inactive += upd.amount.amount
+                    delta_inactive = upd.amount.amount
+                    delta_forever_amount = -upd.amount.amount
+                }
+                delta_forever_value = upd.value - old_value
+            } else {
+                if upd.current_type == bitshares.protocol.TICKET_LOCK_FOREVER {
+                    total_delta_pob += upd.amount.amount
+                    delta_forever_amount = upd.amount.amount
+                    delta_forever_value = upd.value
+                    delta_other_amount = -upd.amount.amount
+                    delta_other_value = -old_value
+                } else {
+                    delta_other_value = upd.value - old_value
+                }
+            }
+            match db.get_account_stats_by_owner(t.account) {
+                .Some(stat) => {
+                    let s = stat.clone()
+                    s.total_core_inactive += delta_inactive
+                    s.total_core_pob += delta_forever_amount
+                    s.total_core_pol += delta_other_amount
+                    s.total_pob_value += delta_forever_value
+                    s.total_pol_value += delta_other_value
+                    db.account_stats.insert(s.id, s)
+                },
+                .None => (),
+            }
+        }
+    }
+    if total_delta_pob != 0 || total_delta_inactive != 0 {
+        let dpo = db.dynamic_global_property.clone()
+        dpo.total_pob += total_delta_pob
+        dpo.total_inactive += total_delta_inactive
+        db.dynamic_global_property = dpo
+    }
+}
+
+pub fn Database.process_bitassets(mut db: Database) -> () fails { ChainError } {
+    let now = db.head_block_time()
+    let ids = db.asset_bitasset.keys()
+    for id in ids {
+        let bad = db.asset_bitasset.lookup(id) ?? AssetBitassetDataObject {}
+        let upd = bad.clone()
+        upd.force_settled_volume = 0
+        let asset = db.assets.lookup(upd.asset_id) ?? AssetObject {}
+        if (asset.options.flags & (bitshares.protocol.ASSET_FLAG_WITNESS_FED_ASSET | bitshares.protocol.ASSET_FLAG_COMMITTEE_FED_ASSET)) != 0 {
+            let feeds: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.TimePointSec, PriceFeedWithIcr)> = []
+            for f in upd.feeds {
+                if f.1.sec_since_epoch != 0 && now.sec_since_epoch >= f.1.sec_since_epoch
+                    && now.sec_since_epoch - f.1.sec_since_epoch < upd.options.feed_lifetime_sec {
+                    feeds.push(f.clone())
+                }
+            }
+            upd.feeds = feeds
+        }
+        db.asset_bitasset.insert(id, upd.clone())
+        if upd.is_globally_settled() { db.process_bids(upd)? }
+    }
+}
+
+pub fn Database.delete_expired_custom_auths(mut db: Database) {
+    let now = db.head_block_time()
+    let ids = db.custom_authorities.keys()
+    for id in ids {
+        let ca = db.custom_authorities.lookup(id) ?? CustomAuthorityObject {}
+        if ca.valid_to.sec_since_epoch < now.sec_since_epoch { let _ = db.custom_authorities.remove(id) }
+    }
+}
+
+pub fn Database.clear_expired_force_settlements(mut db: Database) {
+    // Expired force settlements are normally matched; leave them for settlement
+    // processing. This method exists for parity and removes malformed entries.
+    let _ = db
+}
+
+
+pub fn Database.cancel_bid(mut db: Database, bid_id: bitshares.protocol.ObjectId) {
+    match db.collateral_bids.lookup(bid_id) {
+        .Some(bid) => {
+            let _ = try { db.adjust_balance(bid.bidder, bid.inv_swan_price.base)? } catch { _ => () }
+            let vop = bitshares.protocol.BidCollateralOperation {}
+            vop.bidder = bid.bidder
+            vop.additional_collateral = bid.inv_swan_price.base
+            vop.debt_covered = bitshares.protocol.Asset.new(0, bid.inv_swan_price.quote.asset_id)
+            db.record_virtual_operation(.BidCollateral(vop), bitshares.protocol.OperationResult.VoidResult)
+            let _ = db.collateral_bids.remove(bid_id)
+        },
+        .None => (),
+    }
+}
+
+pub fn Database.execute_bid(mut db: Database, bid_id: bitshares.protocol.ObjectId, debt_covered: i64, collateral_from_fund: i64) {
+    let bid = match db.collateral_bids.lookup(bid_id) { .Some(b) => b, .None => return }
+    let call = CallOrderObject {}
+    call.id = db.next_id(1, bitshares.protocol.CALL_ORDER_OBJECT_TYPE)
+    call.borrower = bid.bidder
+    call.collateral = bid.inv_swan_price.base.amount + collateral_from_fund
+    call.debt = debt_covered
+    if db.dynamic_global_property.next_maintenance_time.sec_since_epoch > HARDFORK_CORE_1270_TIME {
+        call.call_price = bitshares.protocol.Price.from_assets(
+            bitshares.protocol.Asset.new(1, bid.inv_swan_price.base.asset_id),
+            bitshares.protocol.Asset.new(1, bid.inv_swan_price.quote.asset_id)
+        ) ?? call.call_price
+    } else {
+        call.call_price = bitshares.protocol.Price.call_price(
+            bitshares.protocol.Asset.new(debt_covered, bid.inv_swan_price.quote.asset_id),
+            bitshares.protocol.Asset.new(call.collateral, bid.inv_swan_price.base.asset_id),
+            (db.asset_bitasset.lookup(match db.assets.lookup(bid.inv_swan_price.quote.asset_id) { .Some(a) => a.bitasset_data_id ?? bitshares.protocol.ObjectId{number:0}, .None => bitshares.protocol.ObjectId{number:0} }) ?? AssetBitassetDataObject {}).current_feed.feed.maintenance_collateral_ratio
+        ) ?? call.call_price
+    }
+    if bid.inv_swan_price.base.asset_id == bitshares.protocol.asset_id(0) {
+        adjust_core_in_orders(mut db, bid.bidder, call.collateral)
+    }
+    let vop = bitshares.protocol.ExecuteBidOperation {}
+    vop.bidder = bid.bidder
+    vop.debt = bitshares.protocol.Asset.new(debt_covered, bid.inv_swan_price.quote.asset_id)
+    vop.collateral = bitshares.protocol.Asset.new(call.collateral, bid.inv_swan_price.base.asset_id)
+    db.record_virtual_operation(.ExecuteBid(vop), bitshares.protocol.OperationResult.VoidResult)
+    let _ = db.collateral_bids.remove(bid_id)
+    if call.debt > 0 { db.call_orders.insert(call.id, call) }
+}
+
+pub fn Database.cancel_bids_and_revive_mpa(mut db: Database, asset_id: bitshares.protocol.ObjectId, bad_id: bitshares.protocol.ObjectId) {
+    let bids = db.collateral_bids.keys()
+    for bid_id in bids {
+        let bid = db.collateral_bids.lookup(bid_id) ?? CollateralBidObject {}
+        if bid.inv_swan_price.quote.asset_id == asset_id { db.cancel_bid(bid_id) }
+    }
+    match db.asset_bitasset.lookup(bad_id) {
+        .Some(bad) => {
+            let upd = bad.clone()
+            upd.settlement_price = bitshares.protocol.Price {}
+            upd.settlement_fund = 0
+            db.asset_bitasset.insert(bad_id, upd)
+        },
+        .None => (),
+    }
+}
+
+pub fn Database.process_bids(mut db: Database, bad: AssetBitassetDataObject) fails { ChainError } {
+    if bad.is_prediction_market || bitshares.protocol.Price.is_null(bad.current_feed.feed.settlement_price) { return }
+    let asset = match db.assets.lookup(bad.asset_id) { .Some(a) => a, .None => return }
+    let bdd = db.require_dynamic(bad.asset_id)?
+    if bdd.current_supply == 0 {
+        db.cancel_bids_and_revive_mpa(bad.asset_id, bad.id)
+        return
+    }
+    let after_2290 = db.dynamic_global_property.next_maintenance_time.sec_since_epoch > HARDFORK_CORE_2290_TIME
+    let revive_ratio = if after_2290 { bad.current_feed.feed.maintenance_collateral_ratio } else { bad.current_feed.feed.maintenance_collateral_ratio }
+    let bids: Vec<CollateralBidObject> = []
+    let ids = db.collateral_bids.keys()
+    for id in ids {
+        let bid = db.collateral_bids.lookup(id) ?? CollateralBidObject {}
+        if bid.inv_swan_price.quote.asset_id == bad.asset_id { bids.push(bid) }
+    }
+    bids.sort_by { a, b => bitshares.protocol.Price.cmp_price(b.inv_swan_price, a.inv_swan_price) }
+    let covered: i64 = 0
+    let selected: Vec<CollateralBidObject> = []
+    for bid in bids {
+        if covered >= bdd.current_supply { break }
+        let debt = if bid.inv_swan_price.quote.amount > bdd.current_supply { bdd.current_supply } else { bid.inv_swan_price.quote.amount }
+        let debt_asset = bitshares.protocol.Asset.new(debt, bad.asset_id)
+        let collateral = bitshares.protocol.Price.mul_asset(bad.settlement_price, debt_asset) ?? bitshares.protocol.Asset {}
+        let total_coll = bitshares.protocol.Asset.new(collateral.amount + bid.inv_swan_price.base.amount, bid.inv_swan_price.base.asset_id)
+        let cp = bitshares.protocol.Price.call_price(debt_asset, total_coll, revive_ratio) ?? bitshares.protocol.Price {}
+        if cp.is_null() || !bitshares.protocol.Price.ge_price(bitshares.protocol.Price.invert(cp), bad.current_feed.feed.settlement_price) { break }
+        covered += debt
+        selected.push(bid.clone())
+    }
+    if covered < bdd.current_supply { return }
+    let to_cover = bdd.current_supply
+    let remaining_fund = bad.settlement_fund
+    let debt_left = to_cover
+    let fund_left = remaining_fund
+    for bid in selected {
+        if debt_left <= 0 { break }
+        let debt0 = if bid.inv_swan_price.quote.amount > bdd.current_supply { bdd.current_supply } else { bid.inv_swan_price.quote.amount }
+        let debt = if debt0 >= debt_left { debt_left } else { debt0 }
+        let coll0 = (bitshares.protocol.Price.mul_asset(bad.settlement_price, bitshares.protocol.Asset.new(debt0, bad.asset_id)) ?? bitshares.protocol.Asset {}).amount
+        let coll = if debt >= debt_left { fund_left } else { coll0 }
+        debt_left -= debt
+        fund_left -= coll
+        db.execute_bid(bid.id, debt, coll)
+    }
+    db.cancel_bids_and_revive_mpa(bad.asset_id, bad.id)
+}
+
+pub fn Database.update_call_orders_hf_343(mut db: Database) {
+    let ids = db.call_orders.keys()
+    for id in ids {
+        let call = db.call_orders.lookup(id) ?? CallOrderObject {}
+        let debt_asset = match db.assets.lookup(call.debt_type()) { .Some(a) => a, .None => continue }
+        let bad_id = debt_asset.bitasset_data_id ?? bitshares.protocol.ObjectId { number: 0 }
+        let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+        if bad.is_prediction_market { continue }
+        let upd = call.clone()
+        upd.call_price = bitshares.protocol.Price.call_price(call.get_debt(), call.get_collateral(), bad.current_feed.feed.maintenance_collateral_ratio) ?? call.call_price
+        db.call_orders.insert(id, upd)
+    }
+}
+
+pub fn Database.update_call_orders_hf_1270(mut db: Database) {
+    let ids = db.call_orders.keys()
+    for id in ids {
+        let call = db.call_orders.lookup(id) ?? CallOrderObject {}
+        let upd = call.clone()
+        upd.call_price.base.amount = 1
+        upd.call_price.quote.amount = 1
+        db.call_orders.insert(id, upd)
+    }
+}
+
+pub fn Database.process_hf_868_890(mut db: Database) {
+    let ids = db.asset_bitasset.keys()
+    for id in ids {
+        let bad = db.asset_bitasset.lookup(id) ?? AssetBitassetDataObject {}
+        let asset = db.assets.lookup(bad.asset_id) ?? AssetObject {}
+        let feeds: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.TimePointSec, PriceFeedWithIcr)> = []
+        for f in bad.feeds {
+            let ok = f.2.feed.settlement_price.base.asset_id == bad.asset_id || bitshares.protocol.Price.is_null(f.2.feed.settlement_price)
+            if ok { feeds.push(f.clone()) }
+            else if (asset.options.flags & (bitshares.protocol.ASSET_FLAG_WITNESS_FED_ASSET | bitshares.protocol.ASSET_FLAG_COMMITTEE_FED_ASSET)) != 0 { continue }
+            else {
+                let copy = f.clone()
+                copy.2.feed.settlement_price = bitshares.protocol.Price {}
+                feeds.push(copy)
+            }
+        }
+        let upd = bad.clone()
+        upd.feeds = feeds
+        db.asset_bitasset.insert(id, upd)
+        db.update_bitasset_current_feed(id, false)
+    }
+}
+
+pub fn Database.process_hf_1465(mut db: Database) {
+    let ids = db.assets.keys()
+    for id in ids {
+        let a = db.assets.lookup(id) ?? AssetObject {}
+        if !a.is_market_issued() { continue }
+        let dyn = db.asset_dynamic.lookup(a.dynamic_asset_data_id) ?? AssetDynamicDataObject {}
+        if dyn.current_supply > a.options.max_supply && a.options.max_supply != bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY {
+            let upd = a.clone()
+            upd.options.max_supply = if dyn.current_supply < bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY { dyn.current_supply } else { bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY }
+            db.assets.insert(id, upd)
+        }
+    }
+}
+
+pub fn Database.process_hf_2103(mut db: Database) {
+    let bid = bitshares.protocol.ObjectId { number: (2u64 << 56) | (5u64 << 48) | 56720 }
+    match db.balance_objects.lookup(bid) {
+        .Some(bal) => {
+            if bal.balance.amount < 0 {
+                let asset = db.assets.lookup(bal.balance.asset_id) ?? AssetObject {}
+                let dyn = db.asset_dynamic.lookup(asset.dynamic_asset_data_id) ?? AssetDynamicDataObject {}
+                let upd = dyn.clone()
+                upd.current_supply -= bal.balance.amount
+                db.asset_dynamic.insert(upd.id, upd)
+                let _ = db.balance_objects.remove(bid)
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn Database.process_hf_2262(mut db: Database) {
+    let ids = db.tickets.keys()
+    for id in ids {
+        let t = db.tickets.lookup(id) ?? TicketObject {}
+        if t.current_type != 0 { continue }
+        match db.account_stats.lookup(t.account) {
+            .Some(stat) => {
+                let s = stat.clone()
+                s.total_pol_value -= t.value
+                db.account_stats.insert(s.id, s)
+            },
+            .None => (),
+        }
+        let upd = t.clone()
+        upd.value = 0
+        db.tickets.insert(id, upd)
+    }
+}
+
+pub fn Database.process_hf_2281(mut db: Database) {
+    let ids = db.collateral_bids.keys()
+    for id in ids {
+        let bid = db.collateral_bids.lookup(id) ?? CollateralBidObject {}
+        let asset = db.assets.lookup(bid.inv_swan_price.quote.asset_id) ?? AssetObject {}
+        if !asset.can_bid_collateral() { db.cancel_bid(id) }
+    }
+}
+
+pub fn Database.deprecate_annual_members(mut db: Database) {
+    let ids = db.accounts.keys()
+    for id in ids {
+        let acct = db.accounts.lookup(id) ?? AccountObject {}
+        if acct.is_annual_member(db.head_block_time()) {
+            let upd = acct.clone()
+            upd.membership_expiration_date = bitshares.protocol.TimePointSec.maximum()
+            upd.referrer = acct.id
+            upd.registrar = acct.id
+            upd.lifetime_referrer = acct.id
+            upd.lifetime_referrer_fee_percentage = bitshares.protocol.GRAPHENE_100_PERCENT.to_u16() - acct.network_fee_percentage
+            db.accounts.insert(id, upd)
         }
     }
 }

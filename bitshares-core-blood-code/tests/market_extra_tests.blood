@@ -85,6 +85,8 @@ test "wallet market and memo helpers" {
     assert api.get_market_history_buckets().contains(300)
     assert api.get_market_history("BTS", "USD", 300, bitshares.protocol.TimePointSec {}, bitshares.protocol.TimePointSec {}).len() == 0
     let memo = api.sign_memo("committee-account", "committee-account", "hello memo")
+    let plain_b = std.bytes.of_str("hello memo")
+    let same = memo.message.len() == plain_b.len()
     assert api.read_memo(memo) == "hello memo"
     let sm = api.sign_message("committee-account", "signed text")
     assert sm.signature is .None

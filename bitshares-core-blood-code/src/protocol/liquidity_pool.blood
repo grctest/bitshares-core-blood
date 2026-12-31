@@ -40,6 +40,8 @@ pub fn LiquidityPoolUpdateOperation.fee_payer(op: LiquidityPoolUpdateOperation) 
 pub fn LiquidityPoolUpdateOperation.validate(op: LiquidityPoolUpdateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.taker_fee_percent is .None && op.withdrawal_fee_percent is .None { fail AssertionFailed.new(ERR_VALIDATION, "no update") }
+    if op.taker_fee_percent is .Some(v) && v > GRAPHENE_100_PERCENT.to_u16() { fail AssertionFailed.new(ERR_VALIDATION, "taker fee percent too high") }
+    if op.withdrawal_fee_percent is .Some(v) && v != 0 { fail AssertionFailed.new(ERR_VALIDATION, "withdrawal fee percent can only be zero") }
 }
 
 pub struct LiquidityPoolDepositOperation {
@@ -53,6 +55,7 @@ pub fn LiquidityPoolDepositOperation.fee_payer(op: LiquidityPoolDepositOperation
 pub fn LiquidityPoolDepositOperation.validate(op: LiquidityPoolDepositOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.amount_a.amount <= 0 || op.amount_b.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amounts must be positive") }
+    if op.amount_a.asset_id.number >= op.amount_b.asset_id.number { fail AssertionFailed.new(ERR_VALIDATION, "amount_a asset id must be smaller than amount_b") }
 }
 
 pub struct LiquidityPoolWithdrawOperation {
@@ -78,4 +81,5 @@ pub fn LiquidityPoolExchangeOperation.fee_payer(op: LiquidityPoolExchangeOperati
 pub fn LiquidityPoolExchangeOperation.validate(op: LiquidityPoolExchangeOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.amount_to_sell.amount <= 0 || op.min_to_receive.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amounts must be positive") }
+    if op.amount_to_sell.asset_id == op.min_to_receive.asset_id { fail AssertionFailed.new(ERR_VALIDATION, "assets must differ") }
 }

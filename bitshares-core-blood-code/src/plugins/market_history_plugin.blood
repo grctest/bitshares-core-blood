@@ -366,3 +366,7 @@ pub fn compute_liquidity_pool_ticker(
     }
     ticker
 }
+
+pub fn MarketHistoryPlugin.plugin_set_program_options(p: MarketHistoryPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("market-history", "".clone()); m.insert("bucket-size", "".clone()); m }
+pub fn MarketHistoryPlugin.cleanup(p: MarketHistoryPlugin) -> () { let _ = p }
+pub fn MarketHistoryPlugin.on_applied_block(p: MarketHistoryPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }

@@ -53,3 +53,10 @@ pub fn DelayedNodePlugin.apply_delayed_blocks(mut p: DelayedNodePlugin, mut db: 
     }
     applied
 }
+
+pub fn DelayedNodePlugin.plugin_set_program_options(p: DelayedNodePlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("delayed-node", "".clone()); m.insert("plugins", "".clone()); m }
+pub fn DelayedNodePlugin.mainloop(mut p: DelayedNodePlugin, mut db: bitshares.chain.Database) -> u32 fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    p.apply_delayed_blocks(mut db)?
+}
+pub fn DelayedNodePlugin.sync_with_trusted_node(p: DelayedNodePlugin) -> bool { p.connected }
+pub fn DelayedNodePlugin.cleanup(p: DelayedNodePlugin) -> () { let _ = p }

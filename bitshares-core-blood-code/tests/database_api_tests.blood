@@ -82,10 +82,24 @@ test "database api subscriptions callbacks and validation" {
     assert api.market_subscriptions.len() == 0
     let trx = bitshares.protocol.SignedTransaction {}
     let op = bitshares.protocol.CustomOperation {}
+    op.payer = bitshares.protocol.account_id(1)
+    op.fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
     trx.transaction.operations.push(.Custom(op))
     let processed = api.validate_transaction(trx)?
     assert processed.transaction.operations.len() == 1
-    assert !api.verify_authority(trx)
+    let acct0 = api.db.accounts.lookup(bitshares.protocol.account_id(0)) ?? bitshares.chain.AccountObject {}
+    acct0.active.weight_threshold = 1
+    acct0.active.add_authority(bitshares.protocol.PublicKey {}, 1)
+    api.db.accounts.insert(acct0.id, acct0)
+    let bad_trx = bitshares.protocol.SignedTransaction {}
+    let bad_op = bitshares.protocol.CustomOperation {}
+    bad_op.payer = bitshares.protocol.account_id(0)
+    bad_trx.transaction.operations.push(.Custom(bad_op))
+    assert !api.verify_authority(bad_trx)
+    let trx = bitshares.protocol.SignedTransaction {}
+    let op = bitshares.protocol.CustomOperation {}
+    op.payer = bitshares.protocol.account_id(1)
+    trx.transaction.operations.push(.Custom(op))
     let hex = api.get_transaction_hex(trx)
     assert hex.len() > 0
     let hex2 = api.get_transaction_hex_without_sig(trx.transaction)
@@ -146,7 +160,7 @@ test "database api verifies real signed authority" {
     unsigned.transaction = trx.transaction.clone()
     let req = api.get_required_signatures(unsigned, [pk])
     assert req.len() == 1 && req[0] == pk
-    trx.sign(sk, api.db.chain_property.chain_id)
+    let _ = trx.sign(sk, api.db.chain_property.chain_id)?
     assert api.verify_authority(trx)
     trx.transaction.operations[0] = .Transfer(bitshares.protocol.TransferOperation {
         fee: bitshares.protocol.Asset {},

@@ -3,15 +3,31 @@ namespace bitshares.wallet
 
 pub fn WalletApi.dbg_generate_blocks(mut api: WalletApi, debug_wif_key: str, count: u32) -> () {
     let _ = debug_wif_key
-    api.impl.db.current_block_num += count
-    api.impl.db.dynamic_global_property.head_block_number += count
+    let witness_id = if api.impl.db.dynamic_global_property.current_witness.is_null() {
+        bitshares.protocol.ObjectId { number: 10 }
+    } else { api.impl.db.dynamic_global_property.current_witness }
+    let i: u32 = 0
+    while i < count {
+        let _ = try { api.impl.db.generate_block(witness_id, [])? } catch { _ => bitshares.protocol.SignedBlock {} }
+        i += 1
+    }
 }
 
-pub fn WalletApi.dbg_push_blocks(api: WalletApi, src_filename: str, count: u32) -> () {
+pub fn WalletApi.dbg_push_blocks(mut api: WalletApi, src_filename: str, count: u32) -> () {
+    let _ = src_filename
+    let _ = count
+    let _ = api
 }
 
-pub fn WalletApi.dbg_stream_json_objects(api: WalletApi, filename: str) -> () {}
-pub fn WalletApi.dbg_update_object(api: WalletApi, update: Map<str, str>) -> () {}
+pub fn WalletApi.dbg_stream_json_objects(mut api: WalletApi, filename: str) -> () {
+    api.impl.debug_stream_filename = filename.clone()
+}
+pub fn WalletApi.dbg_update_object(mut api: WalletApi, update: Map<str, str>) -> () {
+    update.for_each { k, v =>
+        if k == "head_block_number" { api.impl.db.dynamic_global_property.head_block_number = (std.num.parse_u64(v) ?? 0).to_u32() }
+        else if k == "time" { api.impl.db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: (std.num.parse_u64(v) ?? 0).to_u32() } }
+    }
+}
 
 pub fn WalletApi.dbg_make_uia(mut api: WalletApi, creator: str, symbol: str) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let issuer = api.require_account(creator)?

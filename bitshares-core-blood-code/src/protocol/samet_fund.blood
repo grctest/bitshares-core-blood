@@ -36,6 +36,7 @@ pub fn SametFundUpdateOperation.fee_payer(op: SametFundUpdateOperation) -> Objec
 pub fn SametFundUpdateOperation.validate(op: SametFundUpdateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.delta_amount is .None && op.new_fee_rate is .None { fail AssertionFailed.new(ERR_VALIDATION, "no update") }
+    if op.delta_amount is .Some(a) && a.amount == 0 { fail AssertionFailed.new(ERR_VALIDATION, "delta amount must not be zero") }
 }
 
 pub struct SametFundBorrowOperation {
@@ -61,4 +62,5 @@ pub fn SametFundRepayOperation.fee_payer(op: SametFundRepayOperation) -> ObjectI
 pub fn SametFundRepayOperation.validate(op: SametFundRepayOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.repay_amount.amount <= 0 || op.fund_fee.amount < 0 { fail AssertionFailed.new(ERR_VALIDATION, "invalid repay amounts") }
+    if op.repay_amount.asset_id != op.fund_fee.asset_id { fail AssertionFailed.new(ERR_VALIDATION, "repay and fund fee asset must match") }
 }
