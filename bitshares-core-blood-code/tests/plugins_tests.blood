@@ -791,3 +791,55 @@ test "custom operations plugin start block gate and storage map apply semantics"
     p2.on_applied_block(mut db2)
     assert p2.last_processed_op_id > 0
 }
+
+test "elasticsearch plugin indexes only current-block operations and batches the queue" {
+    let db = bitshares.chain.Database.new()
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = bitshares.protocol.account_id(0)
+    tr.to = bitshares.protocol.account_id(1)
+    tr.amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    db.current_block_num = 10
+    let _ = db.record_operation(.Transfer(tr.clone()), .VoidResult, false)
+    let p = bitshares.elasticsearch.ElasticsearchPlugin {}
+    let o: Map<str, str> = Map.new()
+    o.insert("elasticsearch-bulk-sync", "100".clone())
+    p.plugin_initialize(o)
+    assert p.bulk_sync == 100
+    p.on_applied_block(mut db)
+    // one line indexed, flushed into a batch at the end of the block
+    assert p.indexed_count() == 1
+    assert p.bulk_batches.len() == 1
+    assert p.bulk_batches[0].len() == 1
+    assert p.bulk_queue.len() == 0
+    // re-acting on the same block does not double index
+    p.on_applied_block(mut db)
+    assert p.indexed_count() == 1
+    // start_es_after_block gates indexing
+    let p2 = bitshares.elasticsearch.ElasticsearchPlugin {}
+    let o2: Map<str, str> = Map.new()
+    o2.insert("elasticsearch-start-es-after-block", "50".clone())
+    p2.plugin_initialize(o2)
+    p2.on_applied_block(mut db)
+    assert p2.indexed_count() == 0
+    // batching: bulk limit flushes mid-block
+    let db2 = bitshares.chain.Database.new()
+    db2.global_property.parameters.current_fees = bitshares.protocol.FeeSchedule.get_default()
+    db2.global_property.parameters.current_fees.zero_all_fees()
+    let p3 = bitshares.elasticsearch.ElasticsearchPlugin {}
+    let o3: Map<str, str> = Map.new()
+    o3.insert("elasticsearch-bulk-sync", "2".clone())
+    p3.plugin_initialize(o3)
+    db2.current_block_num = 7
+    let _ = db2.record_operation(.Transfer(tr.clone()), .VoidResult, false)
+    let _ = db2.record_operation(.Transfer(tr.clone()), .VoidResult, false)
+    let _ = db2.record_operation(.Transfer(tr), .VoidResult, false)
+    p3.on_applied_block(mut db2)
+    assert p3.indexed_count() == 3
+    // 3 lines with a limit of 2: one batch of 2 plus the remainder flushed at block end
+    assert p3.bulk_batches.len() == 2
+    assert p3.bulk_batches[0].len() == 2
+    assert p3.bulk_batches[1].len() == 1
+}

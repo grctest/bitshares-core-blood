@@ -25,6 +25,11 @@ pub struct ElasticsearchPlugin {
     pub mode: ElasticsearchMode = .All
     pub indexed_operations: Vec<str> = []
     pub last_indexed_block: u32 = 0
+    /// C++ `bulk_lines` queue and the flushed batches (`send_bulk`).
+    pub bulk_queue: Vec<str> = []
+    pub bulk_batches: Vec<Vec<str>> = []
+    pub bulk_fail: bool = false
+    pub last_processed_op_id: u64 = 0
 }
 
 pub fn ElasticsearchPlugin.plugin_name(_p: ElasticsearchPlugin) -> str { "elasticsearch" }
@@ -89,22 +94,45 @@ pub fn ElasticsearchPlugin.summarize_operation(oh: bitshares.chain.OperationHist
 }
 
 pub fn ElasticsearchPlugin.enqueue_operation(mut p: ElasticsearchPlugin, db: bitshares.chain.Database, oh: bitshares.chain.OperationHistoryObject) {
+    // C++: if( o_op->block_num > _options.start_es_after_block )
     if db.current_block_num <= p.start_es_after_block { return }
     let line = ElasticsearchPlugin.summarize_operation(oh)
-    p.indexed_operations.push(line)
+    p.indexed_operations.push(line.clone())
+    p.bulk_queue.push(line)
     p.last_indexed_block = db.current_block_num
+    // C++ add_elasticsearch: flush when the queue reaches the document limit
+    let limit = p.bulk_sync
+    if limit > 0 && p.bulk_queue.len().to_u32() >= limit {
+        p.send_bulk()
+    }
+}
+
+/// C++ `elasticsearch_plugin_impl::send_bulk`: flush the queued lines as one batch.
+pub fn ElasticsearchPlugin.send_bulk(mut p: ElasticsearchPlugin) {
+    if p.bulk_queue.len() == 0 { return }
+    let batch: Vec<str> = []
+    for l in p.bulk_queue.clone() { batch.push(l.clone()) }
+    p.bulk_batches.push(batch)
+    p.bulk_queue = []
 }
 
 pub fn ElasticsearchPlugin.indexed_count(p: ElasticsearchPlugin) -> u64 { p.indexed_operations.len() }
 
 pub fn ElasticsearchPlugin.plugin_set_program_options(p: ElasticsearchPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("elasticsearch-node", "".clone()); m.insert("elasticsearch-url", "".clone()); m }
 pub fn ElasticsearchPlugin.cleanup(p: ElasticsearchPlugin) -> () { let _ = p }
-pub fn ElasticsearchPlugin.on_applied_block(mut p: ElasticsearchPlugin, db: bitshares.chain.Database) {
+// C++ elasticsearch_plugin_impl::on_block: only the operations applied for this
+// block are indexed, and the queue is flushed at the end of the block when in sync.
+pub fn ElasticsearchPlugin.on_applied_block(mut p: ElasticsearchPlugin, mut db: bitshares.chain.Database) {
     let ids = db.operation_history.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
     for id in ids {
-        match db.operation_history.lookup(id) {
-            .Some(oh) => { if !oh.is_virtual { p.enqueue_operation(db, oh) } },
-            .None => (),
-        }
+        if id.number <= p.last_processed_op_id { continue }
+        let oh = db.operation_history.lookup(id) ?? bitshares.chain.OperationHistoryObject {}
+        if oh.block_num != db.current_block_num { continue }
+        p.last_processed_op_id = id.number
+        if oh.is_virtual { continue }
+        p.enqueue_operation(db.clone(), oh)
     }
+    // send bulk at end of block when in sync
+    if p.bulk_queue.len() > 0 { p.send_bulk() }
 }
