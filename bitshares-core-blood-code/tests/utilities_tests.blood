@@ -51,7 +51,56 @@ test "full word list and elasticsearch utilities" {
 }
 
 test "tempdir returns graphene temp path" {
-    assert bitshares.utilities.temp_directory_path() == "/tmp/graphene-tmp"
-    assert bitshares.utilities.temp_directory_path_or(.Some("/custom")) == "/custom"
-    assert bitshares.utilities.temp_directory_path_or(.None) == "/tmp/graphene-tmp"
+    // C++ tempdir.cpp: TMPDIR (or TMP/TEMP/TEMPDIR) + "/graphene-tmp", GRAPHENE_TEMPDIR overrides.
+    let e1: Map<str, str> = Map.new()
+    e1.insert("TMPDIR", "/var/tmp")
+    assert bitshares.utilities.temp_directory_path_in(e1) == "/var/tmp/graphene-tmp"
+    let e2: Map<str, str> = Map.new()
+    e2.insert("TMPDIR", "/var/tmp")
+    e2.insert("GRAPHENE_TEMPDIR", "/nowhere")
+    assert bitshares.utilities.temp_directory_path_in(e2) == "/nowhere"
+    let e3: Map<str, str> = Map.new()
+    e3.insert("TMP", "/t2")
+    e3.insert("TEMP", "/t3")
+    assert bitshares.utilities.temp_directory_path_in(e3) == "/t2/graphene-tmp"
+    let e4: Map<str, str> = Map.new()
+    assert bitshares.utilities.temp_directory_path_in(e4) == "/tmp/graphene-tmp"
+}
+
+test "wif accepts single or double sha256 checksum and ignores the version byte" {
+    let key = bitshares.protocol.PrivateKey {}
+    let i: u64 = 0
+    while i < 32 { key.bytes[i] = (i + 3).to_u8(); i += 1 }
+    // canonical 0x80-prefixed double-sha256 WIF
+    let wif = bitshares.utilities.key_to_wif(key)
+    assert bitshares.utilities.wif_to_key(wif) is .Some(_)
+    // rebuild the payload with a single sha256 checksum (C++ accepts both)
+    let payload: Vec<u8> = [0x80u8]
+    for b in key.bytes { payload.push(b) }
+    let c1 = std.crypto.sha256(payload.view_of())
+    let single: Vec<u8> = []
+    for b in payload { single.push(b) }
+    single.push(c1[0]); single.push(c1[1]); single.push(c1[2]); single.push(c1[3])
+    let single_wif = bitshares.protocol.base58_encode(single.view_of())
+    match bitshares.utilities.wif_to_key(single_wif) {
+        .Some(k) => assert k.bytes[0] == key.bytes[0],
+        .None => assert false,
+    }
+    // a different version byte is not rejected (C++ ignores the first byte)
+    let payload2: Vec<u8> = [0x01u8]
+    for b in key.bytes { payload2.push(b) }
+    let c2 = std.crypto.sha256(payload2.view_of())
+    let c2b = std.crypto.sha256(c2)
+    let other: Vec<u8> = []
+    for b in payload2 { other.push(b) }
+    other.push(c2b[0]); other.push(c2b[1]); other.push(c2b[2]); other.push(c2b[3])
+    let other_wif = bitshares.protocol.base58_encode(other.view_of())
+    assert bitshares.utilities.wif_to_key(other_wif) is .Some(_)
+    // corrupt checksum is rejected
+    let bad: Vec<u8> = []
+    let j: u64 = 0
+    while j < single.len() - 1 { bad.push(single[j]); j += 1 }
+    bad.push(single[single.len() - 1] ^ 0xff)
+    let bad_wif = bitshares.protocol.base58_encode(bad.view_of())
+    assert bitshares.utilities.wif_to_key(bad_wif) is .None
 }

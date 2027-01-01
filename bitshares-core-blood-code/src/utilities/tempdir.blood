@@ -1,16 +1,60 @@
 // Ported from utilities/tempdir.cpp
 namespace bitshares.utilities
 
-/// Default temporary directory matching fc::temp_directory_path() / "graphene-tmp".
-pub fn temp_directory_path() -> str {
-    "/tmp/graphene-tmp"
+fn env_lookup_nonempty(env: Map<str, str>, name: str) -> Option<str> {
+    match env.lookup_str(name) {
+        .Some(v) => { if v.len() > 0 { .Some(v) } else { .None } },
+        .None => .None,
+    }
 }
 
-pub fn temp_directory_path_or(override_dir: Option<str>) -> str {
+/// C++ `fc::temp_directory_path()`: TMPDIR, TMP, TEMP, TEMPDIR, else /tmp.
+fn fc_temp_dir_in(env: Map<str, str>) -> str {
+    match env_lookup_nonempty(env.clone(), "TMPDIR") {
+        .Some(v) => v,
+        .None => match env_lookup_nonempty(env.clone(), "TMP") {
+            .Some(v) => v,
+            .None => match env_lookup_nonempty(env.clone(), "TEMP") {
+                .Some(v) => v,
+                .None => match env_lookup_nonempty(env.clone(), "TEMPDIR") {
+                    .Some(v) => v,
+                    .None => "/tmp".clone(),
+                },
+            },
+        },
+    }
+}
+
+/// C++ `temp_directory_path()`: `fc::temp_directory_path() / "graphene-tmp"`,
+/// with the GRAPHENE_TEMPDIR override from tempdir.cpp. Pure: takes the env map.
+pub fn temp_directory_path_in(env: Map<str, str>) -> str {
+    match env_lookup_nonempty(env.clone(), "GRAPHENE_TEMPDIR") {
+        .Some(v) => v,
+        .None => "${fc_temp_dir_in(env)}/graphene-tmp",
+    }
+}
+
+fn env_read(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = try { std.os.env(name)? } catch { std.NotFound { .. } => return .None }
+    if v.len() > 0 { .Some(v) } else { .None }
+}
+
+/// Default temporary directory (reads the process environment).
+pub fn temp_directory_path() -> str needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    match env_read("GRAPHENE_TEMPDIR") { .Some(v) => env.insert("GRAPHENE_TEMPDIR", v), .None => () }
+    match env_read("TMPDIR") { .Some(v) => env.insert("TMPDIR", v), .None => () }
+    match env_read("TMP") { .Some(v) => env.insert("TMP", v), .None => () }
+    match env_read("TEMP") { .Some(v) => env.insert("TEMP", v), .None => () }
+    match env_read("TEMPDIR") { .Some(v) => env.insert("TEMPDIR", v), .None => () }
+    temp_directory_path_in(env)
+}
+
+pub fn temp_directory_path_or(override_dir: Option<str>) -> str needs { std.sys.Env } {
     match override_dir {
         .Some(v) => {
-            if v.len() > 0 { v.clone() } else { "/tmp/graphene-tmp" }
+            if v.len() > 0 { v.clone() } else { temp_directory_path() }
         },
-        .None => "/tmp/graphene-tmp",
+        .None => temp_directory_path(),
     }
 }
