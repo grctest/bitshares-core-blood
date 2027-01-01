@@ -1,17 +1,69 @@
-// Ported from graphene/egenesis/egenesis.hpp and egenesis_none.cpp
+// Ported from graphene/egenesis/egenesis.hpp, egenesis_none.cpp and embed_genesis.cmake
 namespace bitshares.egenesis
 
+/// embed_genesis.cmake: `file( SHA256 "${embed_genesis_args}" chain_id )`, i.e. the
+/// chain id is the SHA-256 of the genesis JSON text.
+/// These are the hashes of libraries/egenesis/genesis.json and genesis-dev.json.
+pub const BTS_EGENESIS_JSON_HASH: str = "4018d7844c78f6a6c41c6a552b898022310fc5dec06da467ee7905a8dad512c8"
+pub const BTS_DEV_EGENESIS_JSON_HASH: str = "c3807ea4b7d28da76249c6be53dc6342a12888327aab9d66ac1d53e31e797ae3"
+
+/// C++ egenesis_none.cpp returns an empty json for the "no embedded genesis" build.
+/// Blood has no 37 MB genesis string embedded, so it synthesizes the JSON from a
+/// default genesis state instead.
 pub fn compute_egenesis_json() -> str {
     let g = bitshares.chain.GenesisStateType {}
     let p = g.initial_parameters
     "{\"initial_timestamp\":\"1970-01-01T00:00:00\",\"max_core_supply\":\"${g.max_core_supply}\",\"initial_parameters\":{\"block_interval\":${p.block_interval},\"maintenance_interval\":${p.maintenance_interval}},\"immutable_parameters\":{\"min_committee_member_count\":${g.immutable_parameters.min_committee_member_count},\"min_witness_count\":${g.immutable_parameters.min_witness_count}},\"initial_active_witnesses\":${g.initial_active_witnesses}}"
 }
 
-pub fn get_egenesis_json_hash() -> bitshares.protocol.Sha256 {
-    let json = compute_egenesis_json()
+/// C++ get_egenesis_json_hash(): SHA-256 over the genesis JSON text.
+pub fn get_egenesis_json_hash_of(json: str) -> bitshares.protocol.Sha256 {
     bitshares.protocol.Sha256 { bytes: std.crypto.sha256(std.bytes.of_str(json).view_of()) }
 }
 
+pub fn get_egenesis_json_hash() -> bitshares.protocol.Sha256 {
+    let json = compute_egenesis_json()
+    get_egenesis_json_hash_of(json)
+}
+
+/// C++ get_egenesis_chain_id(): the chain id equals the genesis JSON hash.
 pub fn get_egenesis_chain_id() -> bitshares.protocol.Sha256 {
     get_egenesis_json_hash()
+}
+
+pub fn get_egenesis_chain_id_of(json: str) -> bitshares.protocol.Sha256 {
+    get_egenesis_json_hash_of(json)
+}
+
+/// The advertised BitShares mainnet chain id (hash of libraries/egenesis/genesis.json).
+pub fn mainnet_chain_id() -> bitshares.protocol.Sha256 {
+    let hex = BTS_EGENESIS_JSON_HASH
+    let out = bitshares.protocol.Sha256 {}
+    let i: u64 = 0
+    while i < 32 {
+        let hi = hex_nybble(hex.byte(i * 2))
+        let lo = hex_nybble(hex.byte(i * 2 + 1))
+        out.bytes[i] = ((hi << 4) | lo).to_u8()
+        i += 1
+    }
+    out
+}
+
+fn hex_nybble(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10u64 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10u64 }
+    0u64
+}
+
+test "egenesis hash of empty json matches C++ egenesis_none" {
+    // egenesis_none.cpp: get_egenesis_json_hash() == fc::sha256::hash("")
+    let h = get_egenesis_json_hash_of("")
+    assert h.bytes[0] == 0xe3 && h.bytes[1] == 0xb0
+    assert h.bytes[31] == 0x55
+}
+
+test "mainnet chain id hex decodes" {
+    let c = mainnet_chain_id()
+    assert c.bytes[0] == 0x40 && c.bytes[1] == 0x18 && c.bytes[2] == 0xd7 && c.bytes[3] == 0x84
 }

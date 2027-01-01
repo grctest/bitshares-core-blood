@@ -80,8 +80,53 @@ pub fn CallOrderObject.get_market(o: CallOrderObject) -> (bitshares.protocol.Obj
     if a < b { (a, b) } else { (b, a) }
 }
 
+// --- helpers for get_max_debt_to_cover (C++ market_object.cpp) ---
+
+fn gmdtc_result_is_good(
+    o: CallOrderObject,
+    to_cover: i64,
+    to_pay: i64,
+    tcr: u16,
+    feed_price: bitshares.protocol.Price,
+    after_hf: bool,
+    target_collateralization: bitshares.protocol.Price
+) -> bool {
+    if o.debt - to_cover <= 0 || o.collateral - to_pay <= 0 { return false }
+    if after_hf {
+        let new_coll = bitshares.protocol.Price.from_assets(
+            bitshares.protocol.Asset { amount: o.collateral - to_pay, asset_id: o.collateral_type() },
+            bitshares.protocol.Asset { amount: o.debt - to_cover, asset_id: o.debt_type() }
+        ) ?? bitshares.protocol.Price {}
+        return bitshares.protocol.Price.gt_price(new_coll, target_collateralization)
+    }
+    let cp = try {
+        bitshares.protocol.Price.call_price(
+            bitshares.protocol.Asset { amount: o.debt - to_cover, asset_id: o.debt_type() },
+            bitshares.protocol.Asset { amount: o.collateral - to_pay, asset_id: o.collateral_type() },
+            tcr
+        )?
+    } catch { _ => return false }
+    bitshares.protocol.Price.gt_price(cp, feed_price)
+}
+
+fn gmdtc_to_pay_for(o: CallOrderObject, to_cover: i64, match_price: bitshares.protocol.Price) -> i64 {
+    // asset( to_cover, debt_type() ).multiply_and_round_up( match_price )
+    try {
+        bitshares.protocol.Asset.multiply_and_round_up(
+            bitshares.protocol.Asset { amount: to_cover, asset_id: o.debt_type() }, match_price)?.amount
+    } catch { _ => o.collateral }
+}
+
+fn gmdtc_to_cover_for(o: CallOrderObject, to_pay: i64, match_price: bitshares.protocol.Price) -> i64 {
+    // asset( to_pay, collateral_type() ) * match_price (round down)
+    try {
+        bitshares.protocol.Price.mul_asset(match_price,
+            bitshares.protocol.Asset { amount: to_pay, asset_id: o.collateral_type() })?.amount
+    } catch { _ => o.debt }
+}
+
 /// Maximum quantity of debt to cover to satisfy target_collateral_ratio.
-/// Implements the feed-protection and target-ratio calculation from market_object.cpp.
+/// Ported from C++ `call_order_object::get_max_debt_to_cover` (market_object.cpp).
 pub fn CallOrderObject.get_max_debt_to_cover(
     o: CallOrderObject,
     match_price_in: bitshares.protocol.Price,
@@ -89,6 +134,7 @@ pub fn CallOrderObject.get_max_debt_to_cover(
     maintenance_collateral_ratio: u16,
     maintenance_collateralization: Option<bitshares.protocol.Price>
 ) -> i64 {
+    // be defensive here, make sure feed_price is in collateral / debt format
     let feed_price = feed_price_in
     if feed_price.base.asset_id != o.call_price.base.asset_id {
         feed_price = bitshares.protocol.Price.invert(feed_price)
@@ -101,12 +147,18 @@ pub fn CallOrderObject.get_max_debt_to_cover(
         let mcr_price = match maintenance_collateralization { .Some(p) => p, .None => bitshares.protocol.Price {} }
         if bitshares.protocol.Price.gt_price(o.collateralization(), mcr_price) { return 0 }
     } else {
+        // feed protection rule: call order is only called when call_price <= feed_price
         if bitshares.protocol.Price.gt_price(o.call_price, feed_price) { return 0 }
     }
     let tcr_opt = o.target_collateral_ratio
     if tcr_opt is .None { return o.debt }
     let target_ratio = match tcr_opt { .Some(t) => t, .None => 0 }
     let tcr: u16 = if target_ratio > maintenance_collateral_ratio { target_ratio } else { maintenance_collateral_ratio }
+    let target_collateralization = if after_hf {
+        try { bitshares.protocol.Price.mul_ratio(feed_price, tcr.to_i64(), 1000i64)? } catch { _ => bitshares.protocol.Price {} }
+    } else { bitshares.protocol.Price {} }
+
+    // be defensive here, make sure match_price is in collateral / debt format
     let match_price = match_price_in
     if match_price.base.asset_id != o.call_price.base.asset_id {
         match_price = bitshares.protocol.Price.invert(match_price)
@@ -114,7 +166,8 @@ pub fn CallOrderObject.get_max_debt_to_cover(
     if match_price.base.asset_id != o.call_price.base.asset_id || match_price.quote.asset_id != o.call_price.quote.asset_id {
         return 0
     }
-    // Use BigInt for the exact i256 formula.
+
+    // i256 formula: numerator / denominator without the fraction
     let mp_debt = std.bigint.BigInt.from_i64(match_price.quote.amount)
     let mp_coll = std.bigint.BigInt.from_i64(match_price.base.amount)
     let fp_debt = std.bigint.BigInt.from_i64(feed_price.quote.amount)
@@ -123,22 +176,158 @@ pub fn CallOrderObject.get_max_debt_to_cover(
     let denom_b = std.bigint.BigInt.from_i64(1000)
     let debt_b = std.bigint.BigInt.from_i64(o.debt)
     let coll_b = std.bigint.BigInt.from_i64(o.collateral)
-    let mp_d_c = std.bigint.BigInt.mul(mp_debt, mp_coll)
+    // fp_coll * mp_debt * tcr (shared by numerator and denominator)
+    let base_term = std.bigint.BigInt.mul(std.bigint.BigInt.mul(fp_coll, mp_debt), tcr_b)
     let num = std.bigint.BigInt.sub(
-        std.bigint.BigInt.mul(std.bigint.BigInt.mul(std.bigint.BigInt.mul(fp_coll, mp_debt), debt_b), tcr_b),
+        std.bigint.BigInt.mul(base_term, debt_b),
         std.bigint.BigInt.mul(std.bigint.BigInt.mul(std.bigint.BigInt.mul(fp_debt, mp_debt), coll_b), denom_b)
     )
     if std.bigint.BigInt.is_neg(num) { return 0 }
     let den = std.bigint.BigInt.sub(
-        std.bigint.BigInt.mul(std.bigint.BigInt.mul(fp_coll, mp_debt), tcr_b),
+        base_term,
         std.bigint.BigInt.mul(std.bigint.BigInt.mul(fp_debt, mp_coll), denom_b)
     )
-    if !std.bigint.BigInt.is_pos(den) { return o.debt }
+    if !std.bigint.BigInt.is_pos(den) { return o.debt } // black swan
+
     let q = std.bigint.BigInt.div(num, den) ?? std.bigint.BigInt.from_i64(o.debt)
-    let cover = std.bigint.BigInt.to_i64_checked(q) ?? o.debt
-    if cover >= o.debt { return o.debt }
-    if cover <= 0 { return 0 }
-    cover
+    if q >= debt_b { return o.debt }
+    let mut_to_cover = std.bigint.BigInt.to_i64_checked(q) ?? o.debt
+    if mut_to_cover < 0 { return 0 }
+
+    // stabilize: to_pay = to_cover * match_price; to_cover = to_pay * match_price;
+    //             to_pay = to_cover.multiply_and_round_up(match_price)
+    let mut_to_pay = gmdtc_to_cover_for(o, mut_to_cover, match_price)
+    mut_to_cover = gmdtc_to_cover_for(o, mut_to_pay, match_price)
+    mut_to_pay = gmdtc_to_pay_for(o, mut_to_cover, match_price)
+
+    if mut_to_cover >= o.debt || mut_to_pay >= o.collateral { return o.debt }
+
+    if gmdtc_result_is_good(o, mut_to_cover, mut_to_pay, tcr, feed_price, after_hf, target_collateralization) {
+        return mut_to_cover
+    }
+
+    // to_cover is too small due to rounding: deal with the fraction
+    let num2 = std.bigint.BigInt.add(num, base_term)
+    let q2 = std.bigint.BigInt.div(num2, den) ?? std.bigint.BigInt.from_i64(o.debt - 1)
+    let q2p1 = std.bigint.BigInt.add(q2, std.bigint.BigInt.one())
+    let clamped = if q2p1 >= debt_b { debt_b } else { q2p1 }
+    let to_cover_amt = std.bigint.BigInt.to_i64_checked(clamped) ?? o.debt
+
+    let max_to_pay = if to_cover_amt == o.debt {
+        o.collateral
+    } else {
+        gmdtc_to_pay_for(o, to_cover_amt, match_price)
+    }
+    let mut_max_to_pay = if max_to_pay > o.collateral { o.collateral } else { max_to_pay }
+    let max_to_cover = if mut_max_to_pay == o.collateral {
+        o.debt
+    } else {
+        gmdtc_to_cover_for(o, mut_max_to_pay, match_price)
+    }
+    let mut_max_to_cover = max_to_cover
+    if mut_max_to_cover >= o.debt {
+        mut_max_to_pay = o.collateral
+        mut_max_to_cover = o.debt
+    }
+    if mut_max_to_pay <= mut_to_pay || mut_max_to_cover <= mut_to_cover { return o.debt }
+
+    let mut_min_to_pay = mut_to_pay
+    let mut_min_to_cover = mut_to_cover
+    let mut_max_is_ok = false
+
+    // binary search
+    let searching = true
+    while searching {
+        if match_price.base.amount < match_price.quote.amount {
+            // step of collateral is smaller
+            mut_to_pay = (mut_min_to_pay + mut_max_to_pay + 1) / 2
+            if mut_to_pay == mut_max_to_pay {
+                mut_to_cover = mut_max_to_cover
+            } else {
+                mut_to_cover = gmdtc_to_cover_for(o, mut_to_pay, match_price)
+                if mut_to_cover >= mut_max_to_cover {
+                    mut_to_pay = mut_max_to_pay
+                    mut_to_cover = mut_max_to_cover
+                } else {
+                    mut_to_pay = gmdtc_to_pay_for(o, mut_to_cover, match_price)
+                    if mut_to_pay >= mut_max_to_pay { return o.debt }
+                }
+            }
+        } else {
+            // step of debt is smaller or equal
+            mut_to_cover = (mut_min_to_cover + mut_max_to_cover) / 2
+            if mut_to_cover == mut_max_to_cover {
+                mut_to_pay = mut_max_to_pay
+            } else {
+                mut_to_pay = gmdtc_to_pay_for(o, mut_to_cover, match_price)
+                if mut_to_pay >= mut_max_to_pay {
+                    mut_to_pay = mut_max_to_pay
+                    mut_to_cover = mut_max_to_cover
+                } else {
+                    mut_to_cover = gmdtc_to_cover_for(o, mut_to_pay, match_price)
+                    if mut_to_cover >= mut_max_to_cover {
+                        mut_to_pay = mut_max_to_pay
+                        mut_to_cover = mut_max_to_cover
+                    }
+                }
+            }
+        }
+
+        // check again to see if we've moved away from the minimums
+        if mut_to_pay <= mut_min_to_pay || mut_to_cover <= mut_min_to_cover
+            || mut_to_pay > mut_max_to_pay || mut_to_cover > mut_max_to_cover {
+            mut_to_pay = mut_max_to_pay
+            mut_to_cover = mut_max_to_cover
+        }
+
+        // check the mean
+        if mut_to_pay == mut_max_to_pay && (mut_max_is_ok || mut_to_pay == o.collateral) {
+            return mut_to_cover
+        }
+        if mut_to_pay >= o.collateral || mut_to_cover >= o.debt { return o.debt }
+
+        if gmdtc_result_is_good(o, mut_to_cover, mut_to_pay, tcr, feed_price, after_hf, target_collateralization) {
+            if mut_to_pay == mut_max_to_pay { return mut_to_cover }
+            mut_max_to_pay = mut_to_pay
+            mut_max_to_cover = mut_to_cover
+            mut_max_is_ok = true
+        } else {
+            if mut_to_pay == mut_max_to_pay { break }
+            mut_min_to_pay = mut_to_pay
+            mut_min_to_cover = mut_to_cover
+        }
+    }
+
+    // max_to_cover is too small due to rounding: search forward (Fibonacci steps 1,1,2,3,5,8,...)
+    let mut_d1: u64 = 0
+    let mut_d2: u64 = 1
+    let mut_d3: u64 = 1
+    loop {
+        if match_price.base.amount > match_price.quote.amount {
+            // step of debt is smaller
+            mut_to_pay += mut_d2.to_i64()
+            if mut_to_pay >= o.collateral { return o.debt }
+            mut_to_cover = gmdtc_to_cover_for(o, mut_to_pay, match_price)
+            if mut_to_cover >= o.debt { return o.debt }
+            mut_to_pay = gmdtc_to_pay_for(o, mut_to_cover, match_price)
+            if mut_to_pay >= o.collateral { return o.debt }
+        } else {
+            // step of collateral is smaller or equal
+            mut_to_cover += mut_d2.to_i64()
+            if mut_to_cover >= o.debt { return o.debt }
+            mut_to_pay = gmdtc_to_pay_for(o, mut_to_cover, match_price)
+            if mut_to_pay >= o.collateral { return o.debt }
+            mut_to_cover = gmdtc_to_cover_for(o, mut_to_pay, match_price)
+            if mut_to_cover >= o.debt { return o.debt }
+        }
+        if gmdtc_result_is_good(o, mut_to_cover, mut_to_pay, tcr, feed_price, after_hf, target_collateralization) {
+            return mut_to_cover
+        }
+        let nd3 = mut_d1 + mut_d2
+        mut_d1 = mut_d2
+        mut_d2 = mut_d3
+        mut_d3 = nd3
+    }
 }
 
 pub struct ForceSettlementObject {

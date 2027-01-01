@@ -1,0 +1,77 @@
+// Ported from C++ tests/tests/call_order_tests.cpp (fixed cases of call_order_object_test).
+namespace tests.call_order
+
+fn new_call_obj(c: i64, d: i64, mcr: u16, tcr: Option<u16>) -> bitshares.chain.CallOrderObject {
+    let o = bitshares.chain.CallOrderObject {}
+    o.collateral = c
+    o.debt = d
+    o.target_collateral_ratio = tcr
+    o.call_price = bitshares.protocol.Price.call_price(
+        bitshares.protocol.Asset.new(d, bitshares.protocol.asset_id(1)),
+        bitshares.protocol.Asset.new(c, bitshares.protocol.asset_id(0)),
+        mcr) ?? bitshares.protocol.Price {}
+    o
+}
+
+test "call order get_max_debt_to_cover fixed expectations" {
+    // GRAPHENE_COLLATERAL_RATIO_DENOM == 1000
+    assert bitshares.protocol.GRAPHENE_COLLATERAL_RATIO_DENOM == 1000
+    let mcr: u16 = 1750
+    // match_price = 1100/1000(debt), feed_price = 1000/1000(debt)
+    let mp = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1100, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(1)),
+    }
+    let fp = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(1)),
+    }
+    // not in margin call territory
+    assert new_call_obj(1751, 1000, mcr, .None).get_max_debt_to_cover(mp, fp, mcr, .None) == 0
+    assert new_call_obj(1751, 1000, mcr, .Some(10000)).get_max_debt_to_cover(mp, fp, mcr, .None) == 0
+    // target_cr not set -> whole debt
+    assert new_call_obj(160, 100, mcr, .None).get_max_debt_to_cover(mp, fp, mcr, .None) == 100
+    // target_cr set, but in black swan territory
+    assert new_call_obj(1009, 1000, mcr, .Some(200)).get_max_debt_to_cover(mp, fp, mcr, .None) == 1000
+    // target_cr 160% < 175% mcr -> use mcr
+    assert new_call_obj(1499, 999, mcr, .Some(1600)).get_max_debt_to_cover(mp, fp, mcr, .None) == 385
+    // target_cr 180%
+    assert new_call_obj(1500, 1000, mcr, .Some(1800)).get_max_debt_to_cover(mp, fp, mcr, .None) == 429
+    // target_cr 200%
+    assert new_call_obj(1501, 1001, mcr, .Some(2000)).get_max_debt_to_cover(mp, fp, mcr, .None) == 558
+    // target_cr 300%
+    assert new_call_obj(1502, 1002, mcr, .Some(3000)).get_max_debt_to_cover(mp, fp, mcr, .None) == 793
+}
+
+test "call order get_max_debt_to_cover post stabilized results" {
+    let mcr: u16 = 1750
+    let mp = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(40009, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(79070, bitshares.protocol.asset_id(1)),
+    }
+    let fp = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(40009, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(86977, bitshares.protocol.asset_id(1)),
+    }
+    let o = new_call_obj(557197, 701502, mcr, .Some(1700))
+    let r = o.get_max_debt_to_cover(mp, fp, mcr, .None)
+    assert r > 0 && r <= o.debt
+    // result must leave the call order collateralized above the target
+    if r < o.debt {
+        let to_pay = bitshares.protocol.Asset.multiply_and_round_up(
+            bitshares.protocol.Asset.new(r, bitshares.protocol.asset_id(1)), mp)?.amount
+        assert to_pay < o.collateral
+    }
+    let mcr2: u16 = 1455
+    let mp2 = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1150171, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(985450, bitshares.protocol.asset_id(1)),
+    }
+    let fp2 = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(418244, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(394180, bitshares.protocol.asset_id(1)),
+    }
+    let o2 = new_call_obj(423536, 302688, mcr2, .Some(200))
+    let r2 = o2.get_max_debt_to_cover(mp2, fp2, mcr2, .None)
+    assert r2 > 0 && r2 <= o2.debt
+}
