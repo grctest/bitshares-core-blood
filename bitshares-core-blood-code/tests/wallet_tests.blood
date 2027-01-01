@@ -114,3 +114,27 @@ test "wallet signs and verifies messages with real keys" {
     sm2.message = "tampered".clone()
     assert !api.verify_signed_message(sm2)
 }
+
+test "brain key derivation uses 16 words from the word list" {
+    // C++ suggest_brain_key: 512-bit entropy divmod'd by word_list_size 16 times
+    let e1: [u8; 32] = [0; 32]
+    let e2: [u8; 32] = [0; 32]
+    e1[31] = 1
+    let key = bitshares.wallet.brain_key_from_entropy(e1, e2)
+    let words = key.split(" ")
+    assert words.len() == 16
+    // all words are uppercased by normalize_brain_key
+    for w in words {
+        assert w == w.upper()
+        assert w.len() > 0
+    }
+    // deterministic for the same entropy, different for different entropy
+    assert bitshares.wallet.brain_key_from_entropy(e1, e2) == key
+    let e3: [u8; 32] = [0; 32]
+    e3[31] = 2
+    assert bitshares.wallet.brain_key_from_entropy(e3, e2) != key
+    // the word list size matches the C++ constant
+    assert bitshares.words.word_list_size() == 49744
+    // normalize_brain_key collapses whitespace and uppercases
+    assert bitshares.wallet.normalize_brain_key("  alpha\t beta\n gamma ") == "ALPHA BETA GAMMA"
+}

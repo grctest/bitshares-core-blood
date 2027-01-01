@@ -57,15 +57,48 @@ pub fn private_key_to_public_key(key: bitshares.protocol.PrivateKey) -> bitshare
     }
 }
 
-pub fn suggest_brain_key(counter: u64) -> BrainKeyInfo {
-    // A deterministic 16-word brain key drawn from the ported word list.
-    let brain = ""
-    let h = std.hash.blake3(std.bytes.of_str("brain:${counter}").view_of())
-    for i in 0..16 {
-        if i > 0 { brain.push(" ") }
-        let idx = h[i].to_u64()
-        brain.push(bitshares.words.word_at(idx))
+/// C++ `suggest_brain_key()` word selection: 512-bit entropy, then
+/// 16 words picked by repeated `divmod` by `words::word_list_size`.
+pub fn brain_key_from_entropy(sha_entropy1: [u8; 32], sha_entropy2: [u8; 32]) -> str {
+    // entropy = bigint(sha_entropy1) << 256 + bigint(sha_entropy2) (big-endian limbs)
+    let e1 = std.bigint.BigInt.zero()
+    let i: u64 = 0
+    while i < 32 {
+        let shift = (31 - i) * 8
+        let v = std.bigint.BigInt.from_u64(sha_entropy1[i].to_u64())
+        e1 = std.bigint.BigInt.add(e1, std.bigint.BigInt.shl(v, shift))
+        i += 1
     }
+    let e2 = std.bigint.BigInt.zero()
+    let j: u64 = 0
+    while j < 32 {
+        let shift = (31 - j) * 8
+        let v = std.bigint.BigInt.from_u64(sha_entropy2[j].to_u64())
+        e2 = std.bigint.BigInt.add(e2, std.bigint.BigInt.shl(v, shift))
+        j += 1
+    }
+    let mut_entropy = std.bigint.BigInt.add(std.bigint.BigInt.shl(e1, 256), e2)
+    let size = bitshares.words.word_list_size().to_u64()
+    let size_b = std.bigint.BigInt.from_u64(size)
+    let brain = ""
+    let k: u32 = 0
+    while k < 16 {
+        let (q, r) = std.bigint.BigInt.div_rem(mut_entropy.clone(), size_b.clone()) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+        mut_entropy = q
+        let idx = std.bigint.BigInt.to_u64_checked(r) ?? 0u64
+        if k > 0 { brain.push(" ") }
+        brain.push(bitshares.words.word_at(idx))
+        k += 1
+    }
+    normalize_brain_key(brain)
+}
+
+pub fn suggest_brain_key(counter: u64) -> BrainKeyInfo {
+    // C++ draws entropy from two private keys; Blood uses deterministic 32-byte
+    // digests of the counter so tests stay reproducible.
+    let d1 = std.hash.blake3(std.bytes.of_str("brain1:${counter}").view_of())
+    let d2 = std.hash.blake3(std.bytes.of_str("brain2:${counter}").view_of())
+    let brain = brain_key_from_entropy(d1, d2)
     let key = derive_private_key(brain.clone(), 0)
     let pubkey = private_key_to_public_key(key)
     BrainKeyInfo {
