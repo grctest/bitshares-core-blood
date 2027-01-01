@@ -9,6 +9,16 @@ pub fn transaction_size(tx: bitshares.protocol.Transaction) -> u64 {
     bitshares.protocol.Transaction.get_packed_size(tx)
 }
 
+/// C++ prints `sizeof(block_header)` and `fc::raw::pack_size(block_header())`.
+pub fn block_header_wire_size() -> u64 {
+    bitshares.protocol.pack_block_header_bytes(bitshares.protocol.BlockHeader {}).len()
+}
+
+/// C++ prints `sizeof(signed_block)` and `fc::raw::pack_size(signed_block())`.
+pub fn signed_block_wire_size() -> u64 {
+    bitshares.protocol.pack_signed_block_bytes(bitshares.protocol.SignedBlock {}).len()
+}
+
 pub fn check_all_operations() -> Map<str, u64> {
     let sizes: Map<str, u64> = Map.new()
     let t: u8 = 0

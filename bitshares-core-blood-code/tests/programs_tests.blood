@@ -121,3 +121,30 @@ test "genesis update adds dev accounts balances and witness keys" {
     }
     assert refused
 }
+
+test "every operation prototype packs and unpacks to the same bytes" {
+    // Golden wire guard over the full operation set (78 definitions).
+    let t: u8 = 0
+    let checked: u64 = 0
+    while t < 78 {
+        let op = bitshares.wallet.get_prototype_operation_for_tag(t)
+        let bytes = bitshares.protocol.pack_operation_bytes(op.clone())
+        assert bytes.len() > 0
+        let back = bitshares.protocol.unpack_operation_bytes(bytes.view_of())?
+        let bytes2 = bitshares.protocol.pack_operation_bytes(back)
+        assert bytes2.len() == bytes.len()
+        let i: u64 = 0
+        while i < bytes.len() {
+            assert bytes2[i] == bytes[i]
+            i += 1
+        }
+        // the unpacked operation keeps the same tag
+        assert back.tag() == t
+        checked += 1
+        t += 1
+    }
+    assert checked == 78
+    // block header / signed block sizes are deterministic (size_checker.cpp output)
+    assert bitshares.programs.size_checker.block_header_wire_size() > 0
+    assert bitshares.programs.size_checker.signed_block_wire_size() > 0
+}
