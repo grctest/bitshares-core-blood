@@ -1,0 +1,89 @@
+// Ported from C++ tests/tests/app_util_tests.cpp
+namespace tests.app_util
+
+fn u128(hi: u64, lo: u64) -> bitshares.protocol.U128 {
+    bitshares.protocol.U128 { hi: hi, lo: lo }
+}
+
+test "uint128 amount to string matches the C++ vectors" {
+    let max_u64 = u128(0, 0xffffffffffffffff)
+    let min_gt_u64 = u128(1, 0)
+    let one_u128 = bitshares.protocol.mul_u128(0xffffffffffffffff, 10)
+    let max_u128 = u128(0xffffffffffffffff, 0xffffffffffffffff)
+    // precision 0
+    assert bitshares.app.uint128_amount_to_string(u128(0, 0), 0) == "0"
+    assert bitshares.app.uint128_amount_to_string(u128(0, 1), 0) == "1"
+    assert bitshares.app.uint128_amount_to_string(u128(0, 1024000), 0) == "1024000"
+    assert bitshares.app.uint128_amount_to_string(max_u64, 0) == "18446744073709551615"
+    assert bitshares.app.uint128_amount_to_string(min_gt_u64, 0) == "18446744073709551616"
+    assert bitshares.app.uint128_amount_to_string(one_u128, 0) == "184467440737095516150"
+    assert bitshares.app.uint128_amount_to_string(max_u128, 0) == "340282366920938463463374607431768211455"
+    // precision 1
+    assert bitshares.app.uint128_amount_to_string(u128(0, 1), 1) == "0.1"
+    assert bitshares.app.uint128_amount_to_string(u128(0, 100), 1) == "10"
+    assert bitshares.app.uint128_amount_to_string(max_u64, 1) == "1844674407370955161.5"
+    assert bitshares.app.uint128_amount_to_string(min_gt_u64, 1) == "1844674407370955161.6"
+    assert bitshares.app.uint128_amount_to_string(one_u128, 1) == "18446744073709551615"
+    assert bitshares.app.uint128_amount_to_string(max_u128, 1) == "34028236692093846346337460743176821145.5"
+    // precision 2
+    assert bitshares.app.uint128_amount_to_string(u128(0, 1), 2) == "0.01"
+    assert bitshares.app.uint128_amount_to_string(u128(0, 100), 2) == "1"
+    assert bitshares.app.uint128_amount_to_string(min_gt_u64, 2) == "184467440737095516.16"
+    assert bitshares.app.uint128_amount_to_string(max_u128, 2) == "3402823669209384634633746074317682114.55"
+    // precision 3
+    assert bitshares.app.uint128_amount_to_string(u128(0, 1), 3) == "0.001"
+    assert bitshares.app.uint128_amount_to_string(u128(0, 1024000), 3) == "1024"
+    assert bitshares.app.uint128_amount_to_string(max_u64, 3) == "18446744073709551.615"
+    assert bitshares.app.uint128_amount_to_string(max_u128, 3) == "340282366920938463463374607431768211.455"
+    // precision 9
+    assert bitshares.app.uint128_amount_to_string(u128(0, 1234567890), 9) == "1.23456789"
+    assert bitshares.app.uint128_amount_to_string(max_u64, 9) == "18446744073.709551615"
+    assert bitshares.app.uint128_amount_to_string(max_u128, 9) == "340282366920938463463374607431.768211455"
+    // precision 19
+    assert bitshares.app.uint128_amount_to_string(max_u64, 19) == "1.8446744073709551615"
+    assert bitshares.app.uint128_amount_to_string(one_u128, 19) == "18.446744073709551615"
+    assert bitshares.app.uint128_amount_to_string(max_u128, 19) == "34028236692093846346.3374607431768211455"
+    // precision 20
+    assert bitshares.app.uint128_amount_to_string(max_u64, 20) == "0.18446744073709551615"
+    assert bitshares.app.uint128_amount_to_string(one_u128, 20) == "1.8446744073709551615"
+    assert bitshares.app.uint128_amount_to_string(max_u128, 20) == "3402823669209384634.63374607431768211455"
+    // precision 38
+    assert bitshares.app.uint128_amount_to_string(max_u64, 38) == "0.00000000000000000018446744073709551615"
+    assert bitshares.app.uint128_amount_to_string(max_u128, 38) == "3.40282366920938463463374607431768211455"
+    // precision 40
+    assert bitshares.app.uint128_amount_to_string(max_u128, 40) == "0.0340282366920938463463374607431768211455"
+    // precision 127: one unit is 10^-127
+    let tiny = bitshares.app.uint128_amount_to_string(u128(0, 1), 127)
+    assert tiny.len() == 129
+    assert tiny.byte(0) == '0' && tiny.byte(1) == '.'
+    assert tiny.byte(128) == '1'
+    let huge = bitshares.app.uint128_amount_to_string(max_u128, 127)
+    assert huge.contains("340282366920938463463374607431768211455")
+}
+
+test "price to string verify and throws match the C++ vectors" {
+    let m = 9223372036854775807
+    let a0 = bitshares.protocol.asset_id(0)
+    let p1 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(1, a0) }
+    assert bitshares.app.price_to_string(p1, 0, 0)? == "1"
+    let p2 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(10, a0), quote: bitshares.protocol.Asset.new(10, a0) }
+    assert bitshares.app.price_to_string(p2, 0, 0)? == "1"
+    let p3 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(m, a0), quote: bitshares.protocol.Asset.new(m, a0) }
+    assert bitshares.app.price_to_string(p3, 0, 0)? == "1"
+    let p4 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(m, a0) }
+    assert bitshares.app.price_to_string(p4, 0, 0)? == "0.0000000000000000001"
+    let p5 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(m, a0), quote: bitshares.protocol.Asset.new(1, a0) }
+    assert bitshares.app.price_to_string(p5, 0, 0)? == "9223372036854775807"
+    // base amount 0 -> "0"
+    let pz = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(0, a0), quote: bitshares.protocol.Asset.new(0, a0) }
+    assert bitshares.app.price_to_string(pz, 0, 0)? == "0"
+    // negative base throws
+    let pn = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(-1, a0), quote: bitshares.protocol.Asset.new(1, a0) }
+    let neg_throws = try { let _ = bitshares.app.price_to_string(pn, 0, 0)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert neg_throws
+    // precision 20 throws
+    let p20 = try { let _ = bitshares.app.price_to_string(p1, 20, 0)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert p20
+    let q20 = try { let _ = bitshares.app.price_to_string(p1, 0, 20)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert q20
+}

@@ -406,7 +406,7 @@ pub fn DatabaseApi.get_order_book(api: DatabaseApi, base: str, quote: str, limit
     let quote_prec: u8 = (api.db.assets.lookup(quote_id) ?? bitshares.chain.AssetObject {}).precision
     for o in orders {
         let e = Order {}
-        e.price = bitshares.app.price_to_string(o.sell_price, base_prec, quote_prec)
+        e.price = try { bitshares.app.price_to_string(o.sell_price, base_prec, quote_prec)? } catch { _ => "".clone() }
         e.id = o.id
         e.owner_id = o.seller
         e.expiration = o.expiration
@@ -555,7 +555,7 @@ pub fn DatabaseApi.get_trade_history_by_sequence(api: DatabaseApi, base: str, qu
         tr.sequence = -rec.sequence
         if start > 0 && tr.sequence > start { continue }
         tr.date = rec.time
-        tr.price = bitshares.app.price_to_string_assets(rec.op.fill_price, base_asset, quote_asset)
+        tr.price = try { bitshares.app.price_to_string_assets(rec.op.fill_price, base_asset, quote_asset)? } catch { _ => "".clone() }
         if base_asset.id == rec.op.receives.asset_id {
             tr.amount = quote_asset.amount_to_string(rec.op.pays.amount)
             tr.value = base_asset.amount_to_string(rec.op.receives.amount)

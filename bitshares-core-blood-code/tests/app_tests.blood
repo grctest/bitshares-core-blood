@@ -51,11 +51,11 @@ test "default logging configuration string is available" {
 }
 
 test "app formatting helpers" {
-    assert bitshares.app.uint128_amount_to_string(123450, 5) == "1.23450"
-    assert bitshares.app.uint128_amount_to_string(-50000, 5) == "-0.50000"
+    assert bitshares.app.uint128_amount_to_string(bitshares.protocol.U128.from_u64(123450), 5) == "1.2345"
+    assert bitshares.app.uint128_amount_to_string(bitshares.protocol.U128.from_u64(100), 2) == "1"
     let p = bitshares.protocol.Price {
         base: bitshares.protocol.Asset.new(3, bitshares.protocol.asset_id(0)),
         quote: bitshares.protocol.Asset.new(2, bitshares.protocol.asset_id(1)),
     }
-    assert bitshares.app.price_to_string(p, 5, 5).len() > 0
+    assert bitshares.app.price_to_string(p, 5, 5)?.len() > 0
 }

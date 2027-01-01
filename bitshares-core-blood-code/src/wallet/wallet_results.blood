@@ -52,7 +52,7 @@ pub fn WalletApi.get_order_book(api: WalletApi, base: str, quote: str, limit: u3
     let orders = dapi.get_limit_orders(base, quote, limit)
     for o in orders {
         let entry = bitshares.app.Order {}
-        entry.price = bitshares.app.price_to_string(o.sell_price, 5, 5)
+        entry.price = try { bitshares.app.price_to_string(o.sell_price, 5, 5)? } catch { _ => "".clone() }
         entry.quote = quote.clone()
         entry.base = base.clone()
         entry.id = o.id

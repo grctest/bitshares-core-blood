@@ -506,12 +506,12 @@ test "voting and maintenance parameters" {
 }
 
 test "app util formatting and api limits metadata" {
-    assert bitshares.app.uint128_amount_to_string(123450, 5) == "1.23450"
+    assert bitshares.app.uint128_amount_to_string(bitshares.protocol.U128.from_u64(123450), 5) == "1.2345"
     let p = bitshares.protocol.Price {
         base: bitshares.protocol.Asset.new(2, bitshares.protocol.asset_id(0)),
         quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
     }
-    assert bitshares.app.price_to_string(p, 5, 5).len() > 0
+    assert bitshares.app.price_to_string(p, 5, 5)?.len() > 0
     let opts = bitshares.app.ApplicationOptions {}
     assert opts.api_limit_get_account_history == 100
     assert opts.api_limit_get_market_history == 200

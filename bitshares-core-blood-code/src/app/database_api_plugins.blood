@@ -29,13 +29,13 @@ pub fn DatabaseApi.get_ticker(api: DatabaseApi, base: str, quote: str) -> Market
     let lowest_ask = if swapped { bitshares.protocol.Price.invert(t.lowest_ask) } else { t.lowest_ask }
     let highest_bid = if swapped { bitshares.protocol.Price.invert(t.highest_bid) } else { t.highest_bid }
     if latest.base.amount > 0 && latest.quote.amount > 0 {
-        ticker.latest = bitshares.app.price_to_string(latest, base_asset.precision, quote_asset.precision)
+        ticker.latest = try { bitshares.app.price_to_string(latest, base_asset.precision, quote_asset.precision)? } catch { _ => "".clone() }
     }
     if lowest_ask.base.amount > 0 && lowest_ask.quote.amount > 0 {
-        ticker.lowest_ask = bitshares.app.price_to_string(lowest_ask, base_asset.precision, quote_asset.precision)
+        ticker.lowest_ask = try { bitshares.app.price_to_string(lowest_ask, base_asset.precision, quote_asset.precision)? } catch { _ => "".clone() }
     }
     if highest_bid.base.amount > 0 && highest_bid.quote.amount > 0 {
-        ticker.highest_bid = bitshares.app.price_to_string(highest_bid, base_asset.precision, quote_asset.precision)
+        ticker.highest_bid = try { bitshares.app.price_to_string(highest_bid, base_asset.precision, quote_asset.precision)? } catch { _ => "".clone() }
     }
     if swapped {
         ticker.base_volume = quote_asset.amount_to_string(t.quote_volume)
@@ -59,7 +59,7 @@ pub fn DatabaseApi.get_trade_history(api: DatabaseApi, a: str, b: str, start: bi
         let tr = MarketTrade {}
         tr.sequence = -rec.sequence
         tr.date = rec.time
-        tr.price = bitshares.app.price_to_string_assets(rec.op.fill_price, base_asset, quote_asset)
+        tr.price = try { bitshares.app.price_to_string_assets(rec.op.fill_price, base_asset, quote_asset)? } catch { _ => "".clone() }
         if base_asset.id == rec.op.receives.asset_id {
             tr.amount = quote_asset.amount_to_string(rec.op.pays.amount)
             tr.value = base_asset.amount_to_string(rec.op.receives.amount)

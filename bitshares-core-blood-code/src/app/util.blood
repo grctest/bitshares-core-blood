@@ -1,55 +1,231 @@
 // Ported from graphene/app/util.hpp and util.cpp
 namespace bitshares.app
 
-/// Format a scaled integer amount with `precision` decimal places.
-pub fn uint128_amount_to_string(amount: i64, precision: u8) -> str {
-    if precision == 0 || amount == 0 { return "${amount}" }
-    let neg = amount < 0
-    let value = if neg { -amount } else { amount }
-    let divisor: i64 = 1
-    let i: u8 = 0
-    while i < precision { divisor *= 10; i += 1 }
-    let whole = value / divisor
-    let frac = value % divisor
-    let frac_str = ""
-    let d: u8 = 0
-    while d < precision {
-        let p: i64 = 1
-        let k: u8 = 0
-        while k < (precision - d - 1) { p *= 10; k += 1 }
-        frac_str.push_u64(((frac / p) % 10).to_u64())
-        d += 1
+// --- 128/256-bit helpers used by the C++ uint256_t arithmetic in util.cpp ---
+
+fn u128_to_decimal(x: bitshares.protocol.U128) -> str {
+    if x.hi == 0 && x.lo == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let v = x
+    let done = false
+    while !done {
+        let (q, r) = bitshares.protocol.divmod_u128(v, 10)
+        digits.push((r + 48u64).to_u8())
+        v = q
+        if v.hi == 0 && v.lo == 0 { done = true }
     }
-    if neg { "-${whole}.$frac_str" } else { "${whole}.$frac_str" }
+    let out = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        let one: Vec<u8> = [digits[i]]
+        out.push(std.text.from_utf8(one) ?? "")
+    }
+    out
 }
 
-pub fn price_to_string(price: bitshares.protocol.Price, base_precision: u8, quote_precision: u8) -> str {
-    if price.base.amount == 0 { return "0" }
-    if price.quote.amount <= 0 { return "0" }
-    let scaled_base = bitshares.protocol.mul_u128(price.base.amount.to_u64(), 1_000_000_000)
-    let (q, _) = bitshares.protocol.divmod_u128(scaled_base, price.quote.amount.to_u64())
-    let dec = 9u8 + base_precision - quote_precision
-    uint128_amount_to_string(q.lo.to_i64(), dec)
+@derive(Copy)
+struct U256 {
+    pub d: u64
+    pub c: u64
+    pub b: u64
+    pub a: u64
 }
 
-pub fn price_to_string_assets(price: bitshares.protocol.Price, base: bitshares.chain.AssetObject, quote: bitshares.chain.AssetObject) -> str {
-    if price.base.asset_id == base.id && price.quote.asset_id == quote.id {
-        price_to_string(price, base.precision, quote.precision)
+fn u256_from_u128(x: bitshares.protocol.U128) -> U256 {
+    U256 { a: x.lo, b: x.hi, c: 0, d: 0 }
+}
+
+fn u256_mul_u64(x: U256, m: u64) -> U256 {
+    let p0 = bitshares.protocol.mul_u128(x.a, m)
+    let p1 = bitshares.protocol.mul_u128(x.b, m)
+    let p2 = bitshares.protocol.mul_u128(x.c, m)
+    let p3 = bitshares.protocol.mul_u128(x.d, m)
+    let r0 = p0.lo
+    let carry0 = p0.hi
+    let s1 = bitshares.protocol.U128.add(bitshares.protocol.U128.from_u64(p1.lo),
+        bitshares.protocol.U128.from_u64(carry0))
+    let r1 = s1.lo
+    let carry1 = p1.hi + s1.hi
+    let s2 = bitshares.protocol.U128.add(bitshares.protocol.U128.from_u64(p2.lo),
+        bitshares.protocol.U128.from_u64(carry1))
+    let r2 = s2.lo
+    let carry2 = p2.hi + s2.hi
+    let s3 = bitshares.protocol.U128.add(bitshares.protocol.U128.from_u64(p3.lo),
+        bitshares.protocol.U128.from_u64(carry2))
+    let r3 = s3.lo
+    U256 { a: r0, b: r1, c: r2, d: r3 }
+}
+
+fn u256_bit_at(x: U256, bit: u64) -> bool {
+    if bit < 64 { ((x.a >> bit) & 1) == 1 }
+    else if bit < 128 { ((x.b >> (bit - 64)) & 1) == 1 }
+    else if bit < 192 { ((x.c >> (bit - 128)) & 1) == 1 }
+    else { ((x.d >> (bit - 192)) & 1) == 1 }
+}
+
+// Long division of a 256-bit value by a 128-bit value, floor rounding.
+fn u256_div_u128(num: U256, den: bitshares.protocol.U128) -> bitshares.protocol.U128 {
+    if den.hi == 0 && den.lo == 0 { return bitshares.protocol.U128.zero() }
+    let quot = bitshares.protocol.U128.zero()
+    let rem = bitshares.protocol.U128.zero()
+    let bit: u64 = 256
+    while bit > 0 {
+        bit -= 1
+        // rem = (rem << 1) | bit(num, bit) with carry out of 128 bits
+        let carry = rem.hi >> 63
+        let shifted = bitshares.protocol.U128 {
+            hi: (rem.hi << 1) | (rem.lo >> 63),
+            lo: (rem.lo << 1) | (if u256_bit_at(num, bit) { 1u64 } else { 0u64 }),
+        }
+        let ge = carry == 1 || bitshares.protocol.U128.compare(shifted, den) != .Less
+        if ge {
+            rem = bitshares.protocol.U128.sub(shifted, den)
+            bitshares.protocol.U128.set_bit(mut quot, bit)
+        } else {
+            rem = shifted
+        }
+    }
+    quot
+}
+
+/// C++ `uint128_amount_to_string(amount, precision)`.
+/// Formats a u128 with `precision` decimal places, trimming trailing zeros.
+pub fn uint128_amount_to_string(amount: bitshares.protocol.U128, precision: u8) -> str {
+    let s = u128_to_decimal(amount)
+    if precision == 0 || (amount.hi == 0 && amount.lo == 0) { return s }
+    let sb = std.bytes.of_str(s)
+    let len = sb.len()
+    // pos = last index that is not '0'
+    let pos: u64 = len - 1
+    while pos > 0 && sb[pos] == '0' { pos -= 1 }
+    let out = ""
+    if len > precision.to_u64() {
+        let left_len = len - precision.to_u64()
+        out.push(s[0..left_len])
+        if pos >= left_len {
+            out.push(".")
+            out.push(s[left_len..(pos + 1)])
+        }
     } else {
-        price_to_string(bitshares.protocol.Price.invert(price), base.precision, quote.precision)
+        out.push("0.")
+        let zeros = precision.to_u64() - len
+        let i: u64 = 0
+        while i < zeros { out.push("0"); i += 1 }
+        out.push(s[0..(pos + 1)])
+    }
+    out
+}
+
+fn util_assert(cond: bool, msg: str) -> () fails { bitshares.protocol.AssertionFailed } {
+    if !cond { fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, msg) }
+}
+
+/// C++ `price_to_string(_price, base_precision, quote_precision)`.
+/// price * 10^19 / quote, then formatted with (19 + base_precision - quote_precision) decimals.
+pub fn price_to_string(
+    price: bitshares.protocol.Price,
+    base_precision: u8,
+    quote_precision: u8
+) -> str fails { bitshares.protocol.AssertionFailed } {
+    if price.base.amount == 0 { return "0" }
+    util_assert(price.base.amount >= 0, "price base amount must not be negative")?
+    util_assert(price.quote.amount >= 0, "price quote amount must not be negative")?
+    util_assert(base_precision <= 19, "base precision out of range")?
+    util_assert(quote_precision <= 19, "quote precision out of range")?
+
+    let mut_base = price.base.amount.to_u64()
+    let mut_quote = price.quote.amount.to_u64()
+    if price.quote.amount == 0 {
+        mut_base = 9223372036854775807u64
+        mut_quote = 1u64
+    }
+    // times 10**19 so it won't overflow but has good accuracy
+    let price128 = bitshares.protocol.mul_u128(mut_base, 10000000000000000000u64)
+    let (q, _) = bitshares.protocol.divmod_u128(price128, mut_quote)
+    uint128_amount_to_string(q, 19u8 + base_precision - quote_precision)
+}
+
+pub fn price_to_string_assets(
+    price: bitshares.protocol.Price,
+    base: bitshares.chain.AssetObject,
+    quote: bitshares.chain.AssetObject
+) -> str fails { bitshares.protocol.AssertionFailed } {
+    if price.base.asset_id == base.id && price.quote.asset_id == quote.id {
+        price_to_string(price, base.precision, quote.precision)?
+    } else if price.base.asset_id == quote.id && price.quote.asset_id == base.id {
+        price_to_string(bitshares.protocol.Price.invert(price), base.precision, quote.precision)?
+    } else {
+        fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_INVALID_ASSET_PRICE, "bad parameters")
     }
 }
 
-pub fn price_diff_percent_string(old_price: bitshares.protocol.Price, new_price: bitshares.protocol.Price) -> str {
-    if old_price.quote.amount <= 0 || new_price.quote.amount <= 0 { return "0" }
-    let old_val = old_price.base.amount.to_f64() / old_price.quote.amount.to_f64()
-    let new_val = new_price.base.amount.to_f64() / new_price.quote.amount.to_f64()
-    if old_val == 0.0 { return "0" }
-    let pct = (new_val - old_val) * 100.0 / old_val
-    if pct >= 0.0 { "+${pct.to_i64()}" } else { "${pct.to_i64()}" }
+/// C++ `price_diff_percent_string(old_price, new_price)`
+/// change = (new_base*old_quote - new_quote*old_base) / (new_quote*old_base), in percent.
+pub fn price_diff_percent_string(
+    old_price: bitshares.protocol.Price,
+    new_price: bitshares.protocol.Price
+) -> str fails { bitshares.protocol.AssertionFailed } {
+    util_assert(old_price.base.asset_id == new_price.base.asset_id, "asset ids differ")?
+    util_assert(old_price.quote.asset_id == new_price.quote.asset_id, "asset ids differ")?
+    util_assert(old_price.base.amount >= 0, "negative amount")?
+    util_assert(old_price.quote.amount >= 0, "negative amount")?
+    util_assert(new_price.base.amount >= 0, "negative amount")?
+    util_assert(new_price.quote.amount >= 0, "negative amount")?
+
+    let mut_old_base = old_price.base.amount.to_u64()
+    let mut_old_quote = old_price.quote.amount.to_u64()
+    if old_price.base.amount == 0 {
+        mut_old_base = 1u64
+        mut_old_quote = 9223372036854775807u64
+    } else if old_price.quote.amount == 0 {
+        mut_old_base = 9223372036854775807u64
+        mut_old_quote = 1u64
+    }
+    let mut_new_base = new_price.base.amount.to_u64()
+    let mut_new_quote = new_price.quote.amount.to_u64()
+    if new_price.base.amount == 0 {
+        mut_new_base = 1u64
+        mut_new_quote = 9223372036854775807u64
+    } else if new_price.quote.amount == 0 {
+        mut_new_base = 9223372036854775807u64
+        mut_new_quote = 1u64
+    }
+    // change = new/old - 1 = (new_base * old_quote) / (new_quote * old_base) - 1
+    let new256 = bitshares.protocol.mul_u128(mut_new_base, mut_old_quote)
+    let old256 = bitshares.protocol.mul_u128(mut_old_base, mut_new_quote)
+    let non_negative = bitshares.protocol.U128.compare(new256, old256) != .Less
+    let diff = if non_negative {
+        bitshares.protocol.U128.sub(new256, old256)
+    } else {
+        bitshares.protocol.U128.sub(old256, new256)
+    }
+    // diff * 10000 / old256, in 256 bits and capped to u128 like to_capped_128()
+    let scaled = u256_mul_u64(u256_from_u128(diff), 10000u64)
+    let ratio = u256_div_u128(scaled, old256)
+    let max_u128 = bitshares.protocol.U128 { hi: 0xffffffffffffffff, lo: 0xffffffffffffffff }
+    let capped = if bitshares.protocol.U128.compare(ratio, max_u128) != .Less { max_u128 } else { ratio }
+    let diff_str = uint128_amount_to_string(capped, 2)
+    if non_negative || diff_str == "0" { diff_str } else { "-${diff_str}" }
 }
 
 test "amount to string" {
-    assert uint128_amount_to_string(123450, 5) == "1.23450"
-    assert uint128_amount_to_string(-50000, 5) == "-0.50000"
+    assert uint128_amount_to_string(bitshares.protocol.U128.from_u64(123450), 5) == "1.2345"
+    assert uint128_amount_to_string(bitshares.protocol.U128.from_u64(100), 2) == "1"
+    assert uint128_amount_to_string(bitshares.protocol.U128.from_u64(1), 20) == "0.00000000000000000001"
+}
+
+test "price to string verify" {
+    let one = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    let m = 9223372036854775807
+    let p1 = bitshares.protocol.Price { base: one, quote: one }
+    assert price_to_string(p1, 0, 0)? == "1"
+    let p2 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(0)), quote: bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(0)) }
+    assert price_to_string(p2, 0, 0)? == "1"
+    let p3 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(m, bitshares.protocol.asset_id(0)), quote: bitshares.protocol.Asset.new(m, bitshares.protocol.asset_id(0)) }
+    assert price_to_string(p3, 0, 0)? == "1"
+    let p4 = bitshares.protocol.Price { base: one, quote: bitshares.protocol.Asset.new(m, bitshares.protocol.asset_id(0)) }
+    assert price_to_string(p4, 0, 0)? == "0.0000000000000000001"
+    let p5 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(m, bitshares.protocol.asset_id(0)), quote: one }
+    assert price_to_string(p5, 0, 0)? == "9223372036854775807"
 }
