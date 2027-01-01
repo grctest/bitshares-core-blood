@@ -1,4 +1,18 @@
 namespace tests.plugins
+fn cond_name(c: bitshares.witness.BlockProductionCondition) -> str {
+    match c {
+        bitshares.witness.BlockProductionCondition.Produced => "produced",
+        bitshares.witness.BlockProductionCondition.NotSynced => "not_synced",
+        bitshares.witness.BlockProductionCondition.NotMyTurn => "not_my_turn",
+        bitshares.witness.BlockProductionCondition.NotTimeYet => "not_time_yet",
+        bitshares.witness.BlockProductionCondition.NoPrivateKey => "no_private_key",
+        bitshares.witness.BlockProductionCondition.LowParticipation => "low_participation",
+        bitshares.witness.BlockProductionCondition.Lag => "lag",
+        bitshares.witness.BlockProductionCondition.ExceptionProducingBlock => "exception_producing_block",
+        bitshares.witness.BlockProductionCondition.Shutdown => "shutdown",
+        bitshares.witness.BlockProductionCondition.NoNetwork => "no_network",
+    }
+}
 
 fn count_hist_for(db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId) -> u64 {
     let n: u64 = 0
@@ -589,4 +603,74 @@ test "debug witness plugin streams block and object json lines" {
     assert !p.json_stream_open
     p.on_applied_block(bitshares.chain.Database.new(), bitshares.protocol.SignedBlock {})
     assert p.json_stream_lines.len() == 3
+}
+
+test "witness plugin block production gating follows C++ conditions" {
+    let db = bitshares.chain.Database.new()
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    let wid = bitshares.protocol.ObjectId { number: (1u64 << 56) | (6u64 << 48) | 10u64 }
+    // register the witness with a signing key we control
+    let privkey = bitshares.wallet.derive_private_key("wit".clone(), 7)
+    let secret = bitshares.utilities.key_to_wif(privkey)
+    let pubkey = bitshares.wallet.private_key_to_public_key(privkey)
+    let w = bitshares.chain.WitnessObject {}
+    w.id = wid
+    w.witness_account = bitshares.protocol.account_id(1)
+    w.signing_key = pubkey
+    db.witnesses.insert(wid, w)
+    db.witness_schedule.current_shuffled_witnesses = [wid]
+    db.global_property.parameters.block_interval = 5
+    db.global_property.parameters.maintenance_skip_slots = 0
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    db.current_block_num = 5
+    db.dynamic_global_property.head_block_number = 5
+
+    let p = bitshares.witness.WitnessPlugin {}
+    let opts: Map<str, str> = Map.new()
+    opts.insert("witness-id", wid.to_string())
+    p.plugin_initialize(opts)
+    p.plugin_startup()
+    assert p.witness_ids.len() == 1
+    // production starts disabled and is not synced yet (slot 1 in the past)
+    let r0 = p.maybe_produce_block_checked(mut db, 2000)
+    assert cond_name(r0.0) == "not_synced"
+    assert r0.1 is .None
+    // still disabled, but the next slot is in the future -> production becomes enabled
+    p.production_enabled = false
+    let r1 = p.maybe_produce_block_checked(mut db, 1001)
+    assert cond_name(r1.0) == "not_time_yet"
+    assert p.production_enabled
+    // not my turn: another witness is scheduled
+    let other = bitshares.protocol.ObjectId { number: (1u64 << 56) | (6u64 << 48) | 11u64 }
+    let w2 = bitshares.chain.WitnessObject {}
+    w2.id = other
+    db.witnesses.insert(other, w2)
+    db.witness_schedule.current_shuffled_witnesses = [wid, other]
+    // slot 1 of the shuffled schedule is `other` ((current_aslot + 1) % 2)
+    db.dynamic_global_property.current_aslot = 0
+    p.production_enabled = true
+    let r2 = p.maybe_produce_block_checked(mut db, 1006)
+    assert cond_name(r2.0) == "not_my_turn"
+    // back to my witness, but no private key loaded -> no_private_key
+    db.witness_schedule.current_shuffled_witnesses = [wid]
+    db.dynamic_global_property.current_aslot = 0
+    let r3 = p.maybe_produce_block_checked(mut db, 1006)
+    assert cond_name(r3.0) == "no_private_key"
+    // with the key loaded, participation 0 is above required 0 and time matches -> produced
+    assert p.add_private_key(secret)
+    let r4 = p.maybe_produce_block_checked(mut db, 1006)
+    assert cond_name(r4.0) == "produced"
+    assert r4.1 is .Some(_)
+    assert p.blocks_produced == 1
+    assert db.head_block_num() == 6
+    // lag: now is 3s past the start of the slot (> 2500ms)
+    let lag_now = db.get_slot_time(1).sec_since_epoch + 3
+    let r5 = p.maybe_produce_block_checked(mut db, lag_now)
+    assert cond_name(r5.0) == "lag"
+    // no network
+    p.has_p2p_node = false
+    let r6 = p.maybe_produce_block_checked(mut db, db.get_slot_time(1).sec_since_epoch)
+    assert cond_name(r6.0) == "no_network"
 }

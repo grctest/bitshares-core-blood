@@ -1,11 +1,29 @@
 // Ported from plugins/witness
 namespace bitshares.witness
 
+// C++ `block_production_condition::block_production_condition_enum`.
+@derive(Eq, Show)
+pub enum BlockProductionCondition {
+    Produced
+    NotSynced
+    NotMyTurn
+    NotTimeYet
+    NoPrivateKey
+    LowParticipation
+    Lag
+    ExceptionProducingBlock
+    Shutdown
+    NoNetwork
+}
+
 pub struct WitnessPlugin {
     pub initialized: bool = false
     pub running: bool = false
     pub witness_pk: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}
     pub witness_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    /// C++ `_witnesses`: witness ids this node produces for.
+    pub witness_ids: Vec<bitshares.protocol.ObjectId> = []
+    pub has_p2p_node: bool = true
     pub production_enabled: bool = false
     pub blocks_produced: u64 = 0
     pub blocks_missed: u64 = 0
@@ -32,8 +50,15 @@ pub fn WitnessPlugin.plugin_initialize(mut p: WitnessPlugin, options: Map<str, s
         p.required_participation = (std.num.parse_u64(v) ?? 0).to_u32() * 100
     }
     if options.lookup_str("witness-id") is .Some(v) {
-        let parsed = try { bitshares.protocol.ObjectId.parse(v)? } catch { _ => bitshares.protocol.ObjectId { number: 0 } }
-        p.witness_id = parsed
+        for part in v.split(",") {
+            let t = part.trim()
+            if t.len() == 0 { continue }
+            let parsed = try { bitshares.protocol.ObjectId.parse(t)? } catch { _ => bitshares.protocol.ObjectId { number: 0 } }
+            if !parsed.is_null() {
+                p.witness_id = parsed
+                p.witness_ids.push(parsed)
+            }
+        }
     }
     p.initialized = true
 }
@@ -84,6 +109,62 @@ pub fn WitnessPlugin.maybe_produce_block(mut p: WitnessPlugin, mut db: bitshares
     p.blocks_produced += 1
     p.last_block_time = block.header.header.timestamp
     .Some(block)
+}
+
+// C++ witness_plugin::maybe_produce_block(): the gating order is
+//   not_synced -> not_time_yet -> not_my_turn -> no_private_key ->
+//   low_participation -> lag -> no_network -> produced.
+pub fn WitnessPlugin.maybe_produce_block_checked(
+    mut p: WitnessPlugin,
+    mut db: bitshares.chain.Database,
+    now_sec: u32
+) -> (BlockProductionCondition, Option<bitshares.protocol.SignedBlock>) {
+    // If the next block production opportunity is in the present or future, we're synced.
+    if !p.production_enabled {
+        let slot1 = db.get_slot_time(1).sec_since_epoch
+        if slot1 >= now_sec {
+            p.production_enabled = true
+        } else {
+            return (BlockProductionCondition.NotSynced, .None)
+        }
+    }
+    // is anyone scheduled to produce now?
+    let when = bitshares.protocol.TimePointSec { sec_since_epoch: now_sec }
+    let slot = db.get_slot_at_time(when)
+    if slot == 0 { return (BlockProductionCondition.NotTimeYet, .None) }
+
+    let scheduled = match db.get_scheduled_witness(slot) {
+        .Some(w) => w,
+        .None => return (BlockProductionCondition.NotTimeYet, .None),
+    }
+    // we must control the witness scheduled to produce the next block
+    let mut_mine = false
+    for w in p.witness_ids.clone() { if w == scheduled { mut_mine = true } }
+    if p.witness_id == scheduled { mut_mine = true }
+    if !mut_mine { return (BlockProductionCondition.NotMyTurn, .None) }
+
+    let scheduled_key = match db.witnesses.lookup(scheduled) {
+        .Some(w) => w.signing_key,
+        .None => bitshares.protocol.PublicKey {},
+    }
+    if p.private_keys.lookup(scheduled_key) is .None {
+        return (BlockProductionCondition.NoPrivateKey, .None)
+    }
+    let prate = db.witness_participation_rate()
+    if prate < p.required_participation.to_u64() {
+        return (BlockProductionCondition.LowParticipation, .None)
+    }
+    let scheduled_time = db.get_slot_time(slot).sec_since_epoch
+    let diff = if scheduled_time > now_sec { scheduled_time - now_sec } else { now_sec - scheduled_time }
+    // C++: llabs((scheduled_time - now).count()) > fc::milliseconds(2500).count()
+    if diff > 2u32 { return (BlockProductionCondition.Lag, .None) }
+    if !p.has_p2p_node { return (BlockProductionCondition.NoNetwork, .None) }
+
+    let block = db.generate_block(scheduled, []) ?? bitshares.protocol.SignedBlock {}
+    p.production_enabled = true
+    p.blocks_produced += 1
+    p.last_block_time = block.header.header.timestamp
+    (BlockProductionCondition.Produced, .Some(block))
 }
 
 pub fn WitnessPlugin.get_witness_key_cache_entry(p: WitnessPlugin, pk: bitshares.protocol.PublicKey) -> Option<bitshares.protocol.PublicKey> {
