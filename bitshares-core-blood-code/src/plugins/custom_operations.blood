@@ -72,32 +72,67 @@ pub struct CustomGenericEvaluator {
     pub account: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
 }
 
+/// C++ custom_generic_evaluator::do_apply(account_storage_map):
+/// `remove` deletes the matching rows (returning their ids), otherwise rows are
+/// created or updated in place (key size limit skips oversized keys).
 pub fn CustomGenericEvaluator.do_apply(mut db: bitshares.chain.Database, account: bitshares.protocol.ObjectId, o: AccountStorageMap) -> Vec<bitshares.protocol.ObjectId> {
-    let created: Vec<bitshares.protocol.ObjectId> = []
-    for kv in o.key_values {
-        let storage_key = "${account.to_string()}|${o.catalog}|${kv.0}"
-        match kv.1 {
-            .Some(v) => { if !o.remove { db.custom_storage.insert(storage_key, v.clone()) } else { let _ = db.custom_storage.remove(storage_key) } },
-            .None => { let _ = db.custom_storage.remove(storage_key) },
+    let results: Vec<bitshares.protocol.ObjectId> = []
+    if o.remove {
+        for row in o.key_values {
+            let storage_key = "${account.to_string()}|${o.catalog}|${row.0}"
+            match db.custom_storage.lookup_str(storage_key.clone()) {
+                .Some(_) => {
+                    let id = db.next_id(CUSTOM_OPERATIONS_SPACE_ID, CUSTOM_OPERATIONS_ACCOUNT_MAP_TYPE)
+                    results.push(id)
+                    let _ = db.custom_storage.remove(storage_key)
+                },
+                .None => (),
+            }
         }
-        let one = AccountStorageObject {}
-        one.id = db.next_id(CUSTOM_OPERATIONS_SPACE_ID, CUSTOM_OPERATIONS_ACCOUNT_MAP_TYPE)
-        one.account = account
-        one.catalog = o.catalog.clone()
-        one.key = kv.0.clone()
-        one.value = kv.1.clone()
-        created.push(one.id)
+        return results
     }
-    created
+    for row in o.key_values {
+        if row.0.len() > CUSTOM_OPERATIONS_MAX_KEY_SIZE.to_u64() { continue }
+        let storage_key = "${account.to_string()}|${o.catalog}|${row.0}"
+        match db.custom_storage.lookup_str(storage_key.clone()) {
+            .None => {
+                match row.1 {
+                    .Some(v) => { db.custom_storage.insert(storage_key, v.clone()) },
+                    .None => { db.custom_storage.insert(storage_key, "null".clone()) },
+                }
+                let id = db.next_id(CUSTOM_OPERATIONS_SPACE_ID, CUSTOM_OPERATIONS_ACCOUNT_MAP_TYPE)
+                results.push(id)
+            },
+            .Some(_) => {
+                match row.1 {
+                    .Some(v) => { db.custom_storage.insert(storage_key, v.clone()) },
+                    .None => { let _ = db.custom_storage.remove(storage_key) },
+                }
+                let id = db.next_id(CUSTOM_OPERATIONS_SPACE_ID, CUSTOM_OPERATIONS_ACCOUNT_MAP_TYPE)
+                results.push(id)
+            },
+        }
+    }
+    results
 }
 
 pub struct CustomOperationsPlugin {
     pub initialized: bool = false
+    /// C++ `custom-operations-start-block` (default 45000000)
+    pub start_block: u32 = 45000000
+    pub last_processed_op_id: u64 = 0
 }
 
 pub fn CustomOperationsPlugin.plugin_name(_p: CustomOperationsPlugin) -> str { "custom_operations" }
 pub fn CustomOperationsPlugin.plugin_description(_p: CustomOperationsPlugin) -> str { "Custom operations plugin" }
-pub fn CustomOperationsPlugin.plugin_initialize(mut p: CustomOperationsPlugin, options: Map<str, str>) { let _ = options; p.initialized = true }
+pub fn CustomOperationsPlugin.plugin_initialize(mut p: CustomOperationsPlugin, options: Map<str, str>) {
+    // C++: ("custom-operations-start-block", value<uint32_t>()->default_value(45000000))
+    match options.lookup_str("custom-operations-start-block") {
+        .Some(v) => p.start_block = (std.num.parse_u64(v) ?? 45000000).to_u32(),
+        .None => (),
+    }
+    p.initialized = true
+}
 pub fn CustomOperationsPlugin.plugin_startup(_p: CustomOperationsPlugin) -> () {}
 pub fn CustomOperationsPlugin.plugin_shutdown(_p: CustomOperationsPlugin) -> () {}
 
@@ -148,16 +183,26 @@ pub fn CustomOperationsPlugin.plugin_set_program_options(p: CustomOperationsPlug
 pub fn CustomOperationsPlugin.cleanup(p: CustomOperationsPlugin) -> () { let _ = p }
 
 
+// C++ custom_operations_plugin_impl::onBlock: only operations applied in this
+// block, only once the configured start block has been reached.
 pub fn CustomOperationsPlugin.on_applied_block(mut p: CustomOperationsPlugin, mut db: bitshares.chain.Database) {
+    if db.current_block_num < p.start_block { return }
     let ids = db.operation_history.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
     for id in ids {
+        if id.number <= p.last_processed_op_id { continue }
         let oh = db.operation_history.lookup(id) ?? bitshares.chain.OperationHistoryObject {}
+        if oh.block_num != db.current_block_num { continue }
+        p.last_processed_op_id = id.number
         match oh.op {
             .Custom(c) => {
                 if c.id != 0 || c.data.len() == 0 { continue }
                 match AccountStorageMap.decode(c.data) {
                     .Some(m) => {
-                        let _ = CustomGenericEvaluator.do_apply(mut db, c.payer, m)
+                        let valid: bool = try { AccountStorageMap.validate(m)?; true } catch {
+                            bitshares.protocol.AssertionFailed { .. } => false,
+                        }
+                        if valid { let _ = CustomGenericEvaluator.do_apply(mut db, c.payer, m) }
                     },
                     .None => (),
                 }
@@ -165,5 +210,4 @@ pub fn CustomOperationsPlugin.on_applied_block(mut p: CustomOperationsPlugin, mu
             _ => (),
         }
     }
-    let _ = p
 }

@@ -719,3 +719,75 @@ test "snapshot plugin option validation and snapshot-at-time" {
     badt.plugin_initialize(o4)
     assert badt.config_error.contains("invalid snapshot-at-time")
 }
+
+test "custom operations plugin start block gate and storage map apply semantics" {
+    let db = bitshares.chain.Database.new()
+    let acct = bitshares.protocol.account_id(1)
+    // do_apply: remove=false creates the row, then updates it in place
+    let create = bitshares.custom_operations.AccountStorageMap {
+        remove: false,
+        catalog: "docs".clone(),
+        key_values: [("title", Option.Some("hello"))],
+    }
+    let ids1 = bitshares.custom_operations.CustomGenericEvaluator.do_apply(mut db, acct, create)
+    assert ids1.len() == 1
+    assert db.custom_storage.lookup_str("1.2.1|docs|title") == .Some("hello")
+    let update = bitshares.custom_operations.AccountStorageMap {
+        remove: false,
+        catalog: "docs".clone(),
+        key_values: [("title", Option.Some("world")), ("author", Option.Some("bob"))],
+    }
+    let ids2 = bitshares.custom_operations.CustomGenericEvaluator.do_apply(mut db, acct, update)
+    assert ids2.len() == 2
+    assert db.custom_storage.lookup_str("1.2.1|docs|title") == .Some("world")
+    assert db.custom_storage.lookup_str("1.2.1|docs|author") == .Some("bob")
+    // oversized key is skipped
+    let too_long = ""
+    let rx: u64 = 0
+    while rx < 201 { too_long.push("x"); rx += 1 }
+    let big = bitshares.custom_operations.AccountStorageMap {
+        remove: false,
+        catalog: "docs".clone(),
+        key_values: [(too_long.clone(), Option.Some("v"))],
+    }
+    let ids3 = bitshares.custom_operations.CustomGenericEvaluator.do_apply(mut db, acct, big)
+    assert ids3.len() == 0
+    // remove=true deletes existing rows and returns ids only for rows that existed
+    let del = bitshares.custom_operations.AccountStorageMap {
+        remove: true,
+        catalog: "docs".clone(),
+        key_values: [("title", Option.None), ("missing", Option.None)],
+    }
+    let ids4 = bitshares.custom_operations.CustomGenericEvaluator.do_apply(mut db, acct, del)
+    assert ids4.len() == 1
+    assert db.custom_storage.lookup_str("1.2.1|docs|title") is .None
+    assert db.custom_storage.lookup_str("1.2.1|docs|author") == .Some("bob")
+
+    // plugin: start block option defaults to 45000000 and gates processing
+    let p = bitshares.custom_operations.CustomOperationsPlugin {}
+    p.plugin_initialize(Map.new())
+    assert p.start_block == 45000000
+    let o: Map<str, str> = Map.new()
+    o.insert("custom-operations-start-block", "5")
+    let p2 = bitshares.custom_operations.CustomOperationsPlugin {}
+    p2.plugin_initialize(o)
+    assert p2.start_block == 5
+    let db2 = bitshares.chain.Database.new()
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = bitshares.protocol.account_id(0)
+    tr.to = bitshares.protocol.account_id(1)
+    tr.amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    db2.current_block_num = 4
+    let _ = db2.record_operation(.Transfer(tr.clone()), .VoidResult, false)
+    // block 4 < start block 5 -> nothing processed
+    p2.on_applied_block(mut db2)
+    assert p2.last_processed_op_id == 0
+    // at block 5 the operation is in an earlier block, still nothing to do
+    db2.current_block_num = 5
+    p2.on_applied_block(mut db2)
+    assert p2.last_processed_op_id == 0
+    // an operation applied in the current block advances the watermark
+    let _ = db2.record_operation(.Transfer(tr), .VoidResult, false)
+    p2.on_applied_block(mut db2)
+    assert p2.last_processed_op_id > 0
+}
