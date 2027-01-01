@@ -368,3 +368,92 @@ test "market history plugin on_applied_block maintains ticker buckets and order 
     let ticker2 = db.market_tickers.lookup(tickers2[0]) ?? bitshares.market_history.MarketTickerObject {}
     assert ticker2.base_volume == 100_000
 }
+
+test "market history plugin on_applied_block records liquidity pool history and ticker counters" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 5000 }
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    let owner = bitshares.protocol.account_id(0)
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 2_000_000_000
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let mk = bitshares.protocol.AssetCreateOperation {}
+    mk.issuer = owner
+    mk.symbol = "USD".clone()
+    mk.precision = 5
+    mk.common_options = common.clone()
+    let usd = match db.apply_operation(.AssetCreate(mk))? { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let mk2 = bitshares.protocol.AssetCreateOperation {}
+    mk2.issuer = owner
+    mk2.symbol = "LPSHARE".clone()
+    mk2.precision = 5
+    mk2.common_options = common
+    let share = match db.apply_operation(.AssetCreate(mk2))? { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    db.adjust_balance(owner, bitshares.protocol.Asset.new(2_000_000, bitshares.protocol.asset_id(0)))?
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = owner
+    issue.asset_to_issue = bitshares.protocol.Asset.new(5_000_000, usd)
+    issue.issue_to_account = owner
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    let create = bitshares.protocol.LiquidityPoolCreateOperation {}
+    create.account = owner
+    create.asset_a = bitshares.protocol.asset_id(0)
+    create.asset_b = usd
+    create.share_asset = share
+    create.taker_fee_percent = 30
+    create.withdrawal_fee_percent = 50
+    let pid = match db.apply_operation(.LiquidityPoolCreate(create))? { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let dep = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep.account = owner
+    dep.pool = pid
+    dep.amount_a = bitshares.protocol.Asset.new(500_000, bitshares.protocol.asset_id(0))
+    dep.amount_b = bitshares.protocol.Asset.new(1_000_000, usd)
+    let _ = db.apply_operation(.LiquidityPoolDeposit(dep))?
+    let dep2 = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep2.account = owner
+    dep2.pool = pid
+    dep2.amount_a = bitshares.protocol.Asset.new(250_000, bitshares.protocol.asset_id(0))
+    dep2.amount_b = bitshares.protocol.Asset.new(500_000, usd)
+    let _ = db.apply_operation(.LiquidityPoolDeposit(dep2))?
+    // nothing tracked until the plugin reacts to the applied block
+    assert db.lp_histories.len() == 0
+    assert db.lp_tickers.len() == 0
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    plugin.plugin_initialize(Map.new())
+    plugin.on_applied_block(mut db)
+    // create -> sequence 1, then two deposits -> 2, 3
+    assert db.lp_histories.len() == 3
+    let seqs: Vec<u64> = []
+    for id in db.lp_histories.keys() {
+        let h = db.lp_histories.lookup(id) ?? bitshares.market_history.LiquidityPoolHistoryObject {}
+        if h.pool == pid { seqs.push(h.sequence) }
+    }
+    seqs.sort_by { a, b => a.cmp(b) }
+    assert seqs.len() == 3
+    assert seqs[0] == 1
+    assert seqs[1] == 2
+    assert seqs[2] == 3
+    assert db.have_lp_ticker_meta == true
+    assert db.lp_tickers.len() == 1
+    let t = db.lp_tickers.lookup(pid) ?? bitshares.market_history.LiquidityPoolTickerObject {}
+    assert t.pool == pid
+    assert t._24h_deposit_count == 2
+    assert t.total_deposit_count == 2
+    assert t._24h_deposit_amount_a == 750_000
+    assert t._24h_deposit_amount_b == 1_500_000
+    assert t._24h_deposit_share_amount == 1_500_000
+    assert t._24h_balance_delta_a == 750_000
+    assert t._24h_balance_delta_b == 1_500_000
+    // re-notifying the same block must not double count
+    let mh = bitshares.market_history.MarketHistoryPlugin {}
+    mh.plugin_initialize(Map.new())
+    mh.on_applied_block(mut db)
+    assert db.lp_histories.len() == 3
+    let t2 = db.lp_tickers.lookup(pid) ?? bitshares.market_history.LiquidityPoolTickerObject {}
+    assert t2._24h_deposit_count == 2
+}

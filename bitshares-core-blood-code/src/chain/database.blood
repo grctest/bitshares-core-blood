@@ -54,6 +54,10 @@ pub struct Database {
     pub have_market_ticker_meta: bool = false
     pub market_ticker_meta: bitshares.market_history.MarketTickerMetaObject = bitshares.market_history.MarketTickerMetaObject {}
     pub market_history_last_op_id: u64 = 0
+    pub lp_histories: Map<bitshares.protocol.ObjectId, bitshares.market_history.LiquidityPoolHistoryObject> = Map.new()
+    pub lp_tickers: Map<bitshares.protocol.ObjectId, bitshares.market_history.LiquidityPoolTickerObject> = Map.new()
+    pub have_lp_ticker_meta: bool = false
+    pub lp_ticker_meta: bitshares.market_history.LpTickerMetaObject = bitshares.market_history.LpTickerMetaObject {}
     pub next_protocol: Map<u8, u64> = Map.new()
     pub next_impl: Map<u8, u64> = Map.new()
     pub next_market_history: Map<u8, u64> = Map.new()

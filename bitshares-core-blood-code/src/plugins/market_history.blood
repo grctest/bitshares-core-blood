@@ -53,6 +53,51 @@ pub struct LiquidityPoolTickerObject {
     pub latest: bitshares.protocol.Price = bitshares.protocol.Price {}
     pub base_volume: i64 = 0
     pub quote_volume: i64 = 0
+    // C++ liquidity_pool_ticker_object 24h / total counters.
+    pub _24h_deposit_count: u32 = 0
+    pub _24h_deposit_amount_a: i64 = 0
+    pub _24h_deposit_amount_b: i64 = 0
+    pub _24h_deposit_share_amount: i64 = 0
+    pub _24h_withdrawal_count: u32 = 0
+    pub _24h_withdrawal_amount_a: i64 = 0
+    pub _24h_withdrawal_amount_b: i64 = 0
+    pub _24h_withdrawal_share_amount: i64 = 0
+    pub _24h_withdrawal_fee_a: i64 = 0
+    pub _24h_withdrawal_fee_b: i64 = 0
+    pub _24h_exchange_a2b_count: u32 = 0
+    pub _24h_exchange_a2b_amount_a: i64 = 0
+    pub _24h_exchange_a2b_amount_b: i64 = 0
+    pub _24h_exchange_b2a_count: u32 = 0
+    pub _24h_exchange_b2a_amount_a: i64 = 0
+    pub _24h_exchange_b2a_amount_b: i64 = 0
+    pub _24h_exchange_fee_a: i64 = 0
+    pub _24h_exchange_fee_b: i64 = 0
+    pub _24h_balance_delta_a: i64 = 0
+    pub _24h_balance_delta_b: i64 = 0
+    pub total_deposit_count: u64 = 0
+    pub total_deposit_amount_a: i64 = 0
+    pub total_deposit_amount_b: i64 = 0
+    pub total_deposit_share_amount: i64 = 0
+    pub total_withdrawal_count: u64 = 0
+    pub total_withdrawal_amount_a: i64 = 0
+    pub total_withdrawal_amount_b: i64 = 0
+    pub total_withdrawal_share_amount: i64 = 0
+    pub total_withdrawal_fee_a: i64 = 0
+    pub total_withdrawal_fee_b: i64 = 0
+    pub total_exchange_a2b_count: u64 = 0
+    pub total_exchange_a2b_amount_a: i64 = 0
+    pub total_exchange_a2b_amount_b: i64 = 0
+    pub total_exchange_b2a_count: u64 = 0
+    pub total_exchange_b2a_amount_a: i64 = 0
+    pub total_exchange_b2a_amount_b: i64 = 0
+    pub total_exchange_fee_a: i64 = 0
+    pub total_exchange_fee_b: i64 = 0
+}
+
+// C++ lp_ticker_meta_object: rolling 24h window over liquidity pool history.
+pub struct LpTickerMetaObject {
+    pub rolling_min_lp_his_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub skip_min_lp_his_id: bool = false
 }
 
 pub struct LiquidityPoolHistoryObject {

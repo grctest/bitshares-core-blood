@@ -636,6 +636,254 @@ fn mh_process_fill_order(
     }
 }
 
+// C++ `market_history_plugin_impl::update_liquidity_pool_histories`.
+//
+// Records a liquidity_pool_history_object for every LP operation, keeps the
+// rolling record/seconds retention cut, and maintains the per-pool 24h/total
+// counters of liquidity_pool_ticker_object.
+fn mh_lp_pool_of(mut db: bitshares.chain.Database, oh: bitshares.chain.OperationHistoryObject) -> (bitshares.protocol.ObjectId, u64) {
+    match oh.op {
+        .LiquidityPoolCreate(o) => {
+            let _ = o
+            match oh.result {
+                .ObjectId(id) => (id, 1u64),
+                .GenericResult(r) => {
+                    if r.new_objects.len() > 0 { (r.new_objects[0], 1u64) }
+                    else { (bitshares.protocol.ObjectId { number: 0 }, 0u64) }
+                },
+                _ => (bitshares.protocol.ObjectId { number: 0 }, 0u64),
+            }
+        },
+        .LiquidityPoolDelete(o) => (o.pool, 0u64),
+        .LiquidityPoolUpdate(o) => (o.pool, 0u64),
+        .LiquidityPoolDeposit(o) => (o.pool, 0u64),
+        .LiquidityPoolWithdraw(o) => (o.pool, 0u64),
+        .LiquidityPoolExchange(o) => (o.pool, 0u64),
+        _ => (bitshares.protocol.ObjectId { number: 0 }, 0u64),
+    }
+}
+
+fn mh_lp_exchange_result(oh: bitshares.chain.OperationHistoryObject) -> Option<bitshares.protocol.GenericExchangeResult> {
+    match oh.result {
+        .ExchangeResult(r) => .Some(r.clone()),
+        _ => .None,
+    }
+}
+
+fn mh_process_lp_history(
+    mut db: bitshares.chain.Database,
+    p: MarketHistoryPlugin,
+    now: bitshares.protocol.TimePointSec,
+    oh: bitshares.chain.OperationHistoryObject
+) -> () {
+    let (pool, created_seq) = mh_lp_pool_of(mut db, oh)
+    if pool.is_null() { return }
+
+    let mut_seq = created_seq
+    if mut_seq == 0 {
+        // by_pool_seq is ordered sequence DESC, so lower_bound(pool) yields the
+        // largest existing sequence for the pool.
+        let have_seq = false
+        let max_seq: u64 = 0
+        let keys = db.lp_histories.keys()
+        for id in keys {
+            let h = db.lp_histories.lookup(id) ?? LiquidityPoolHistoryObject {}
+            if h.pool == pool {
+                if !have_seq || h.sequence > max_seq { max_seq = h.sequence; have_seq = true }
+            }
+        }
+        if have_seq { mut_seq = max_seq + 1u64 } else { mut_seq = 2u64 }
+    }
+
+    // To save new data
+    let rec = LiquidityPoolHistoryObject {}
+    rec.id = db.next_id(5, 4)
+    rec.pool = pool
+    rec.sequence = mut_seq
+    rec.time = now
+    rec.op_type = oh.op.tag().to_i64()
+    rec.op = oh.clone()
+    let new_id = rec.id
+    let new_rec = rec
+    db.lp_histories.insert(new_rec.id, new_rec)
+
+    // save a reference to the ticker meta object
+    if !db.have_lp_ticker_meta {
+        db.have_lp_ticker_meta = true
+        db.lp_ticker_meta = LpTickerMetaObject {
+            rolling_min_lp_his_id: new_id,
+            skip_min_lp_his_id: false,
+        }
+    }
+
+    // To remove old history data
+    if mut_seq > p.max_order_his_records_per_market {
+        let min_seq = mut_seq - p.max_order_his_records_per_market
+        // by_pool_seq: sequence DESC -> first entry with sequence <= min_seq
+        let have_itr = false
+        let itr_seq: u64 = 0
+        let seq_keys = db.lp_histories.keys()
+        for id in seq_keys {
+            let h = db.lp_histories.lookup(id) ?? LiquidityPoolHistoryObject {}
+            if h.pool == pool && h.sequence <= min_seq {
+                if !have_itr || h.sequence > itr_seq { itr_seq = h.sequence; have_itr = true }
+            }
+        }
+        if have_itr {
+            let max_seconds = p.max_order_his_seconds_per_market
+            let now_u = now.sec_since_epoch.to_u64()
+            let min_time: u64 = if now_u > max_seconds { now_u - max_seconds } else { 0u64 }
+            // by_pool_time: (pool, time DESC, sequence DESC)
+            let have_time = false
+            let time_itr_time: u64 = 0
+            let time_itr_seq: u64 = 0
+            let time_keys = db.lp_histories.keys()
+            for id in time_keys {
+                let h = db.lp_histories.lookup(id) ?? LiquidityPoolHistoryObject {}
+                if h.pool == pool {
+                    let t = h.time.sec_since_epoch.to_u64()
+                    if t <= min_time {
+                        if !have_time || t > time_itr_time
+                            || (t == time_itr_time && h.sequence > time_itr_seq) {
+                            have_time = true
+                            time_itr_time = t
+                            time_itr_seq = h.sequence
+                        }
+                    }
+                }
+            }
+            if have_time {
+                let to_remove: Vec<bitshares.protocol.ObjectId> = []
+                let scan = db.lp_histories.keys()
+                for id in scan {
+                    let h = db.lp_histories.lookup(id) ?? LiquidityPoolHistoryObject {}
+                    if h.pool == pool {
+                        if itr_seq <= time_itr_seq {
+                            if h.sequence <= itr_seq { to_remove.push(id) }
+                        } else {
+                            let t = h.time.sec_since_epoch.to_u64()
+                            if t < time_itr_time
+                                || (t == time_itr_time && h.sequence <= time_itr_seq) {
+                                to_remove.push(id)
+                            }
+                        }
+                    }
+                }
+                for rid in to_remove { let _ = db.lp_histories.remove(rid) }
+            }
+        }
+    }
+
+    // To update ticker data
+    if mut_seq == 1u64 {
+        // create: one ticker per pool
+        if db.lp_tickers.lookup(pool) is .None {
+            let t = LiquidityPoolTickerObject {}
+            t.id = bitshares.protocol.ObjectId { number: (5u64 << 56) | (6u64 << 48) | pool.instance() }
+            t.pool = pool
+            db.lp_tickers.insert(pool, t)
+        }
+        return
+    }
+    let ticker = match db.lp_tickers.lookup(pool) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let t = ticker
+    match oh.op {
+        .LiquidityPoolDeposit(o) => {
+            let _ = o
+            match mh_lp_exchange_result(oh) {
+                .Some(r) => {
+                    if r.paid.len() >= 2 && r.received.len() >= 1 {
+                        let paid_a = r.paid[0].amount
+                        let paid_b = r.paid[1].amount
+                        let shares = r.received[0].amount
+                        t._24h_deposit_count += 1
+                        t._24h_deposit_amount_a = mh_sat_add(t._24h_deposit_amount_a, paid_a)
+                        t._24h_deposit_amount_b = mh_sat_add(t._24h_deposit_amount_b, paid_b)
+                        t._24h_deposit_share_amount = mh_sat_add(t._24h_deposit_share_amount, shares)
+                        t._24h_balance_delta_a = mh_sat_add(t._24h_balance_delta_a, paid_a)
+                        t._24h_balance_delta_b = mh_sat_add(t._24h_balance_delta_b, paid_b)
+                        t.total_deposit_count += 1
+                        t.total_deposit_amount_a = mh_sat_add(t.total_deposit_amount_a, paid_a)
+                        t.total_deposit_amount_b = mh_sat_add(t.total_deposit_amount_b, paid_b)
+                        t.total_deposit_share_amount = mh_sat_add(t.total_deposit_share_amount, shares)
+                    }
+                },
+                .None => (),
+            }
+        },
+        .LiquidityPoolWithdraw(o) => {
+            match mh_lp_exchange_result(oh) {
+                .Some(r) => {
+                    if r.received.len() >= 2 && r.fees.len() >= 2 {
+                        let recv_a = r.received[0].amount
+                        let recv_b = r.received[1].amount
+                        let fee_a = r.fees[0].amount
+                        let fee_b = r.fees[1].amount
+                        let shares = o.share_amount.amount
+                        t._24h_withdrawal_count += 1
+                        t._24h_withdrawal_amount_a = mh_sat_add(t._24h_withdrawal_amount_a, recv_a)
+                        t._24h_withdrawal_amount_b = mh_sat_add(t._24h_withdrawal_amount_b, recv_b)
+                        t._24h_withdrawal_share_amount = mh_sat_add(t._24h_withdrawal_share_amount, shares)
+                        t._24h_withdrawal_fee_a = mh_sat_add(t._24h_withdrawal_fee_a, fee_a)
+                        t._24h_withdrawal_fee_b = mh_sat_add(t._24h_withdrawal_fee_b, fee_b)
+                        t._24h_balance_delta_a = mh_sat_sub(t._24h_balance_delta_a, recv_a)
+                        t._24h_balance_delta_b = mh_sat_sub(t._24h_balance_delta_b, recv_b)
+                        t.total_withdrawal_count += 1
+                        t.total_withdrawal_amount_a = mh_sat_add(t.total_withdrawal_amount_a, recv_a)
+                        t.total_withdrawal_amount_b = mh_sat_add(t.total_withdrawal_amount_b, recv_b)
+                        t.total_withdrawal_share_amount = mh_sat_add(t.total_withdrawal_share_amount, shares)
+                        t.total_withdrawal_fee_a = mh_sat_add(t.total_withdrawal_fee_a, fee_a)
+                        t.total_withdrawal_fee_b = mh_sat_add(t.total_withdrawal_fee_b, fee_b)
+                    }
+                },
+                .None => (),
+            }
+        },
+        .LiquidityPoolExchange(o) => {
+            match mh_lp_exchange_result(oh) {
+                .Some(r) => {
+                    if r.fees.len() >= 2 && r.received.len() >= 1 {
+                        let amount_in = o.amount_to_sell.amount - r.fees[0].amount
+                        let amount_out = r.received[0].amount + r.fees[1].amount
+                        let fee_back = r.fees[1].amount
+                        if o.amount_to_sell.asset_id < o.min_to_receive.asset_id {
+                            // pool got a, paid b
+                            t._24h_exchange_a2b_count += 1
+                            t._24h_exchange_a2b_amount_a = mh_sat_add(t._24h_exchange_a2b_amount_a, amount_in)
+                            t._24h_exchange_a2b_amount_b = mh_sat_add(t._24h_exchange_a2b_amount_b, amount_out)
+                            t._24h_exchange_fee_b = mh_sat_add(t._24h_exchange_fee_b, fee_back)
+                            t._24h_balance_delta_a = mh_sat_add(t._24h_balance_delta_a, amount_in)
+                            t._24h_balance_delta_b = mh_sat_sub(t._24h_balance_delta_b, amount_out)
+                            t.total_exchange_a2b_count += 1
+                            t.total_exchange_a2b_amount_a = mh_sat_add(t.total_exchange_a2b_amount_a, amount_in)
+                            t.total_exchange_a2b_amount_b = mh_sat_add(t.total_exchange_a2b_amount_b, amount_out)
+                            t.total_exchange_fee_b = mh_sat_add(t.total_exchange_fee_b, fee_back)
+                        } else {
+                            // pool got b, paid a
+                            t._24h_exchange_b2a_count += 1
+                            t._24h_exchange_b2a_amount_a = mh_sat_add(t._24h_exchange_b2a_amount_a, amount_out)
+                            t._24h_exchange_b2a_amount_b = mh_sat_add(t._24h_exchange_b2a_amount_b, amount_in)
+                            t._24h_exchange_fee_a = mh_sat_add(t._24h_exchange_fee_a, fee_back)
+                            t._24h_balance_delta_a = mh_sat_sub(t._24h_balance_delta_a, amount_out)
+                            t._24h_balance_delta_b = mh_sat_add(t._24h_balance_delta_b, amount_in)
+                            t.total_exchange_b2a_count += 1
+                            t.total_exchange_b2a_amount_a = mh_sat_add(t.total_exchange_b2a_amount_a, amount_out)
+                            t.total_exchange_b2a_amount_b = mh_sat_add(t.total_exchange_b2a_amount_b, amount_in)
+                            t.total_exchange_fee_a = mh_sat_add(t.total_exchange_fee_a, fee_back)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        _ => (),
+    }
+    db.lp_tickers.insert(pool, t)
+}
+
 // C++ market_history_plugin_impl::update_market_histories tail: roll the 24h
 // ticker window forward over the order-history records that just aged out.
 pub fn MarketHistoryPlugin.rollout_ticker_window(mut p: MarketHistoryPlugin, mut db: bitshares.chain.Database) -> () {
@@ -729,8 +977,130 @@ pub fn MarketHistoryPlugin.update_market_histories(mut p: MarketHistoryPlugin, m
             .FillOrder(o) => mh_process_fill_order(mut db, p, now, o),
             _ => (),
         }
+        // process liquidity pool history
+        mh_process_lp_history(mut db, p, now, oh.clone())
     }
     p.rollout_ticker_window(mut db)
+    p.rollout_lp_ticker_window(mut db)
+}
+
+// C++ update_market_histories tail for the LP ticker: walk liquidity pool history
+// objects behind rolling_min_lp_his_id and undo the aged-out contributions.
+pub fn MarketHistoryPlugin.rollout_lp_ticker_window(mut p: MarketHistoryPlugin, mut db: bitshares.chain.Database) -> () {
+    if !db.have_lp_ticker_meta { return }
+    let now_u = db.current_block_time.sec_since_epoch.to_u64()
+    let last_day: u64 = if now_u > 86400 { now_u - 86400 } else { 0u64 }
+    let mut_meta = db.lp_ticker_meta.clone()
+    let mut_skip = mut_meta.skip_min_lp_his_id
+    let mut_last_id = mut_meta.rolling_min_lp_his_id
+
+    let ids = db.lp_histories.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    let start_idx: u64 = 0
+    let found_start = false
+    let si: u64 = 0
+    while si < ids.len() {
+        if ids[si] == mut_meta.rolling_min_lp_his_id { start_idx = si; found_start = true; break }
+        si += 1
+    }
+    if !found_start { return }
+
+    let idx = start_idx
+    while idx < ids.len() {
+        let h = db.lp_histories.lookup(ids[idx]) ?? LiquidityPoolHistoryObject {}
+        if h.time.sec_since_epoch.to_u64() >= last_day { break }
+        if mut_skip && h.id == mut_meta.rolling_min_lp_his_id {
+            mut_skip = false
+        } else {
+            match db.lp_tickers.lookup(h.pool) {
+                .Some(ticker) => {
+                    let t = ticker
+                    match h.op.op {
+                        .LiquidityPoolDeposit(o) => {
+                            let _ = o
+                            match mh_lp_exchange_result(h.op) {
+                                .Some(r) => {
+                                    if r.paid.len() >= 2 && r.received.len() >= 1 {
+                                        t._24h_deposit_count -= 1
+                                        t._24h_deposit_amount_a = mh_sat_sub(t._24h_deposit_amount_a, r.paid[0].amount)
+                                        t._24h_deposit_amount_b = mh_sat_sub(t._24h_deposit_amount_b, r.paid[1].amount)
+                                        t._24h_deposit_share_amount = mh_sat_sub(t._24h_deposit_share_amount, r.received[0].amount)
+                                        t._24h_balance_delta_a = mh_sat_sub(t._24h_balance_delta_a, r.paid[0].amount)
+                                        t._24h_balance_delta_b = mh_sat_sub(t._24h_balance_delta_b, r.paid[1].amount)
+                                    }
+                                },
+                                .None => (),
+                            }
+                        },
+                        .LiquidityPoolWithdraw(o) => {
+                            match mh_lp_exchange_result(h.op) {
+                                .Some(r) => {
+                                    if r.received.len() >= 2 && r.fees.len() >= 2 {
+                                        t._24h_withdrawal_count -= 1
+                                        t._24h_withdrawal_amount_a = mh_sat_sub(t._24h_withdrawal_amount_a, r.received[0].amount)
+                                        t._24h_withdrawal_amount_b = mh_sat_sub(t._24h_withdrawal_amount_b, r.received[1].amount)
+                                        t._24h_withdrawal_share_amount = mh_sat_sub(t._24h_withdrawal_share_amount, o.share_amount.amount)
+                                        t._24h_withdrawal_fee_a = mh_sat_sub(t._24h_withdrawal_fee_a, r.fees[0].amount)
+                                        t._24h_withdrawal_fee_b = mh_sat_sub(t._24h_withdrawal_fee_b, r.fees[1].amount)
+                                        t._24h_balance_delta_a = mh_sat_add(t._24h_balance_delta_a, r.received[0].amount)
+                                        t._24h_balance_delta_b = mh_sat_add(t._24h_balance_delta_b, r.received[1].amount)
+                                    }
+                                },
+                                .None => (),
+                            }
+                        },
+                        .LiquidityPoolExchange(o) => {
+                            match mh_lp_exchange_result(h.op) {
+                                .Some(r) => {
+                                    if r.fees.len() >= 2 && r.received.len() >= 1 {
+                                        let amount_in = o.amount_to_sell.amount - r.fees[0].amount
+                                        let amount_out = r.received[0].amount + r.fees[1].amount
+                                        let fee_back = r.fees[1].amount
+                                        if o.amount_to_sell.asset_id < o.min_to_receive.asset_id {
+                                            t._24h_exchange_a2b_count -= 1
+                                            t._24h_exchange_a2b_amount_a = mh_sat_sub(t._24h_exchange_a2b_amount_a, amount_in)
+                                            t._24h_exchange_a2b_amount_b = mh_sat_sub(t._24h_exchange_a2b_amount_b, amount_out)
+                                            t._24h_exchange_fee_b = mh_sat_sub(t._24h_exchange_fee_b, fee_back)
+                                            t._24h_balance_delta_a = mh_sat_sub(t._24h_balance_delta_a, amount_in)
+                                            t._24h_balance_delta_b = mh_sat_add(t._24h_balance_delta_b, amount_out)
+                                        } else {
+                                            t._24h_exchange_b2a_count -= 1
+                                            t._24h_exchange_b2a_amount_a = mh_sat_sub(t._24h_exchange_b2a_amount_a, amount_out)
+                                            t._24h_exchange_b2a_amount_b = mh_sat_sub(t._24h_exchange_b2a_amount_b, amount_in)
+                                            t._24h_exchange_fee_a = mh_sat_sub(t._24h_exchange_fee_a, fee_back)
+                                            t._24h_balance_delta_a = mh_sat_add(t._24h_balance_delta_a, amount_out)
+                                            t._24h_balance_delta_b = mh_sat_sub(t._24h_balance_delta_b, amount_in)
+                                        }
+                                    }
+                                },
+                                .None => (),
+                            }
+                        },
+                        _ => (),
+                    }
+                    db.lp_tickers.insert(h.pool, t)
+                },
+                .None => (),
+            }
+        }
+        mut_last_id = h.id
+        idx += 1
+    }
+
+    if idx < ids.len() {
+        if ids[idx] != db.lp_ticker_meta.rolling_min_lp_his_id {
+            mut_meta.rolling_min_lp_his_id = ids[idx]
+            mut_meta.skip_min_lp_his_id = false
+            db.lp_ticker_meta = mut_meta
+        }
+    } else {
+        if !db.lp_ticker_meta.skip_min_lp_his_id
+            || mut_last_id != db.lp_ticker_meta.rolling_min_lp_his_id {
+            mut_meta.rolling_min_lp_his_id = mut_last_id
+            mut_meta.skip_min_lp_his_id = true
+            db.lp_ticker_meta = mut_meta
+        }
+    }
 }
 
 pub fn MarketHistoryPlugin.on_applied_block(mut p: MarketHistoryPlugin, mut db: bitshares.chain.Database) {
