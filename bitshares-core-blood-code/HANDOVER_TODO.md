@@ -8,7 +8,7 @@ Focus: **what to do next**. Past work is only referenced where it sets up the ne
 cd /workspace/bitshares-core-blood/bitshares-core-blood-code
 export PATH="$HOME/.blood/bin:$PATH"          # blood 0.0.30 lives in ~/.blood/bin
 blood check src/<file>.blood                  # fast type check of one file
-blood test --engine vm .                      # full suite: 250 pass, 2 skipped
+blood test --engine vm .                      # full suite: 262 pass, 2 skipped
 blood test --engine vm tests/<file>.blood     # one file
 blood test --engine vm -k '<name>'            # one test
 ```

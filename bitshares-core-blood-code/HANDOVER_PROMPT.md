@@ -29,7 +29,7 @@ blood test --engine vm tests/bsrm_tests.blood      # one test file
 blood test --engine vm .                           # whole suite
 ```
 
-Baseline right now: **250 passed, 2 skipped, 0 failed**. Keep it that way.
+Baseline right now: **262 passed, 2 skipped, 0 failed**. Keep it that way.
 `blood` is v0.0.30; `blood --help` if you need a new subcommand.
 
 ## Hard constraints

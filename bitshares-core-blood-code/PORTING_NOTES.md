@@ -545,3 +545,99 @@ Applied high-priority fixes from `AUDIT_REMAINING.md`:
 
 - Not yet ported from the same C++ function: `update_liquidity_pool_histories`
   (LP history objects / LP ticker 24 h counters, `lp_ticker_meta_object` roll-out).
+
+### P3 market_history: liquidity pool histories (C++ update_liquidity_pool_histories)
+
+- `LiquidityPoolTickerObject` gained the full C++ 24h/total counter set (deposit/withdrawal/
+  exchange counts, amounts, fees, balance deltas) and `LpTickerMetaObject`
+  (`rolling_min_lp_his_id`/`skip_min_lp_his_id`) was added.
+- `mh_process_lp_history` ports C++ `update_liquidity_pool_histories`: records a
+  `liquidity_pool_history_object` per LP op (create → sequence 1 from the create result,
+  otherwise max sequence + 1 or 2), keeps the rolling record/seconds retention cut (both
+  C++ branches, `by_pool_seq`/`by_pool_time` descending orders), creates the per-pool
+  ticker, and applies the deposit/withdraw/exchange counter updates.
+- `rollout_lp_ticker_window` ports the LP half of the 24h ticker roll-out in
+  `update_market_histories` (undo aged-out contributions, advance the meta cursor with the
+  C++ skip rule).
+- `Database` gained `lp_histories`, `lp_tickers`, `lp_ticker_meta`, `have_lp_ticker_meta`.
+- Test: `tests/plugins_tests.blood` — "market history plugin on_applied_block records
+  liquidity pool history and ticker counters".
+
+### P3 account_history: C++ pruning semantics + record_operation parity fix
+
+- `AccountHistoryPlugin.get_max_ops_to_keep` ports the C++ helper: extended history is
+  selected by account id **or by the account's registrar**, and the limit is
+  `max(max_ops_per_account, extended_max_ops_per_account)` when extended; 0 means keep 1.
+- `on_applied_block` now ports `remove_old_histories_by_account`: per-account sequence-ordered
+  pruning, never removes `most_recent_op`, the C++ block-age rule
+  (`op.block_num > latest_block_number_to_remove && removed_ops >= num_to_remove_by_blks`
+  stops), `stats.removed_ops` update, `next` pointer clear on the new oldest entry, and
+  `check_and_remove_op_history_obj` for `partial_operations`.
+- **Parity bug fixed in `Database.record_operation`**: account-history entries used a 0-based
+  `sequence` copied from `total_ops` before incrementing, set `most_recent_op` to the
+  *operation history* id instead of the *account history* id, and always wrote `next = 0`.
+  Now it matches C++ `add_account_history` (sequence = total_ops + 1, next = previous
+  most_recent_op, then stats.most_recent_op = the new account_history id).
+- Test: `tests/plugins_tests.blood` — "account history plugin pruning respects limits and
+  registrar extended history".
+
+### P3 grouped_orders: C++ limit_order_group_index + api limit
+
+- Ported the C++ secondary-index grouping: key `(group, min_price)` ordered group ascending
+  and **price descending**, `limit_order_group_index_insert` / `_remove` with the exact
+  capping, `update_max`, re-keying and `check_previous` branches, `remove_empty` semantics,
+  and `build_group_index` (= `plugin_startup` replay in by-id order).
+- `compute_limit_order_groups` / `get_grouped_orders` now use that index; `OrdersApi`
+  enforces `limit <= api_limit_get_grouped_limit_orders` (default 101) and gained the field.
+- Tests: `tests/plugins_tests.blood` ("grouped orders index folds orders by price band") and
+  `tests/app_api_extra_tests.blood` ("orders api grouped limit orders enforces configured
+  limit") — ported from C++ `grouped_orders_api_tests.cpp`.
+
+### P3 debug_witness: json object stream
+
+- Ported `on_applied_block` (`{"bn":N}`), `on_removed_objects` (`{"id":"X.Y.Z"}`),
+  `on_changed_objects` (id-only records — Blood has no generic chain-object→json serializer
+  yet, noted as a remaining gap), stream buffer/flush counter, `get_json_object_stream`, and
+  `cleanup` closing the stream. Test in `tests/plugins_tests.blood`.
+
+### P5 test parity: login_api_tests (api-access permission model)
+
+- `LoginApi` now matches C++ `login_api`: `allowed_apis` from the api-access entry,
+  `login` verifies `sha256(password + base64(salt))` against `password_hash_b64` (with `"*"`
+  accepting any password, plus a plaintext fallback for entries created in Blood code),
+  `logout` clears the set, `get_config` requires a non-empty set, and every api getter
+  (`database`/`history`/`block`/`network_broadcast`/`network_node`/`crypto`/`asset`/`orders`/
+  `debug`/`custom_operations`) checks its own api name (all now `fails AssertionFailed`).
+- `Application.get_api_access_info` gained the C++ `"*"` wildcard fallback, and
+  `ApiAccessInfo` gained `password_hash_b64`/`password_salt_b64`.
+- Tests: two tests in `tests/app_api_extra_tests.blood` ported from `login_api_tests.cpp`.
+
+### P3 witness: block production condition gating
+
+- Added `BlockProductionCondition` and `WitnessPlugin.maybe_produce_block_checked`, porting
+  C++ `maybe_produce_block`: `not_synced` → `not_time_yet` → `not_my_turn` →
+  `no_private_key` → `low_participation` → `lag` (> 2500 ms) → `no_network` → `produced`,
+  plus `witness_ids` option parsing and the `has_p2p_node` hook. Test in
+  `tests/plugins_tests.blood`.
+
+### P5 test parity: asset_tests / asset_api_tests
+
+- `AssetApi.get_asset_holders` enforces `limit <= api_limit_get_asset_holders` (new field,
+  default 100). Tests in `tests/asset_tests.blood` (amount_to_string for all 19 precisions
+  positive/negative; holder ordering + limit) ported from `asset_tests.cpp` /
+  `asset_api_tests.cpp`.
+
+### P5 test parity: app_util_tests + C++ util parity
+
+- `src/app/util.blood` ported to C++ `app/util.cpp`: `uint128_amount_to_string` now takes a
+  `U128`, formats from the decimal string and **trims trailing zeros**; `price_to_string`
+  asserts (non-negative amounts, precision ≤ 19), handles `quote == 0` as
+  `max_int64 / 1`, scales by 10^19 and formats with `19 + base_precision - quote_precision`;
+  `price_diff_percent_string` uses a 256-bit intermediate (`U256` mul/div helpers) with the
+  C++ `to_capped_128` cap.
+- Call sites (`database_api_missing`, `database_api_plugins`, `wallet_results`) tolerate an
+  invalid price with an empty string (C++ would throw; those API functions have no `fails`).
+- Tests: `tests/app_util_tests.blood` ports the C++ vectors (precisions 0/1/2/3/9/19/20/38/
+  40/127, u64/u128 extremes, price_to_string verify + throw cases).
+
+Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .` clean).
