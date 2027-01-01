@@ -468,54 +468,127 @@ pub struct LoginApi {
     pub app: Application = Application {}
     pub logged_in: bool = false
     pub logged_in_user: str = ""
+    // C++ login_api::_allowed_apis (from the api-access permission map entry)
+    pub allowed_apis: Vec<str> = []
 }
 
+fn login_api_allowed(api: LoginApi, name: str) -> bool {
+    for a in api.allowed_apis { if a == name { return true } }
+    false
+}
+
+// C++ login_api::login(const optional<string>&, const optional<string>&)
 pub fn LoginApi.login(mut api: LoginApi, user: str, password: str) -> bool {
-    let required = api.app.get_api_access_info(user)
-    match required {
+    match api.app.get_api_access_info(user) {
+        .None => api.logout(),
         .Some(info) => {
-            if password != info.password { return false }
+            // C++: if password_hash_b64 != "*" verify sha256(password + salt);
+            // Blood also accepts plaintext entries created in code (no hash fields).
+            if info.password_hash_b64 == "*" {
+                // any password is accepted
+            } else if info.password_hash_b64.len() > 0 {
+                let ok = try {
+                    let hash_bytes = std.enc.base64_decode_vec(
+                        std.bytes.of_str(info.password_hash_b64).view_of(), std.enc.Base64.Standard)?
+                    if hash_bytes.len() != 32 { false } else {
+                        let salt_bytes = std.enc.base64_decode_vec(
+                            std.bytes.of_str(info.password_salt_b64).view_of(), std.enc.Base64.Standard)?
+                        let material = std.bytes.Bytes.new()
+                        for b in std.bytes.of_str(password) { material.push_byte(b) }
+                        for b in salt_bytes { material.push_byte(b) }
+                        let digest = std.crypto.sha256(material.view_of())
+                        let same = true
+                        let k: u64 = 0
+                        while k < 32 {
+                            if digest[k] != hash_bytes[k] { same = false }
+                            k += 1
+                        }
+                        same
+                    }
+                } catch { _ => false }
+                if !ok { return api.logout() }
+            } else if info.password.len() > 0 && password != info.password {
+                // plaintext fallback for api-access entries created in Blood code
+                return api.logout()
+            }
+            api.allowed_apis = info.allowed_apis.clone()
+            api.logged_in = true
+            api.logged_in_user = user.clone()
+            true
         },
-        .None => (),
     }
-    api.logged_in = true
-    api.logged_in_user = user.clone()
-    true
 }
 
 pub fn LoginApi.logout(mut api: LoginApi) -> bool {
     api.logged_in = false
     api.logged_in_user = ""
+    api.allowed_apis = []
     false
 }
 
 pub fn LoginApi.get_info(api: LoginApi) -> str { api.app.get_node_info() }
-pub fn LoginApi.get_config(api: LoginApi) -> ApplicationOptions { api.app.get_options() }
 
-pub fn LoginApi.get_available_api_sets(api: LoginApi) -> Vec<str> {
-    let _ = api
-    ["login", "block", "network_broadcast", "database", "history", "network_node", "crypto", "asset", "orders", "debug", "custom_operations"]
+// C++: FC_ASSERT( !_allowed_apis.empty(), "Access denied, please login" )
+pub fn LoginApi.get_config(api: LoginApi) -> ApplicationOptions fails { bitshares.protocol.AssertionFailed } {
+    if api.allowed_apis.len() == 0 {
+        fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "Access denied, please login")
+    }
+    api.app.get_options()
 }
 
-pub fn LoginApi.block(api: LoginApi) -> BlockApi { BlockApi { db: api.app.database.clone() } }
-pub fn LoginApi.network_broadcast(api: LoginApi) -> NetworkBroadcastApi { NetworkBroadcastApi { db: api.app.database.clone() } }
-pub fn LoginApi.database(api: LoginApi) -> DatabaseApi { DatabaseApi { db: api.app.database.clone(), app_options: api.app.options.clone() } }
-pub fn LoginApi.history(api: LoginApi) -> HistoryApi { HistoryApi { db: api.app.database.clone() } }
-pub fn LoginApi.network_node(api: LoginApi) -> NetworkNodeApi { NetworkNodeApi {} }
-pub fn LoginApi.crypto(api: LoginApi) -> CryptoApi { CryptoApi {} }
-pub fn LoginApi.asset(api: LoginApi) -> AssetApi { AssetApi { db: api.app.database.clone() } }
-pub fn LoginApi.orders(api: LoginApi) -> OrdersApi { OrdersApi { db: api.app.database.clone() } }
-pub fn LoginApi.debug(api: LoginApi) -> bitshares.debug_witness.DebugApi { bitshares.debug_witness.DebugApi.new(api.app.database.clone()) }
-pub fn LoginApi.custom_operations(api: LoginApi) -> CustomOperationsApi { CustomOperationsApi { db: api.app.database.clone() } }
-pub fn LoginApi.dummy(api: LoginApi) -> DummyApi { let _ = api; DummyApi {} }
-pub fn LoginApi.is_database_api_allowed(api: LoginApi) -> bool {
-    match api.app.get_api_access_info(api.logged_in_user) {
-        .None => true,
-        .Some(info) => {
-            for a in info.allowed_apis {
-                if a == "database" || a == "database_api" || a == "*" { return true }
-            }
-            false
-        },
+pub fn LoginApi.get_available_api_sets(api: LoginApi) -> Vec<str> {
+    api.allowed_apis.clone()
+}
+
+fn login_api_check(api: LoginApi, api_name: str) -> () fails { bitshares.protocol.AssertionFailed } {
+    if !login_api_allowed(api, api_name) {
+        fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "Access denied")
     }
+}
+
+pub fn LoginApi.block(api: LoginApi) -> BlockApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "block_api")?
+    BlockApi { db: api.app.database.clone() }
+}
+pub fn LoginApi.network_broadcast(api: LoginApi) -> NetworkBroadcastApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "network_broadcast_api")?
+    NetworkBroadcastApi { db: api.app.database.clone() }
+}
+pub fn LoginApi.database(api: LoginApi) -> DatabaseApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "database_api")?
+    DatabaseApi { db: api.app.database.clone(), app_options: api.app.options.clone() }
+}
+pub fn LoginApi.history(api: LoginApi) -> HistoryApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "history_api")?
+    HistoryApi { db: api.app.database.clone() }
+}
+pub fn LoginApi.network_node(api: LoginApi) -> NetworkNodeApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "network_node_api")?
+    NetworkNodeApi {}
+}
+pub fn LoginApi.crypto(api: LoginApi) -> CryptoApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "crypto_api")?
+    CryptoApi {}
+}
+pub fn LoginApi.asset(api: LoginApi) -> AssetApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "asset_api")?
+    AssetApi { db: api.app.database.clone() }
+}
+pub fn LoginApi.orders(api: LoginApi) -> OrdersApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "orders_api")?
+    OrdersApi { db: api.app.database.clone() }
+}
+pub fn LoginApi.debug(api: LoginApi) -> bitshares.debug_witness.DebugApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "debug_api")?
+    bitshares.debug_witness.DebugApi.new(api.app.database.clone())
+}
+pub fn LoginApi.custom_operations(api: LoginApi) -> CustomOperationsApi fails { bitshares.protocol.AssertionFailed } {
+    login_api_check(api, "custom_operations_api")?
+    CustomOperationsApi { db: api.app.database.clone() }
+}
+pub fn LoginApi.dummy(api: LoginApi) -> DummyApi { let _ = api; DummyApi {} }
+
+// C++ login_api::is_database_api_allowed
+pub fn LoginApi.is_database_api_allowed(api: LoginApi) -> bool {
+    login_api_allowed(api, "database_api")
 }

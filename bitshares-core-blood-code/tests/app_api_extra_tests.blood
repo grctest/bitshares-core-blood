@@ -146,26 +146,72 @@ test "dummy and login api surface" {
     assert !dapi.dummy()
     let app = bitshares.app.Application.new()
     let lapi = bitshares.app.LoginApi { app: app }
+    // no api-access entries -> login fails and nothing is allowed
+    assert !lapi.login("user", "pass")
+    assert lapi.get_available_api_sets().len() == 0
+    assert !lapi.is_database_api_allowed()
+    let refused_config = try { let _ = lapi.get_config()?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert refused_config
+    // configure a permission entry like C++ api-access.json
+    let info = bitshares.app.ApiAccessInfo {}
+    info.username = "user".clone()
+    info.password = "pass".clone()
+    info.allowed_apis = ["database_api", "history_api", "block_api", "network_broadcast_api", "network_node_api",
+                         "crypto_api", "asset_api", "orders_api", "debug_api", "custom_operations_api"]
+    lapi.app.set_api_access_info("user", info)
+    assert lapi.login("user", "wrong") == false
+    assert lapi.get_available_api_sets().len() == 0
     assert lapi.login("user", "pass")
-    assert !lapi.logout()
     assert lapi.get_info().len() > 0
-    assert lapi.get_config().api_limit_get_account_history == 100
-    assert lapi.get_available_api_sets().len() == 11
+    assert lapi.get_config()?.api_limit_get_account_history == 100
+    assert lapi.get_available_api_sets().len() == 10
     assert lapi.is_database_api_allowed()
-    assert lapi.get_available_api_sets().contains("database")
-    let _ = lapi.block()
-    let _ = lapi.network_broadcast()
-    let _ = lapi.database()
-    let _ = lapi.history()
-    let _ = lapi.network_node()
-    let _ = lapi.crypto()
-    let _ = lapi.asset()
-    let _ = lapi.orders()
-    let _ = lapi.debug()
-    let _ = lapi.custom_operations()
-    let _ = lapi.dummy()
-    let hist = bitshares.app.HistoryApi { db: bitshares.chain.Database.new() }
-    assert hist.get_liquidity_pool_history_by_sequence(bitshares.protocol.ObjectId { number: 1 }, .None, .None, .Some(10), .None).len() == 0
+    assert lapi.get_available_api_sets().contains("database_api")
+    assert !lapi.logout()
+    assert lapi.get_available_api_sets().len() == 0
+    assert !lapi.is_database_api_allowed()
+    // after logout every api set is denied again
+    let denied_orders = try { let _ = lapi.orders()?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert denied_orders
+}
+
+test "login api enforces per-api permissions and wildcard fallback" {
+    let app = bitshares.app.Application.new()
+    let lapi = bitshares.app.LoginApi { app: app }
+    // C++ database_fixture api-access.json: a "*" wildcard entry with three api sets
+    let wildcard = bitshares.app.ApiAccessInfo {}
+    wildcard.username = "*".clone()
+    wildcard.password_hash_b64 = "*".clone()
+    wildcard.password_salt_b64 = "*".clone()
+    wildcard.allowed_apis = ["database_api", "network_broadcast_api", "history_api"]
+    lapi.app.set_api_access_info("*", wildcard)
+    assert lapi.login("", "")
+    assert lapi.get_available_api_sets().len() == 3
+    assert lapi.database()?.app_options.api_limit_get_account_history == 100
+    let _ = lapi.history()?
+    let _ = lapi.network_broadcast()?
+    // not allowed for the wildcard entry
+    let denied_node = try { let _ = lapi.network_node()?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert denied_node
+    let denied_orders = try { let _ = lapi.orders()?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert denied_orders
+    // a named user overrides the wildcard: history_api only
+    let user2 = bitshares.app.ApiAccessInfo {}
+    user2.username = "user2".clone()
+    user2.password = "superpassword2".clone()
+    user2.allowed_apis = ["history_api"]
+    lapi.app.set_api_access_info("user2", user2)
+    assert lapi.login("user2", "superpassword2")
+    assert lapi.get_available_api_sets().len() == 1
+    let _ = lapi.history()?
+    let denied_db = try { let _ = lapi.database()?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert denied_db
+    // wrong password clears the allowed set
+    assert !lapi.login("user2", "superpassword3")
+    assert lapi.get_available_api_sets().len() == 0
+    let denied_hist = try { let _ = lapi.history()?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert denied_hist
+    assert lapi.logout() == false
 }
 
 test "orders api grouped limit orders enforces configured limit" {

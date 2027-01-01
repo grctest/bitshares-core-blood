@@ -50,6 +50,9 @@ pub struct ApiAccessInfo {
     pub username: str = ""
     pub password: str = ""
     pub allowed_apis: Vec<str> = []
+    // C++ api-access.json fields: base64-encoded sha256(password + salt) and salt
+    pub password_hash_b64: str = ""
+    pub password_salt_b64: str = ""
 }
 
 pub struct ApiAccess {
@@ -122,7 +125,13 @@ pub fn Application.set_api_limit(mut app: Application) -> () {
     app.options.api_limit_get_account_history = 100
 }
 pub fn Application.set_block_production(mut app: Application, producing: bool) { app.producing_blocks = producing }
-pub fn Application.get_api_access_info(app: Application, username: str) -> Option<ApiAccessInfo> { app.api_access.permission_map.lookup_str(username) }
+pub fn Application.get_api_access_info(app: Application, username: str) -> Option<ApiAccessInfo> {
+    // C++ application_impl::get_api_access_info: exact match, else the "*" wildcard entry
+    match app.api_access.permission_map.lookup_str(username) {
+        .Some(info) => .Some(info),
+        .None => app.api_access.permission_map.lookup_str("*"),
+    }
+}
 pub fn Application.set_api_access_info(mut app: Application, username: str, info: ApiAccessInfo) { app.api_access.permission_map.insert(username.clone(), info.clone()) }
 pub fn Application.is_finished_syncing(app: Application) -> bool { app.finished_syncing }
 pub fn Application.get_options(app: Application) -> ApplicationOptions { app.options.clone() }
