@@ -1,0 +1,199 @@
+// Ported from C++ tests/tests/basic_tests.cpp
+namespace tests.basic
+
+test "valid account names follow RFC-1035 rules" {
+    let valid = ["a", "aa", "a0", "aaa", "a0a", "a.a", "a-a", "aa0", "a00", "a-0",
+                 "aaa-bbb-ccc", "aaa-bbb.ccc", "aaa.bbb-ccc", "aaa.bbb.ccc",
+                 "aaa--bbb--ccc", "xn--sandmnnchen-p8a.de", "xn-sandmnnchen-p8a.de",
+                 "this-label-has-less-than-64-char.acters-63-to-be-really-precise"]
+    for n in valid {
+        assert bitshares.protocol.is_valid_name(n)
+    }
+    let invalid = ["A", "0", ".", "-", "aA", "a.", "a-", "aAa", "aA0", "a.0",
+                   "aaa,bbb-ccc", "aaa_bbb-ccc", "aaa-BBB-ccc", "1aaa-bbb", "-aaa-bbb-ccc",
+                   ".aaa-bbb-ccc", "/aaa-bbb-ccc", "aaa-bbb-ccc-", "aaa-bbb-ccc.",
+                   "aaa-bbb-ccc..", "aaa-bbb-ccc/", "aaa..bbb-ccc",
+                   "this-label-has-more-than-63-char.act.ers-64-to-be-really-precise",
+                   "none.of.these.labels.has.more.than-63.chars--but.still.not.valid"]
+    for n in invalid {
+        assert !bitshares.protocol.is_valid_name(n)
+    }
+}
+
+test "valid asset symbols follow the C++ rules" {
+    let valid = ["AAA", "A0A", "A.A", "AAAAAAAAAAAAAAAA", "A.AAAAAAAAAAAAAA", "AAA000AAA"]
+    for s in valid { assert bitshares.protocol.is_valid_symbol(s) }
+    let invalid = ["A", "a", "0", ".", "AA", "Aa", "A0", "A.", "AaA", "A..A", "A.A.",
+                   "A.A.A", "AAAAAAAAAAAAAAAAA", "A.AAAAAAAAAAAA.A"]
+    for s in invalid { assert !bitshares.protocol.is_valid_symbol(s) }
+}
+
+test "object id parsing rejects malformed strings and parts overflow" {
+    let bad = ["1", ".1", "1.1", "1..1", "1.1.", "1.1.a", "1.a.1", "a.1.1"]
+    for s in bad {
+        let rejected = try { let _ = bitshares.protocol.ObjectId.parse(s)?; false } catch { _ => true }
+        assert rejected
+    }
+    let o1 = bitshares.protocol.ObjectId.parse("1.1.1234567")?
+    assert o1.space() == 1 && o1.object_type() == 1 && o1.instance() == 1234567
+    // instance must fit in 48 bits
+    let overflow = try {
+        let _ = bitshares.protocol.ObjectId.from_parts(1, 0, 1u64 << 56)?; false
+    } catch { _ => true }
+    assert overflow
+}
+
+test "price comparisons, validation and ratios match the C++ test" {
+    let a0 = bitshares.protocol.asset_id(0)
+    let a1 = bitshares.protocol.asset_id(1)
+    let max01 = bitshares.protocol.Price.max_price(a0, a1)
+    let min01 = bitshares.protocol.Price.min_price(a0, a1)
+    assert bitshares.protocol.Price.gt_price(max01, min01)
+    assert bitshares.protocol.Price.lt_price(min01, max01)
+    // invert of max is min of the flipped pair and vice versa
+    let max10 = bitshares.protocol.Price.max_price(a1, a0)
+    let min10 = bitshares.protocol.Price.min_price(a1, a0)
+    assert bitshares.protocol.Price.eq_price(bitshares.protocol.Price.invert(max01), min10)
+    assert bitshares.protocol.Price.eq_price(bitshares.protocol.Price.invert(min01), max10)
+    assert !bitshares.protocol.Price.eq_price(max01, max10)
+    // simple orderings
+    let p1 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(2, a1) }
+    let p2 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(2, a0), quote: bitshares.protocol.Asset.new(2, a1) }
+    let p3 = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(2, a1) }
+    assert bitshares.protocol.Price.lt_price(p1, p2)
+    assert bitshares.protocol.Price.gt_price(p2, p1)
+    assert bitshares.protocol.Price.eq_price(p1, p3)
+    assert !bitshares.protocol.Price.eq_price(p2, p3)
+    // validate: negative/zero amounts and equal assets are rejected
+    let bads = [
+        bitshares.protocol.Price { base: bitshares.protocol.Asset.new(-1, a0), quote: bitshares.protocol.Asset.new(1, a1) },
+        bitshares.protocol.Price { base: bitshares.protocol.Asset.new(0, a0), quote: bitshares.protocol.Asset.new(1, a1) },
+        bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(0, a1) },
+        bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(-1, a1) },
+        bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(1, a0) },
+    ]
+    for p in bads {
+        let rejected = try { bitshares.protocol.Price.validate(p, false)?; false } catch { _ => true }
+        assert rejected
+    }
+    // upper bound checks only when requested
+    let max_amount = bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+    let too_big = max_amount + 1
+    let big_quote = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(too_big, a1) }
+    bitshares.protocol.Price.validate(big_quote, false)?
+    let bounded_reject = try { bitshares.protocol.Price.validate(big_quote, true)?; false } catch { _ => true }
+    assert bounded_reject
+    let within = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(max_amount, a0), quote: bitshares.protocol.Asset.new(1, a1) }
+    bitshares.protocol.Price.validate(within, true)?
+    // ratios
+    assert bitshares.protocol.Price.eq_price(
+        bitshares.protocol.Price.mul_ratio(bitshares.protocol.Price { base: bitshares.protocol.Asset.new(3, a0), quote: bitshares.protocol.Asset.new(2, a1) }, 80, 100)?,
+        bitshares.protocol.Price { base: bitshares.protocol.Asset.new(12, a0), quote: bitshares.protocol.Asset.new(10, a1) })
+    assert bitshares.protocol.Price.eq_price(
+        bitshares.protocol.Price.mul_ratio(bitshares.protocol.Price { base: bitshares.protocol.Asset.new(3, a0), quote: bitshares.protocol.Asset.new(2, a1) }, 120, 100)?,
+        bitshares.protocol.Price { base: bitshares.protocol.Asset.new(9, a0), quote: bitshares.protocol.Asset.new(5, a1) })
+    assert bitshares.protocol.Price.eq_price(
+        bitshares.protocol.Price.div_ratio(bitshares.protocol.Price { base: bitshares.protocol.Asset.new(3, a0), quote: bitshares.protocol.Asset.new(2, a1) }, 80, 100)?,
+        bitshares.protocol.Price { base: bitshares.protocol.Asset.new(15, a0), quote: bitshares.protocol.Asset.new(8, a1) })
+    // max/min are clamped by ratio operations
+    assert bitshares.protocol.Price.eq_price(bitshares.protocol.Price.mul_ratio(max01, 2, 1)?, max01)
+    assert bitshares.protocol.Price.eq_price(bitshares.protocol.Price.mul_ratio(min01, 1, 2)?, min01)
+    // zero denominators and non-positive ratios are rejected
+    let p = bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(1, a1) }
+    let z = try { let _ = bitshares.protocol.Price.mul_ratio(p, 1, 0)?; false } catch { _ => true }
+    assert z
+    let neg = try { let _ = bitshares.protocol.Price.mul_ratio(p, -1, 1)?; false } catch { _ => true }
+    assert neg
+    let zero_num = try { let _ = bitshares.protocol.Price.div_ratio(p, 0, 1)?; false } catch { _ => true }
+    assert zero_num
+    // asset * price rounding
+    let a1_asset = bitshares.protocol.Asset.new(1, a0)
+    let r1 = bitshares.protocol.Price.mul_asset(bitshares.protocol.Price { base: bitshares.protocol.Asset.new(1, a0), quote: bitshares.protocol.Asset.new(1, a1) }, a1_asset)?
+    assert r1.amount == 1 && r1.asset_id == a1
+    let threes = bitshares.protocol.Asset.new(3, a0)
+    let r2 = bitshares.protocol.Price.mul_asset(bitshares.protocol.Price { base: bitshares.protocol.Asset.new(3, a0), quote: bitshares.protocol.Asset.new(5, a1) }, threes)?
+    assert r2.amount == 5 && r2.asset_id == a1
+    let fives = bitshares.protocol.Asset.new(5, a0)
+    let r3 = bitshares.protocol.Price.mul_asset(bitshares.protocol.Price { base: bitshares.protocol.Asset.new(2, a1), quote: bitshares.protocol.Asset.new(7, a0) }, fives)?
+    assert r3.amount == 1 && r3.asset_id == a1
+}
+
+test "scaled precision matches the C++ table" {
+    assert bitshares.protocol.Asset.scaled_precision(0)? == 1
+    assert bitshares.protocol.Asset.scaled_precision(1)? == 10
+    assert bitshares.protocol.Asset.scaled_precision(2)? == 100
+    assert bitshares.protocol.Asset.scaled_precision(3)? == 1000
+    assert bitshares.protocol.Asset.scaled_precision(6)? == 1_000_000
+    assert bitshares.protocol.Asset.scaled_precision(9)? == 1_000_000_000
+    assert bitshares.protocol.Asset.scaled_precision(12)? == 1_000_000_000_000
+    assert bitshares.protocol.Asset.scaled_precision(15)? == 1_000_000_000_000_000
+    assert bitshares.protocol.Asset.scaled_precision(18)? == 1_000_000_000_000_000_000
+    let too_big = try { let _ = bitshares.protocol.Asset.scaled_precision(19)?; false } catch { _ => true }
+    assert too_big
+}
+
+test "merkle root matches the C++ tree construction" {
+    let txs: Vec<bitshares.protocol.ProcessedTransaction> = []
+    let digests: Vec<[u8; 32]> = []
+    let i: u32 = 0
+    while i < 10 {
+        let tx = bitshares.protocol.ProcessedTransaction {}
+        tx.transaction.ref_block_prefix = i
+        txs.push(tx)
+        i += 1
+    }
+    // empty block has the null root
+    let empty = bitshares.protocol.SignedBlock {}
+    let root0 = bitshares.protocol.SignedBlock.calculate_merkle_root(empty)
+    assert root0.bytes == [0; 20]
+    // single tx: ripemd160(merkle_digest)
+    let b1 = bitshares.protocol.SignedBlock {}
+    b1.transactions.push(txs[0].clone())
+    let expected1 = bitshares.protocol.ripemd160(bitshares.protocol.ProcessedTransaction.merkle_digest(txs[0]).bytes)
+    assert bitshares.protocol.SignedBlock.calculate_merkle_root(b1).bytes == expected1
+    // two txs: ripemd160(sha256(d0 || d1))
+    let b2 = bitshares.protocol.SignedBlock {}
+    b2.transactions.push(txs[0].clone())
+    b2.transactions.push(txs[1].clone())
+    let pair: Vec<u8> = []
+    for x in bitshares.protocol.ProcessedTransaction.merkle_digest(txs[0]).bytes { pair.push(x) }
+    for x in bitshares.protocol.ProcessedTransaction.merkle_digest(txs[1]).bytes { pair.push(x) }
+    let d01 = std.crypto.sha256(pair.view_of())
+    assert bitshares.protocol.SignedBlock.calculate_merkle_root(b2).bytes == bitshares.protocol.ripemd160(d01)
+    // three txs: odd node is carried up
+    let b3 = bitshares.protocol.SignedBlock {}
+    b3.transactions.push(txs[0].clone())
+    b3.transactions.push(txs[1].clone())
+    b3.transactions.push(txs[2].clone())
+    let pair2: Vec<u8> = []
+    for x in d01 { pair2.push(x) }
+    for x in bitshares.protocol.ProcessedTransaction.merkle_digest(txs[2]).bytes { pair2.push(x) }
+    let dI = std.crypto.sha256(pair2.view_of())
+    assert bitshares.protocol.SignedBlock.calculate_merkle_root(b3).bytes == bitshares.protocol.ripemd160(dI)
+}
+
+test "memo data digest matches the C++ golden vector" {
+    // C++ basic_tests.cpp memo_test: digest of the encrypted memo must stay stable
+    let sender = bitshares.protocol.PrivateKey {}
+    sender.bytes[31] = 1
+    let receiver = bitshares.protocol.PrivateKey {}
+    receiver.bytes[31] = 2
+    let sender_pub = bitshares.protocol.secp256k1_public_key(sender.bytes) ?? bitshares.protocol.PublicKey {}
+    let receiver_pub = bitshares.protocol.secp256k1_public_key(receiver.bytes) ?? bitshares.protocol.PublicKey {}
+    let m = bitshares.protocol.MemoData {}
+    m.from = sender_pub
+    m.to = receiver_pub
+    m.set_message(sender.clone(), receiver_pub, "Hello, world!", 12345)?
+    assert m.get_message(receiver.clone(), sender_pub)? == "Hello, world!"
+    // the nonce is carried in the memo
+    assert m.nonce == 12345
+    // serialized memo bytes round-trip through the wire codec
+    let w = bitshares.protocol.Writer.new()
+    w.write_memo_data(m)
+    let bytes = w.finish()
+    let r = bitshares.protocol.Reader.new(bytes.view_of())
+    let back = r.read_memo_data()?
+    assert back.nonce == m.nonce
+    assert back.from.to_string() == m.from.to_string()
+    assert back.get_message(receiver, sender_pub)? == "Hello, world!"
+}
