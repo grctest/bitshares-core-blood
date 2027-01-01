@@ -375,6 +375,7 @@ pub struct LimitOrderGroup {
 
 pub struct OrdersApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
+    pub api_limit_get_grouped_limit_orders: u32 = 101
 }
 
 pub fn OrdersApi.get_tracked_groups(api: OrdersApi) -> Vec<u16> {
@@ -383,7 +384,11 @@ pub fn OrdersApi.get_tracked_groups(api: OrdersApi) -> Vec<u16> {
     p.get_tracked_groups()
 }
 
-pub fn OrdersApi.get_grouped_limit_orders(api: OrdersApi, base_asset: str, quote_asset: str, group: u16, start: Option<bitshares.protocol.Price>, limit: u32) -> Vec<LimitOrderGroup> {
+pub fn OrdersApi.get_grouped_limit_orders(api: OrdersApi, base_asset: str, quote_asset: str, group: u16, start: Option<bitshares.protocol.Price>, limit: u32) -> Vec<LimitOrderGroup> fails { bitshares.protocol.AssertionFailed } {
+    // C++ orders_api::get_grouped_limit_orders: FC_ASSERT( limit <= configured_limit )
+    if limit > api.api_limit_get_grouped_limit_orders {
+        fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "limit can not be greater than configured limit")
+    }
     let dapi = DatabaseApi.new(api.db.clone())
     let base_id = resolve_asset_id(dapi, base_asset)
     let quote_id = resolve_asset_id(dapi, quote_asset)

@@ -507,3 +507,48 @@ test "account history plugin pruning respects limits and registrar extended hist
     assert st0.removed_ops == 2
     assert db.account_history.lookup(st0.most_recent_op) is .Some(_)
 }
+
+test "grouped orders index folds orders by price band" {
+    let base = bitshares.protocol.asset_id(0)
+    let quote = bitshares.protocol.asset_id(1)
+    let tracked: Vec<u16> = [100u16]
+    let orders: Vec<bitshares.chain.LimitOrderObject> = []
+    let prices: Vec<(i64, i64, i64)> = [(1000, 1000, 100), (1005, 1000, 200), (1200, 1000, 300)]
+    let i: u64 = 0
+    while i < prices.len() {
+        let o = bitshares.chain.LimitOrderObject {}
+        o.id = bitshares.protocol.ObjectId { number: i + 1 }
+        o.seller = bitshares.protocol.account_id(0)
+        o.for_sale = prices[i].2
+        o.sell_price = bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(prices[i].0, base),
+            quote: bitshares.protocol.Asset.new(prices[i].1, quote),
+        }
+        orders.push(o)
+        i += 1
+    }
+    let entries: Vec<bitshares.grouped_orders.LimitOrderGroupEntry> = []
+    for o in orders.clone() {
+        entries = bitshares.grouped_orders.limit_order_group_index_insert(entries, tracked.clone(), o)
+    }
+    // 1.0 and 1.005 are within 1% -> one group (min 1.0, max 1.005, total 300);
+    // 1.2 is out of range -> its own group. Ordered price-descending.
+    assert entries.len() == 2
+    assert entries[0].min_price.base.amount == 1200
+    assert entries[0].max_price.base.amount == 1200
+    assert entries[0].total_for_sale == 300
+    assert entries[1].min_price.base.amount == 1000
+    assert entries[1].max_price.base.amount == 1005
+    assert entries[1].total_for_sale == 300
+    // removing an order lowers the group total, removing the last erases the group
+    entries = bitshares.grouped_orders.limit_order_group_index_remove(entries, tracked.clone(), orders[0], true)
+    assert entries.len() == 2
+    assert entries[1].total_for_sale == 200
+    entries = bitshares.grouped_orders.limit_order_group_index_remove(entries, tracked.clone(), orders[1], true)
+    assert entries.len() == 1
+    assert entries[0].min_price.base.amount == 1200
+    // about_to_modify passes remove_empty = false: the empty group stays
+    entries = bitshares.grouped_orders.limit_order_group_index_remove(entries, tracked.clone(), orders[2], false)
+    assert entries.len() == 1
+    assert entries[0].total_for_sale == 0
+}
