@@ -552,3 +552,41 @@ test "grouped orders index folds orders by price band" {
     assert entries.len() == 1
     assert entries[0].total_for_sale == 0
 }
+
+test "debug witness plugin streams block and object json lines" {
+    let p = bitshares.debug_witness.DebugWitnessPlugin {}
+    p.plugin_initialize(Map.new())
+    // stream disabled: nothing is recorded
+    let block = bitshares.protocol.SignedBlock {}
+    // block_num is derived from the first four bytes of the previous block id
+    let prev = bitshares.protocol.Ripemd160 {}
+    prev.bytes[0] = 0
+    prev.bytes[1] = 0
+    prev.bytes[2] = 0
+    prev.bytes[3] = 41
+    block.header.header.previous = prev
+    p.on_applied_block(bitshares.chain.Database.new(), block.clone())
+    assert p.json_stream_lines.len() == 0
+    p.set_json_object_stream("objects.log")
+    assert p.json_stream_open
+    p.on_applied_block(bitshares.chain.Database.new(), block)
+    assert p.json_stream_lines.len() == 1
+    assert p.json_stream_lines[0] == "{\"bn\":42}"
+    // changed + removed objects
+    let db = bitshares.chain.Database.new()
+    db.changed_objects = [bitshares.protocol.account_id(0)]
+    db.removed_objects = [bitshares.protocol.asset_id(1)]
+    p.on_changed_objects(db)
+    p.on_removed_objects(db)
+    assert p.json_stream_lines.len() == 3
+    assert p.json_stream_lines[1] == "{\"id\":\"1.2.0\"}"
+    assert p.json_stream_lines[2] == "{\"id\":\"1.3.1\"}"
+    p.flush_json_object_stream()
+    assert p.json_stream_flushes == 1
+    assert p.get_json_object_stream().len() == 3
+    // cleanup closes the stream
+    p.cleanup()
+    assert !p.json_stream_open
+    p.on_applied_block(bitshares.chain.Database.new(), bitshares.protocol.SignedBlock {})
+    assert p.json_stream_lines.len() == 3
+}

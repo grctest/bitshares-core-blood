@@ -46,6 +46,8 @@ pub struct DebugWitnessPlugin {
     pub initialized: bool = false
     pub json_stream_open: bool = false
     pub json_stream_filename: str = ""
+    pub json_stream_lines: Vec<str> = []
+    pub json_stream_flushes: u64 = 0
     pub private_keys: Map<bitshares.protocol.PublicKey, bitshares.protocol.PrivateKey> = Map.new()
 }
 
@@ -69,14 +71,44 @@ pub fn DebugWitnessPlugin.set_json_object_stream(mut p: DebugWitnessPlugin, file
     p.json_stream_open = true
 }
 pub fn DebugWitnessPlugin.flush_json_object_stream(mut p: DebugWitnessPlugin) -> () {
-    let _ = p
+    p.json_stream_flushes += 1
+}
+pub fn DebugWitnessPlugin.get_json_object_stream(p: DebugWitnessPlugin) -> Vec<str> {
+    p.json_stream_lines.clone()
 }
 pub fn DebugWitnessPlugin.private_key_for(p: DebugWitnessPlugin, pk: bitshares.protocol.PublicKey) -> Option<bitshares.protocol.PrivateKey> {
     p.private_keys.lookup(pk)
 }
 
 pub fn DebugWitnessPlugin.plugin_set_program_options(p: DebugWitnessPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("debug-witness", "".clone()); m.insert("plugins", "".clone()); m }
-pub fn DebugWitnessPlugin.cleanup(p: DebugWitnessPlugin) -> () { let _ = p }
-pub fn DebugWitnessPlugin.on_applied_block(p: DebugWitnessPlugin, db: bitshares.chain.Database, block: bitshares.protocol.SignedBlock) { let _ = p; let _ = db; let _ = block }
-pub fn DebugWitnessPlugin.on_changed_objects(p: DebugWitnessPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }
-pub fn DebugWitnessPlugin.on_removed_objects(p: DebugWitnessPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }
+pub fn DebugWitnessPlugin.cleanup(mut p: DebugWitnessPlugin) -> () {
+    // C++ cleanup() closes the json object stream.
+    p.json_stream_open = false
+}
+
+// C++ debug_witness_plugin::on_applied_block: writes {"bn":<block_num>} per block.
+pub fn DebugWitnessPlugin.on_applied_block(mut p: DebugWitnessPlugin, db: bitshares.chain.Database, block: bitshares.protocol.SignedBlock) {
+    let _ = db
+    if !p.json_stream_open { return }
+    let bn = bitshares.protocol.BlockHeader.block_num(block.header.header)
+    p.json_stream_lines.push("{\"bn\":${bn}}".clone())
+}
+
+// C++ debug_witness_plugin::on_changed_objects: writes one json object per changed
+// object. Blood has no generic chain-object -> json serializer yet, so the record
+// carries the object id (same shape as the removed-object line).
+pub fn DebugWitnessPlugin.on_changed_objects(mut p: DebugWitnessPlugin, db: bitshares.chain.Database) {
+    if !p.json_stream_open { return }
+    if db.changed_objects.len() == 0 { return }
+    for id in db.changed_objects.clone() {
+        p.json_stream_lines.push("{\"id\":\"${id.to_string()}\"}".clone())
+    }
+}
+
+// C++ debug_witness_plugin::on_removed_objects: writes {"id":<object id>} per object.
+pub fn DebugWitnessPlugin.on_removed_objects(mut p: DebugWitnessPlugin, db: bitshares.chain.Database) {
+    if !p.json_stream_open { return }
+    for id in db.removed_objects.clone() {
+        p.json_stream_lines.push("{\"id\":\"${id.to_string()}\"}".clone())
+    }
+}
