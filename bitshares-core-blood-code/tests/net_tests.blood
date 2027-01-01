@@ -161,3 +161,169 @@ test "node handshake broadcast inventory and sync" {
     assert pdb.is_banned("10.0.0.2:1776")
     assert pdb.get_known_peers().len() == 0
 }
+
+test "transport machine handshake and rate limit windows" {
+    let tm = bitshares.net.TransportMachine.new()
+    assert tm.state == .Disconnected
+    assert tm.on_connect_requested()
+    assert tm.state == .Connecting
+    tm.on_connected()
+    assert tm.state == .Connected
+    assert tm.start_handshake(111)
+    assert tm.state == .Handshaking
+    tm.on_hello(true, 111, [0; 33])
+    assert tm.state == .Handshaking
+    tm.on_hello(false, 222, [7; 33])
+    assert tm.state == .Established
+    assert tm.hello_sent && tm.hello_received && tm.remote_nonce == 222
+    assert tm.peer_public_key[0] == 7
+    tm.set_limits(50, 20)
+    assert tm.record_sent(40, 1)
+    assert !tm.record_sent(20, 1)
+    assert tm.record_sent(20, 2)
+    assert tm.record_received(20, 1)
+    assert !tm.record_received(1, 1)
+    assert tm.rate_limited_events == 2
+    assert tm.bytes_sent_total == 60 && tm.bytes_received_total == 20
+    tm.begin_close()
+    assert tm.state == .Closing
+    tm.on_closed()
+    assert tm.state == .Closed
+    assert tm.on_connect_requested()
+    assert tm.state == .Connecting
+
+    // MessageOrientedConnection applies the same handshake/bandwidth state.
+    let moc = bitshares.net.MessageOrientedConnection.new()
+    moc.connect_to("127.0.0.1:1776".clone())
+    assert moc.state == .Connected && moc.is_connected()
+    moc.mark_handshake_complete([3; 33])
+    assert moc.state == .Established && moc.is_encrypted && moc.peer_public_key[0] == 3
+    moc.send_bandwidth_limit = 20
+    let m = bitshares.net.build_message(bitshares.net.ADDRESS_REQUEST_MESSAGE_TYPE, [1; 8])
+    moc.send_message(m.clone())
+    assert moc.messages_sent == 1 && moc.total_bytes_sent() == 16
+    moc.send_message(m.clone())
+    assert moc.rate_limited_messages == 1 && moc.messages_sent == 1
+    moc.last_message_sent_time = 1
+    moc.send_message(m)
+    assert moc.messages_sent == 2 && moc.total_bytes_sent() == 32
+}
+
+test "inventory downloader tracks requests failures and retries" {
+    let d = bitshares.net.InventoryDownloader.new()
+    let h1 = bitshares.net.ItemHash { bytes: [1; 20] }
+    let h2 = bitshares.net.ItemHash { bytes: [2; 20] }
+    let candidates = d.on_inventory("peer1".clone(), bitshares.net.BLOCK_MESSAGE_TYPE, [h1, h2], 100)
+    assert candidates.len() == 2
+    assert d.pending_count() == 2
+    let batch = d.next_batch("peer1".clone(), 1, 100)
+    assert batch.len() == 1
+    assert d.requests_sent == 1 && d.in_flight_count() == 1
+    let id1 = batch[0]
+    // Expire the request after the timeout and requeue it.
+    assert d.expire_requests(129).len() == 0
+    let expired = d.expire_requests(130)
+    assert expired.len() == 1 && expired[0] == id1
+    assert d.items_retried == 1 && d.pending_count() == 2
+    // Failed items are not selected again during the failure window.
+    let batch2 = d.next_batch("peer2".clone(), 2, 131)
+    assert batch2.len() == 2
+    d.on_not_available(id1, 131)
+    assert d.items_failed == 1
+    let requeued = d.on_peer_disconnected("peer2".clone())
+    assert requeued.len() == 1 && requeued[0] != id1
+    assert d.pending_count() == 1
+    let after_fail = d.on_inventory("peer1".clone(), bitshares.net.BLOCK_MESSAGE_TYPE, [h1, h2], 140)
+    assert after_fail.len() == 0
+    d.on_received(requeued[0])
+    assert d.items_received == 1 && d.is_known(requeued[0])
+    // Once the failure window passes, failed item is fetchable again.
+    let later = d.on_inventory("peer1".clone(), bitshares.net.BLOCK_MESSAGE_TYPE, [h1], 1032)
+    assert later.len() == 1 && later[0] == id1
+}
+
+test "node bandwidth limits defer and flush messages" {
+    let n = bitshares.net.Node.new()
+    n.set_upload_download_bandwidth_limit(200, 200)
+    let c = n.connect_to_peer("peer1".clone())
+    assert c.outbox.len() == 1
+    let hello_len = c.outbox[0].to_bytes().len()
+    assert hello_len <= 200
+    assert n.bytes_sent_window == hello_len
+    let big = bitshares.net.build_message(bitshares.net.ADDRESS_REQUEST_MESSAGE_TYPE, [1; 100])
+    assert n.send_message("peer1".clone(), big)
+    let c2 = n.connection("peer1") ?? bitshares.net.PeerConnection {}
+    assert c2.outbox.len() == 1
+    assert n.bandwidth_limited_count == 1
+    assert n.deferred_messages.len() == 1
+    n.advance_bandwidth_window(1)
+    let c3 = n.connection("peer1") ?? bitshares.net.PeerConnection {}
+    assert c3.outbox.len() == 2
+    assert n.deferred_messages.len() == 0
+    assert n.total_bytes_sent >= hello_len
+    let stats = n.network_get_usage_stats()
+    assert (stats.lookup("bandwidth_limited") ?? 0) == 1
+    assert (stats.lookup("total_bytes_sent") ?? 0) >= hello_len
+    // Download limit drops oversized incoming frames.
+    n.set_upload_download_bandwidth_limit(200, 4)
+    let incoming = bitshares.net.build_message(bitshares.net.ADDRESS_REQUEST_MESSAGE_TYPE, []).to_bytes()
+    let before = n.bandwidth_limited_count
+    let got = n.deliver_incoming("peer1".clone(), incoming.view_of())
+    assert got.len() == 0
+    assert n.bandwidth_limited_count == before + 1
+}
+
+test "node peer reputation bans malformed peers and drives downloader" {
+    let n = bitshares.net.Node.new()
+    let _ = n.connect_to_peer("peer1".clone())
+    assert n.peer_reputation_of("peer1") == 100
+    n.record_peer_invalid_message("peer1".clone())
+    assert n.peer_reputation_of("peer1") == 90
+    match n.connection("peer1") {
+        .Some(c) => assert c.malformed_messages == 1 && c.reputation == 90,
+        .None => assert false,
+    }
+    n.adjust_peer_reputation("peer1".clone(), -90)
+    assert n.is_peer_banned("peer1")
+    match n.connection("peer1") {
+        .Some(c) => assert !c.connected,
+        .None => (),
+    }
+    let blocked = n.connect_to_peer("peer1".clone())
+    assert !blocked.connected
+    n.unban_peer("peer1".clone())
+    assert !n.is_peer_banned("peer1")
+    assert n.peer_reputation_of("peer1") == 100
+    n.record_peer_valid_message("peer1".clone())
+    assert n.peer_reputation_of("peer1") == 101
+
+    // Malformed message decoding records a violation.
+    let _ = n.connect_to_peer("peer2".clone())
+    let bad = bitshares.net.build_message(bitshares.net.TRX_MESSAGE_TYPE, [1, 2, 3])
+    let before = n.peer_reputation_of("peer2")
+    assert n.handle_message("peer2".clone(), bad).len() == 0
+    assert n.peer_reputation_of("peer2") < before
+
+    // Inventory advertisement queues a fetch and tracks the in-flight item.
+    let h = bitshares.net.ItemHash { bytes: [9; 20] }
+    let inv = bitshares.net.ItemIdsInventoryMessage { item_type: bitshares.net.BLOCK_MESSAGE_TYPE, item_hashes_available: [h] }
+    let inv_bytes = bitshares.net.encode_item_ids_inventory_message(inv)
+    let resp = n.handle_message("peer2".clone(), bitshares.net.build_message(bitshares.net.ITEM_IDS_INVENTORY_MESSAGE_TYPE, inv_bytes.view_of()))
+    assert resp.len() == 1 && resp[0].header.msg_type == bitshares.net.FETCH_ITEMS_MESSAGE_TYPE
+    assert n.downloader.in_flight_count() == 1 && n.downloader.requests_sent == 1
+    // Item not available clears the in-flight entry and records the failure.
+    let na = bitshares.net.ItemNotAvailableMessage {
+        requested_item: bitshares.net.ItemId { item_type: bitshares.net.BLOCK_MESSAGE_TYPE, item_hash: h },
+    }
+    let na_bytes = bitshares.net.encode_item_not_available_message(na)
+    let _ = n.handle_message("peer2".clone(), bitshares.net.build_message(bitshares.net.ITEM_NOT_AVAILABLE_MESSAGE_TYPE, na_bytes.view_of()))
+    assert n.downloader.in_flight_count() == 0 && n.downloader.items_failed == 1
+    // Requeued on disconnect (advertise a second item, fetch it, then disconnect).
+    let h2 = bitshares.net.ItemHash { bytes: [10; 20] }
+    let inv2 = bitshares.net.ItemIdsInventoryMessage { item_type: bitshares.net.BLOCK_MESSAGE_TYPE, item_hashes_available: [h2] }
+    let inv2_bytes = bitshares.net.encode_item_ids_inventory_message(inv2)
+    let _ = n.handle_message("peer2".clone(), bitshares.net.build_message(bitshares.net.ITEM_IDS_INVENTORY_MESSAGE_TYPE, inv2_bytes.view_of()))
+    assert n.downloader.in_flight_count() == 1
+    n.disconnect_from_peer("peer2".clone())
+    assert n.downloader.in_flight_count() == 0 && n.downloader.pending_count() == 1
+}

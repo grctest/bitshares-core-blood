@@ -402,9 +402,11 @@ pub fn DatabaseApi.get_order_book(api: DatabaseApi, base: str, quote: str, limit
     let orders = api.get_limit_orders(base, quote, limit * 2)
     let base_id = dapi_asset_id(api, base)
     let quote_id = dapi_asset_id(api, quote)
+    let base_prec: u8 = (api.db.assets.lookup(base_id) ?? bitshares.chain.AssetObject {}).precision
+    let quote_prec: u8 = (api.db.assets.lookup(quote_id) ?? bitshares.chain.AssetObject {}).precision
     for o in orders {
         let e = Order {}
-        e.price = bitshares.app.price_to_string(o.sell_price, 5, 5)
+        e.price = bitshares.app.price_to_string(o.sell_price, base_prec, quote_prec)
         e.id = o.id
         e.owner_id = o.seller
         e.expiration = o.expiration
@@ -789,9 +791,178 @@ pub fn DatabaseApi.set_pending_transaction_callback(mut api: DatabaseApi, callba
 }
 
 pub fn DatabaseApi.set_subscribe_callback(mut api: DatabaseApi, callback: u64, notify_remove_create: bool) -> () {
-    let _ = notify_remove_create
+    api.notify_remove_create = notify_remove_create
     api.subscribe_callbacks.push(callback)
     api.subscribed_events = true
+}
+
+pub fn DatabaseApi.broadcast_updates(mut api: DatabaseApi, updates: Vec<bitshares.protocol.ObjectId>) {
+    if updates.len() > 0 && api.subscribe_callbacks.len() > 0 {
+        api.last_changed_objects = updates.clone()
+        api.notified_updates += 1
+    }
+}
+
+pub fn DatabaseApi.broadcast_market_updates(mut api: DatabaseApi, markets: Vec<str>) {
+    if markets.len() == 0 || api.market_subscriptions.len() == 0 { return }
+    let matched: Vec<str> = []
+    for m in markets {
+        for sub in api.market_subscriptions {
+            if sub == m {
+                let found = false
+                for x in matched { if x == m { found = true } }
+                if !found { matched.push(m.clone()) }
+            }
+        }
+    }
+    if matched.len() > 0 {
+        api.last_market_updates = matched
+        api.notified_market_updates += 1
+    }
+}
+
+pub fn DatabaseApi.on_changed_objects(mut api: DatabaseApi, db: bitshares.chain.Database, changed: Vec<bitshares.protocol.ObjectId>, removed: Vec<bitshares.protocol.ObjectId>, impacted_accounts: Vec<bitshares.protocol.ObjectId>) {
+    api.last_removed_objects = removed.clone()
+    api.last_impacted_accounts = impacted_accounts.clone()
+    let has_filter = api.subscribed_accounts.len() > 0 || api.subscribed_items.len() > 0
+    let impacted_subscribed = api.is_impacted_account(impacted_accounts.clone())
+    let all_changed: Vec<bitshares.protocol.ObjectId> = []
+    let filtered: u64 = 0
+    for id in changed {
+        let include = !has_filter || impacted_subscribed || api.is_subscribed_to_item(id)
+        if !include {
+            for a in api.subscribed_accounts { if a == id { include = true } }
+        }
+        if include {
+            let found = false
+            for x in all_changed { if x == id { found = true } }
+            if !found { all_changed.push(id.clone()) }
+        } else {
+            filtered += 1
+        }
+    }
+    if api.notify_remove_create {
+        for id in removed {
+            let found = false
+            for x in all_changed { if x == id { found = true } }
+            if !found { all_changed.push(id.clone()) }
+        }
+    }
+    api.filtered_updates += filtered
+    api.broadcast_updates(all_changed.clone())
+
+    // Market subscriptions receive updates for order objects on subscribed markets.
+    let market_scan: Vec<bitshares.protocol.ObjectId> = []
+    for id in changed { market_scan.push(id.clone()) }
+    for id in removed { market_scan.push(id.clone()) }
+    let markets: Vec<str> = []
+    for id in market_scan {
+        let pair: Option<(bitshares.protocol.ObjectId, bitshares.protocol.ObjectId)> = .None
+        match db.limit_orders.lookup(id) {
+            .Some(o) => { pair = .Some((o.sell_price.base.asset_id, o.sell_price.quote.asset_id)) },
+            .None => (),
+        }
+        match db.call_orders.lookup(id) {
+            .Some(c) => { pair = .Some((c.get_collateral().asset_id, c.get_debt().asset_id)) },
+            .None => (),
+        }
+        match db.force_settlements.lookup(id) {
+            .Some(f) => {
+                let a = db.assets.lookup(f.balance.asset_id) ?? bitshares.chain.AssetObject {}
+                let bad = db.asset_bitasset.lookup(a.bitasset_data_id ?? bitshares.protocol.ObjectId { number: 0 }) ?? bitshares.chain.AssetBitassetDataObject {}
+                pair = .Some((f.balance.asset_id, bad.options.short_backing_asset))
+            },
+            .None => (),
+        }
+        match pair {
+            .Some(p) => {
+                let a = db.assets.lookup(p.0) ?? bitshares.chain.AssetObject {}
+                let b = db.assets.lookup(p.1) ?? bitshares.chain.AssetObject {}
+                let sa = if a.symbol.len() > 0 { a.symbol.clone() } else { p.0.to_string() }
+                let sb = if b.symbol.len() > 0 { b.symbol.clone() } else { p.1.to_string() }
+                let key = if p.0.number <= p.1.number { "${sa}/${sb}" } else { "${sb}/${sa}" }
+                markets.push(key)
+            },
+            .None => (),
+        }
+    }
+    api.broadcast_market_updates(markets)
+}
+
+fn market_key_for_assets(db: bitshares.chain.Database, a: bitshares.protocol.ObjectId, b: bitshares.protocol.ObjectId) -> Option<str> {
+    if a == b { return .None }
+    let a_obj = db.assets.lookup(a) ?? bitshares.chain.AssetObject {}
+    let b_obj = db.assets.lookup(b) ?? bitshares.chain.AssetObject {}
+    let sa = if a_obj.symbol.len() > 0 { a_obj.symbol.clone() } else { a.to_string() }
+    let sb = if b_obj.symbol.len() > 0 { b_obj.symbol.clone() } else { b.to_string() }
+    if a.number <= b.number { .Some("${sa}/${sb}") } else { .Some("${sb}/${sa}") }
+}
+
+pub fn DatabaseApi.on_applied_block(mut api: DatabaseApi, db: bitshares.chain.Database, block: bitshares.protocol.SignedBlock) {
+    api.block_applied_count += 1
+    api.last_block_id = bitshares.protocol.SignedBlockHeader.id(block.header)
+    if db.notified_changed_objects.len() > 0 || db.notified_removed_objects.len() > 0 || db.notified_impacted_accounts.len() > 0 {
+        let dcopy = db.clone()
+        api.on_changed_objects(dcopy, db.notified_changed_objects.clone(), db.notified_removed_objects.clone(), db.notified_impacted_accounts.clone())
+    }
+    let markets: Vec<str> = []
+    for op in db.applied_operations {
+        let pair: Option<(bitshares.protocol.ObjectId, bitshares.protocol.ObjectId)> = .None
+        match op {
+            .LimitOrderCreate(o) => { pair = .Some((o.amount_to_sell.asset_id, o.min_to_receive.asset_id)) },
+            .LimitOrderUpdate(o) => {
+                match o.new_price {
+                    .Some(p) => { pair = .Some((p.base.asset_id, p.quote.asset_id)) },
+                    .None => (),
+                }
+            },
+            .CallOrderUpdate(o) => { pair = .Some((o.delta_collateral.asset_id, o.delta_debt.asset_id)) },
+            .FillOrder(o) => { pair = .Some((o.pays.asset_id, o.receives.asset_id)) },
+            .AssetSettle(o) => {
+                let a = db.assets.lookup(o.amount.asset_id) ?? bitshares.chain.AssetObject {}
+                let bad = db.asset_bitasset.lookup(a.bitasset_data_id ?? bitshares.protocol.ObjectId { number: 0 }) ?? bitshares.chain.AssetBitassetDataObject {}
+                pair = .Some((o.amount.asset_id, bad.options.short_backing_asset))
+            },
+            .LimitOrderCancel(o) => {
+                let _ = o
+            },
+            _ => (),
+        }
+        match pair {
+            .Some(p) => match market_key_for_assets(db, p.0, p.1) {
+                .Some(key) => markets.push(key),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    api.broadcast_market_updates(markets)
+}
+
+pub fn DatabaseApi.on_pending_transaction(mut api: DatabaseApi, trx: bitshares.protocol.SignedTransaction) {
+    let _ = trx
+    if api.pending_transaction_callbacks.len() > 0 {
+        api.pending_transaction_notifications += 1
+    }
+}
+
+/// Consume the pending notifications recorded by `Database.apply_block` /
+/// `Database.push_transaction`. This is the glue used by production block paths.
+pub fn DatabaseApi.on_database_notifications(mut api: DatabaseApi, db: bitshares.chain.Database) {
+    if db.notified_changed_objects.len() > 0 || db.notified_removed_objects.len() > 0 || db.notified_impacted_accounts.len() > 0 {
+        let dcopy = db.clone()
+        api.on_changed_objects(dcopy, db.notified_changed_objects.clone(), db.notified_removed_objects.clone(), db.notified_impacted_accounts.clone())
+    }
+    match db.last_notified_block {
+        .Some(b) => {
+            let dcopy = db.clone()
+            api.on_applied_block(dcopy, b)
+        },
+        .None => (),
+    }
+    for tx in db.pending_transaction_notifications {
+        api.on_pending_transaction(tx)
+    }
 }
 
 pub fn DatabaseApi.subscribe_to_market(mut api: DatabaseApi, callback: u64, a: str, b: str) -> () {

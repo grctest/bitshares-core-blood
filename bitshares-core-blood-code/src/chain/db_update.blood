@@ -168,15 +168,22 @@ pub fn Database.clear_expired_proposals(mut db: Database) {
     }
 }
 
-pub fn Database.clear_expired_orders(mut db: Database) {
+pub fn Database.clear_expired_orders(mut db: Database) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let now = db.head_block_time()
+    let maint_time = db.dynamic_global_property.next_maintenance_time
+    let before_core_hardfork_606 = maint_time.sec_since_epoch <= HARDFORK_CORE_606_TIME
     let ids = db.limit_orders.keys()
     for id in ids {
         match db.limit_orders.lookup(id) {
             .Some(order) => {
                 if order.expiration.sec_since_epoch <= now.sec_since_epoch {
-                    let _ = try { db.adjust_balance(order.seller, order.amount_for_sale())? } catch { _ => () }
-                    let _ = db.limit_orders.remove(id)
+                    let base_asset = order.sell_price.base.asset_id
+                    let quote_asset = order.sell_price.quote.asset_id
+                    db.cancel_limit_order(id, true, false)?
+                    if before_core_hardfork_606 {
+                        let _ = db.check_call_orders_for_asset(base_asset)?
+                        let _ = db.check_call_orders_for_asset(quote_asset)?
+                    }
                 }
             },
             .None => (),
@@ -199,7 +206,7 @@ pub fn Database.update_withdraw_permissions(mut db: Database) {
     }
 }
 
-pub fn Database.clear_expired_htlcs(mut db: Database) {
+pub fn Database.clear_expired_htlcs(mut db: Database) -> () fails { ChainError, std.Overflow } {
     let now = db.head_block_time()
     let ids = db.htlc_objects.keys()
     for id in ids {
@@ -210,13 +217,113 @@ pub fn Database.clear_expired_htlcs(mut db: Database) {
                         amount: htlc.transfer.amount,
                         asset_id: htlc.transfer.asset_id,
                     }
-                    let _ = try { db.adjust_balance(htlc.transfer.from, amount)? } catch { _ => () }
+                    db.adjust_balance(htlc.transfer.from, amount)?
+                    let vop = bitshares.protocol.HtlcRefundOperation {}
+                    vop.htlc_id = id
+                    vop.to = htlc.transfer.from
+                    vop.original_htlc_recipient = htlc.transfer.to
+                    vop.htlc_amount = amount
+                    vop.htlc_preimage_hash = htlc.conditions.preimage_hash.clone()
+                    vop.htlc_preimage_size = htlc.conditions.preimage_size
+                    db.record_virtual_operation(.HtlcRefund(vop), bitshares.protocol.OperationResult.VoidResult)
                     let _ = db.htlc_objects.remove(id)
                 }
             },
             .None => (),
         }
     }
+}
+
+fn bitasset_get_derived_current_feed_price(
+    db: Database,
+    bitasset: AssetBitassetDataObject
+) -> Option<bitshares.protocol.Price> {
+    let result: Option<bitshares.protocol.Price> = .None
+    if bitshares.protocol.Price.is_null(bitasset.median_feed.feed.settlement_price) {
+        if bitshares.protocol.Price.is_null(bitasset.current_feed.feed.settlement_price) {
+            return .None
+        }
+        return .Some(bitasset.median_feed.feed.settlement_price)
+    }
+    let bsrm = bitasset.options.get_black_swan_response_method()
+    if bsrm == bitshares.protocol.BSRM_NO_SETTLEMENT {
+        match db.find_least_collateralized_short(bitasset, true) {
+            .Some(call) => {
+                let least_collateral = call.collateralization()
+                let lowest_callable = bitshares.protocol.Price.div_ratio(
+                    bitshares.protocol.Price.invert(least_collateral),
+                    bitshares.protocol.GRAPHENE_COLLATERAL_RATIO_DENOM.to_i64(),
+                    bitasset.current_feed.feed.maximum_short_squeeze_ratio.to_i64()
+                ) ?? bitshares.protocol.Price {}
+                if bitshares.protocol.Price.gt_price(lowest_callable, bitasset.median_feed.feed.settlement_price) {
+                    result = .Some(lowest_callable)
+                } else {
+                    result = .Some(bitasset.median_feed.feed.settlement_price)
+                }
+            },
+            .None => result = .Some(bitasset.median_feed.feed.settlement_price),
+        }
+    } else if bsrm == bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND && bitasset.individual_settlement_debt > 0 {
+        let fund_price = bitshares.protocol.Price.from_assets(
+            bitshares.protocol.Asset.new(bitasset.individual_settlement_debt, bitasset.asset_id),
+            bitshares.protocol.Asset.new(bitasset.individual_settlement_fund, bitasset.options.short_backing_asset)
+        ) ?? bitshares.protocol.Price {}
+        let ratio = bitasset.get_margin_call_order_ratio()
+        let lowest_callable = bitshares.protocol.Price.mul_ratio(
+            fund_price, ratio.numerator, ratio.denominator
+        ) ?? bitshares.protocol.Price {}
+        if bitshares.protocol.Price.gt_price(lowest_callable, bitasset.median_feed.feed.settlement_price) {
+            result = .Some(lowest_callable)
+        } else {
+            result = .Some(bitasset.median_feed.feed.settlement_price)
+        }
+    } else {
+        result = .Some(bitasset.median_feed.feed.settlement_price)
+    }
+    match result {
+        .Some(p) => {
+            if bitshares.protocol.Price.eq_price(p, bitasset.current_feed.feed.settlement_price) {
+                return .None
+            }
+            .Some(p)
+        },
+        .None => .None,
+    }
+}
+
+pub fn Database.update_settled_debt_order(mut db: Database, bitasset: AssetBitassetDataObject) {
+    if bitshares.protocol.Price.is_null(bitasset.current_feed.feed.settlement_price) { return }
+    let limit_obj = match db.find_settled_debt_order(bitasset.asset_id) {
+        .Some(o) => o,
+        .None => return,
+    }
+    let sell_price = bitshares.protocol.Price.invert(bitasset.get_margin_call_order_price())
+    let settled_debt = bitshares.protocol.Asset.new(bitasset.individual_settlement_debt, limit_obj.receive_asset_id())
+    let sell_all = true
+    let for_sale: i64 = 0
+    let calc = try {
+        Option.Some(bitshares.protocol.Asset.multiply_and_round_up(settled_debt, sell_price)?)
+    } catch {
+        bitshares.protocol.AssertionFailed { .. } => .None,
+        std.DivByZero { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match calc {
+        .Some(v) => {
+            for_sale = v.amount
+            if for_sale <= bitasset.individual_settlement_fund { sell_all = false }
+        },
+        .None => (),
+    }
+    let updated = limit_obj.clone()
+    if sell_all {
+        updated.for_sale = bitasset.individual_settlement_fund
+        updated.sell_price = bitshares.protocol.Price.invert(bitasset.get_individual_settlement_price())
+    } else {
+        updated.for_sale = for_sale
+        updated.sell_price = sell_price
+    }
+    db.limit_orders.insert(updated.id, updated)
 }
 
 pub fn Database.update_bitasset_current_feed(
@@ -228,52 +335,80 @@ pub fn Database.update_bitasset_current_feed(
         .Some(b) => b,
         .None => return,
     }
-    if !skip_median_update {
-        bitasset.update_median_feeds(
-            db.head_block_time(),
-            db.dynamic_global_property.next_maintenance_time
-        )
-        bitasset.current_feed = bitasset.median_feed.clone()
-    } else {
-        // Without a median refresh the derived feed is the median feed itself.
-        if bitshares.protocol.Price.eq_price(
-            bitasset.current_feed.feed.settlement_price,
-            bitasset.median_feed.feed.settlement_price
-        ) {
-            return
+    let new_current_feed_price: Option<bitshares.protocol.Price> = .None
+    let bsrm = bitasset.options.get_black_swan_response_method()
+    if skip_median_update {
+        if bsrm != bitshares.protocol.BSRM_NO_SETTLEMENT && bsrm != bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND {
+            if bitshares.protocol.Price.eq_price(bitasset.current_feed.feed.settlement_price, bitasset.median_feed.feed.settlement_price) {
+                return
+            }
+            new_current_feed_price = .Some(bitasset.median_feed.feed.settlement_price)
+        } else {
+            new_current_feed_price = bitasset_get_derived_current_feed_price(db, bitasset.clone())
+            if new_current_feed_price is .None { return }
         }
-        bitasset.current_feed.feed.settlement_price = bitasset.median_feed.feed.settlement_price
     }
-    db.asset_bitasset.insert(bitasset_id, bitasset)
+    let head_time = db.head_block_time()
+    let upd = bitasset.clone()
+    let derived: Option<bitshares.protocol.Price> = .None
+    if !skip_median_update {
+        upd.update_median_feeds(head_time, db.dynamic_global_property.next_maintenance_time)
+        upd.current_feed = upd.median_feed.clone()
+        if bsrm == bitshares.protocol.BSRM_NO_SETTLEMENT || bsrm == bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND {
+            derived = bitasset_get_derived_current_feed_price(db, upd.clone())
+        }
+    }
+    let final_feed: Option<bitshares.protocol.Price> = new_current_feed_price
+    if skip_median_update {
+        // keep new_current_feed_price
+    } else {
+        final_feed = derived
+    }
+    match final_feed {
+        .Some(p) => upd.current_feed.feed.settlement_price = p,
+        .None => (),
+    }
+    let upd_id = upd.id
+    db.asset_bitasset.insert(upd_id, upd.clone())
+    if !skip_median_update
+        && bsrm == bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_ORDER
+        && hardfork_passed(head_time, HARDFORK_CORE_2591_TIME) {
+        db.update_settled_debt_order(upd)
+    }
 }
 
-pub fn Database.update_expired_feeds(mut db: Database) {
+pub fn Database.update_expired_feeds(mut db: Database) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let head_time = db.head_block_time()
+    let after_hardfork_615 = head_time.sec_since_epoch >= HARDFORK_615_TIME
+    let after_core_hardfork_2582 = hardfork_passed(head_time, HARDFORK_CORE_2582_TIME)
     let ids = db.asset_bitasset.keys()
     for id in ids {
         match db.asset_bitasset.lookup(id) {
             .Some(b) => {
-                if b.feed_is_expired(head_time) {
-                    let was_feed_cer_updated = b.feed_cer_updated
-                    db.update_bitasset_current_feed(id, false)
-                    let updated = db.asset_bitasset.lookup(id) ?? b
-                    if was_feed_cer_updated || updated.feed_cer_updated {
-                        match db.assets.lookup(updated.asset_id) {
-                            .Some(asset) => {
-                                if !bitshares.protocol.Price.eq_price(
-                                    asset.options.core_exchange_rate,
-                                    updated.current_feed.feed.core_exchange_rate
-                                ) {
-                                    asset.options.core_exchange_rate = updated.current_feed.feed.core_exchange_rate
-                                    db.assets.insert(asset.id, asset)
-                                }
-                            },
-                            .None => (),
-                        }
-                        let reset = db.asset_bitasset.lookup(id) ?? updated
-                        reset.asset_cer_updated = false
-                        reset.feed_cer_updated = false
-                        db.asset_bitasset.insert(id, reset)
+                if !b.feed_is_expired(head_time) { continue }
+                if !after_hardfork_615 && !b.feed_is_expired_before_hf_615(head_time) { continue }
+                let old_current_feed = b.current_feed.clone()
+                let old_median_feed = b.median_feed.clone()
+                db.update_bitasset_current_feed(id, false)
+                let updated = db.asset_bitasset.lookup(id) ?? b
+                let asset_obj = match db.assets.lookup(updated.asset_id) { .Some(a) => a, .None => continue }
+                if !bitshares.protocol.Price.is_null(updated.current_feed.feed.settlement_price)
+                    && !feed_margin_call_params_equal(updated.current_feed.feed, old_current_feed.feed) {
+                    let _ = db.check_call_orders(asset_obj.id, true, false, false, true)?
+                } else if after_core_hardfork_2582
+                    && !bitshares.protocol.Price.is_null(updated.median_feed.feed.settlement_price)
+                    && !feed_margin_call_params_equal(updated.median_feed.feed, old_median_feed.feed) {
+                    let _ = db.check_call_orders(asset_obj.id, true, false, false, true)?
+                }
+                if updated.asset_cer_updated || updated.feed_cer_updated {
+                    let reset = db.asset_bitasset.lookup(id) ?? updated
+                    reset.asset_cer_updated = false
+                    reset.feed_cer_updated = false
+                    db.asset_bitasset.insert(id, reset.clone())
+                    if !bitshares.protocol.Price.eq_price(asset_obj.options.core_exchange_rate, reset.current_feed.feed.core_exchange_rate) {
+                        let upd_asset = asset_obj.clone()
+                        upd_asset.options.core_exchange_rate = reset.current_feed.feed.core_exchange_rate
+                        db.assets.insert(upd_asset.id, upd_asset)
                     }
                 }
             },
@@ -303,7 +438,7 @@ pub fn Database.update_core_exchange_rates(mut db: Database) {
                 let reset = b
                 reset.asset_cer_updated = false
                 reset.feed_cer_updated = false
-                db.asset_bitasset.insert(id, reset)
+                db.asset_bitasset.insert(id, reset.clone())
             },
             .None => (),
         }
@@ -338,42 +473,136 @@ pub fn Database.update_credit_offers_and_deals(mut db: Database) {
         }
     }
 
-    // Expire deals whose latest_repay_time has arrived.
+    // Auto-process due deals: attempt automatic repayment first, then expire
+    // the remaining unpaid debt and seize remaining collateral for the lender.
     let deal_ids = db.credit_deals.keys()
     for id in deal_ids {
-        match db.credit_deals.lookup(id) {
-            .Some(deal) => {
-                if deal.latest_repay_time.sec_since_epoch > head_time.sec_since_epoch { continue }
-                // Update offer balance.
-                match db.credit_offers.lookup(deal.offer_id) {
-                    .Some(offer) => {
-                        offer.total_balance -= deal.debt_amount
-                        db.credit_offers.insert(offer.id, offer)
+        let deal = match db.credit_deals.lookup(id) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        if deal.latest_repay_time.sec_since_epoch > head_time.sec_since_epoch { continue }
+
+        if deal.auto_repay != 0 {
+            let denom = bitshares.protocol.GRAPHENE_FEE_RATE_DENOM.to_u64()
+            let fee_rate = deal.fee_rate.to_u64()
+            let debt_u = deal.debt_amount.to_u64()
+            let required_fee_prod = bitshares.protocol.mul_u128(debt_u, fee_rate)
+            let required_fee_num = bitshares.protocol.U128.add(
+                required_fee_prod, bitshares.protocol.U128.from_u64(denom - 1))
+            let (required_fee, _) = bitshares.protocol.divmod_u128(required_fee_num, denom)
+            let total_required = bitshares.protocol.U128.add(
+                required_fee, bitshares.protocol.U128.from_u64(debt_u))
+            let balance = db.get_balance(deal.borrower, deal.debt_asset).amount
+            let balance_u = if balance > 0 { balance.to_u64() } else { 0u64 }
+            let choose_full = deal.auto_repay == bitshares.protocol.CDAR_ONLY_FULL_REPAYMENT
+                || bitshares.protocol.U128.compare(bitshares.protocol.U128.from_u64(balance_u), total_required) != .Less
+            let repay_amount: i64 = 0
+            let credit_fee: i64 = 0
+            let have_repay_op = false
+            let i64_max: u64 = 9223372036854775807
+            if choose_full {
+                if required_fee.hi == 0 && required_fee.lo <= i64_max {
+                    repay_amount = deal.debt_amount
+                    credit_fee = required_fee.lo.to_i64()
+                    have_repay_op = true
+                }
+            } else {
+                let fee_rate_denom = denom.checked_add(fee_rate) ?? 1
+                let (debt_q, _) = bitshares.protocol.divmod_u128(
+                    bitshares.protocol.mul_u128(balance_u, denom), fee_rate_denom)
+                let debt_to_repay_0 = debt_q.lo
+                let collateral_amount_u = deal.collateral_amount.to_u64()
+                let (coll_q, _) = bitshares.protocol.divmod_u128(
+                    bitshares.protocol.mul_u128(debt_to_repay_0, collateral_amount_u), debt_u)
+                if coll_q.hi == 0 && collateral_amount_u > 0 {
+                    let prod = bitshares.protocol.mul_u128(coll_q.lo, debt_u)
+                    let (q, rem) = bitshares.protocol.divmod_u128(prod, collateral_amount_u)
+                    let debt_final = bitshares.protocol.U128.add(
+                        q, bitshares.protocol.U128.from_u64(if rem > 0 { 1 } else { 0 }))
+                    if debt_final.hi == 0 && debt_final.lo > 0 && debt_final.lo <= i64_max {
+                        let fee_prod = bitshares.protocol.mul_u128(debt_final.lo, fee_rate)
+                        let fee_num = bitshares.protocol.U128.add(
+                            fee_prod, bitshares.protocol.U128.from_u64(denom - 1))
+                        let (fee_q, _) = bitshares.protocol.divmod_u128(fee_num, denom)
+                        if fee_q.hi == 0 && fee_q.lo <= i64_max {
+                            repay_amount = debt_final.lo.to_i64()
+                            credit_fee = fee_q.lo.to_i64()
+                            have_repay_op = true
+                        }
+                    }
+                }
+            }
+            if have_repay_op {
+                let repay_op = bitshares.protocol.CreditDealRepayOperation {}
+                repay_op.account = deal.borrower
+                repay_op.deal_id = deal.id
+                repay_op.repay_amount = bitshares.protocol.Asset.new(repay_amount, deal.debt_asset)
+                repay_op.credit_fee = bitshares.protocol.Asset.new(credit_fee, deal.debt_asset)
+                let repay_result: Option<bitshares.protocol.OperationResult> = try {
+                    .Some(apply_credit_deal_repay(mut db, repay_op.clone())?)
+                } catch {
+                    _ => .None,
+                }
+                match repay_result {
+                    .Some(res) => {
+                        db.record_virtual_operation(.CreditDealRepay(repay_op), res)
                     },
                     .None => (),
                 }
-                // Update deal summary.
-                let summary_ids = db.credit_deal_summaries.keys()
-                for sid in summary_ids {
-                    match db.credit_deal_summaries.lookup(sid) {
-                        .Some(summary) => {
-                            if summary.offer_id == deal.offer_id && summary.borrower == deal.borrower {
-                                if summary.total_debt_amount == deal.debt_amount {
-                                    let _ = db.credit_deal_summaries.remove(sid)
-                                } else {
-                                    summary.total_debt_amount -= deal.debt_amount
-                                    db.credit_deal_summaries.insert(sid, summary)
-                                }
-                            }
-                        },
-                        .None => (),
-                    }
+                // If the deal was fully repaid by the automatic repayment,
+                // there is nothing left to expire.
+                match db.credit_deals.lookup(id) {
+                    .Some(_) => (),
+                    .None => continue,
                 }
-                let _ = try { db.adjust_balance(deal.offer_owner, bitshares.protocol.Asset.new(deal.collateral_amount, deal.collateral_asset))? } catch { _ => () }
-                let _ = db.credit_deals.remove(id)
+            }
+        }
+
+        let deal2 = match db.credit_deals.lookup(id) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        // Update offer balance: the unpaid debt is written off.
+        match db.credit_offers.lookup(deal2.offer_id) {
+            .Some(offer) => {
+                offer.total_balance -= deal2.debt_amount
+                db.credit_offers.insert(offer.id, offer)
             },
             .None => (),
         }
+        // Update deal summary.
+        let summary_ids = db.credit_deal_summaries.keys()
+        for sid in summary_ids {
+            match db.credit_deal_summaries.lookup(sid) {
+                .Some(summary) => {
+                    if summary.offer_id == deal2.offer_id && summary.borrower == deal2.borrower {
+                        if summary.total_debt_amount == deal2.debt_amount {
+                            let _ = db.credit_deal_summaries.remove(sid)
+                        } else {
+                            summary.total_debt_amount -= deal2.debt_amount
+                            db.credit_deal_summaries.insert(sid, summary)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        // Seized collateral goes to the offer owner.
+        let _ = try {
+            db.adjust_balance(deal2.offer_owner,
+                bitshares.protocol.Asset.new(deal2.collateral_amount, deal2.collateral_asset))?
+        } catch { _ => () }
+        let vop = bitshares.protocol.CreditDealExpiredOperation {}
+        vop.deal_id = deal2.id
+        vop.offer_id = deal2.offer_id
+        vop.offer_owner = deal2.offer_owner
+        vop.borrower = deal2.borrower
+        vop.unpaid_amount = bitshares.protocol.Asset.new(deal2.debt_amount, deal2.debt_asset)
+        vop.collateral = bitshares.protocol.Asset.new(deal2.collateral_amount, deal2.collateral_asset)
+        vop.fee_rate = deal2.fee_rate
+        db.record_virtual_operation(.CreditDealExpired(vop), bitshares.protocol.OperationResult.VoidResult)
+        let _ = db.credit_deals.remove(id)
     }
 }
 

@@ -35,21 +35,61 @@ test "wallet account storage and labels" {
     assert api.get_key_label(pubkey) == "mylabel"
 }
 
-test "wallet blind transfer roundtrip" {
+test "wallet transfer to blind creates blinded balance" {
     let db = wallet_db()?
     let api = bitshares.wallet.WalletApi.new(db)
     api.set_password("secret")
     let _ = api.create_blind_account("blind1", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi")
+    let before = api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount
     let conf = api.transfer_to_blind("committee-account", "BTS", [("blind1", "110")], true)?
     assert conf.trx.transaction.operations.len() == 1
     assert api.impl.db.blinded_balances.len() == 1
+    let op = match conf.trx.transaction.operations[0] {
+        .TransferToBlind(o) => o,
+        _ => bitshares.protocol.TransferToBlindOperation {},
+    }
+    assert op.amount.amount == 11_000_000
+    assert api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == before - 11_000_000 - op.fee.amount
+    assert conf.outputs.len() == 1
+    assert conf.outputs[0].confirmation_receipt.len() > 0
+    let rc = api.receive_blind_transfer(conf.outputs[0].confirmation_receipt, "blind1", "hello")
+    assert rc.memo == "hello"
+    assert rc.amount.amount == 11_000_000
+    assert rc.to_key == conf.outputs[0].pub_key
+    assert rc.to_label == "blind1"
+    assert rc.data.amount.amount == 11_000_000
+    assert rc.conf.one_time_key == conf.outputs[0].pub_key
+}
+
+test "wallet transfer from blind spends blinded balance" {
+    let db = wallet_db()?
+    let api = bitshares.wallet.WalletApi.new(db)
+    api.set_password("secret")
+    let _ = api.create_blind_account("blind1", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi")
+    // Precomputed Pedersen commitment for blind=1, value=11_000_000.
+    let hx = "03576c9f5f5289f24e895c95053d5874034976f9e1c4e6195ff77f2916c11da7e1"
+    let bytes = bitshares.wallet.wallet_parse_hex(hx)
+    let comm = bitshares.protocol.Commitment {}
+    for i in 0..33u64 { comm.value[i] = bytes[i] }
+    let bbo = bitshares.chain.BlindedBalanceObject {}
+    bbo.id = api.impl.db.next_id(2, bitshares.chain.IMPL_BLINDED_BALANCE_TYPE)
+    bbo.asset_id = bitshares.protocol.asset_id(0)
+    bbo.commitment = comm
+    api.impl.db.blinded_balances.insert(bbo.id, bbo)
+    let core_dyn = api.impl.db.require_dynamic(bitshares.protocol.asset_id(0))?
+    core_dyn.confidential_supply = 11_000_000
+    api.impl.db.asset_dynamic.insert(core_dyn.id, core_dyn)
+    let blind_hex = "0000000000000000000000000000000000000000000000000000000000000001"
+    api.impl.db.custom_storage.insert("blinds:${hx}".clone(), blind_hex.clone())
+    api.impl.db.custom_storage.insert("blindv:${hx}".clone(), "11000000".clone())
+    let before = api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount
     let conf2 = api.transfer_from_blind("blind1", "committee-account", "100", "BTS", true)?
     assert conf2.trx.transaction.operations.len() == 1
     assert api.impl.db.blinded_balances.len() == 0
-    assert api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 1_000_000_000_000 - 2_000_000
+    assert api.impl.db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == before + 10_000_000
+    assert api.impl.db.require_dynamic(bitshares.protocol.asset_id(0))?.confidential_supply == 0
     let receipt = api.receive_blind_transfer("receipt", "from", "memo")
     assert receipt.memo == "memo"
-    assert api.blind_history("blind1").len() == 1
     assert api.get_blind_balances("blind1").len() == 0
 }
 

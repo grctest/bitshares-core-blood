@@ -342,7 +342,12 @@ pub fn proposal_operation_hardfork_check(
         .CommitteeMemberUpdateGlobalParameters(v) => {
             check_global_parameters_hf(block_time, v.new_parameters)?
         },
-        _ => (),
+        _ => {
+            if !bitshares.chain.operation_hardfork_check(op.tag(), block_time) {
+                fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                    "Operation is not enabled yet")
+            }
+        },
     }
 }
 

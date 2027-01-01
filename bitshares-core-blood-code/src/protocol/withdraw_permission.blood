@@ -34,6 +34,8 @@ pub fn WithdrawPermissionUpdateOperation.validate(op: WithdrawPermissionUpdateOp
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.withdrawal_limit.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "limit must be positive") }
     if op.withdrawal_period_sec == 0 { fail AssertionFailed.new(ERR_VALIDATION, "period must be positive") }
+    if op.withdraw_from_account == op.authorized_account { fail AssertionFailed.new(ERR_VALIDATION, "accounts must differ") }
+    if op.periods_until_expiration == 0 { fail AssertionFailed.new(ERR_VALIDATION, "periods must be positive") }
 }
 
 pub struct WithdrawPermissionClaimOperation {
@@ -60,6 +62,7 @@ pub fn WithdrawPermissionClaimOperation.calculate_fee(op: WithdrawPermissionClai
 pub fn WithdrawPermissionClaimOperation.validate(op: WithdrawPermissionClaimOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.amount_to_withdraw.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
+    if op.withdraw_to_account == op.withdraw_from_account { fail AssertionFailed.new(ERR_VALIDATION, "accounts must differ") }
 }
 
 pub struct WithdrawPermissionDeleteOperation {

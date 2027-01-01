@@ -23,10 +23,14 @@ pub fn WalletApi.require_amount(api: WalletApi, amount: str, symbol_or_id: str) 
 
 pub fn WalletApi.submit_transaction(mut api: WalletApi, tx_in: bitshares.protocol.Transaction, broadcast: bool) -> bitshares.protocol.SignedTransaction fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let tx = tx_in.clone()
-    bitshares.protocol.Transaction.validate(tx)?
     let schedule = api.impl.db.global_property.parameters.current_fees.clone()
     for i in 0..tx.operations.len() {
         let op = tx.operations[i].clone()
+        let required = schedule.calculate_fee(op.clone())?
+        if op.fee().asset_id == bitshares.protocol.asset_id(0)
+            && op.fee().amount >= required.amount {
+            continue
+        }
         let mut_op = op.clone()
         let rate = bitshares.protocol.Price.unit_price(bitshares.protocol.asset_id(0))
         let _ = schedule.set_fee(mut mut_op, rate)?

@@ -242,14 +242,9 @@ pub fn apply_asset_update_bitasset(mut db: Database, op: bitshares.protocol.Asse
     if op.new_options.short_backing_asset != old_options.short_backing_asset && (asset.options.flags & (bitshares.protocol.ASSET_FLAG_WITNESS_FED_ASSET | bitshares.protocol.ASSET_FLAG_COMMITTEE_FED_ASSET)) != 0 {
         bad.feeds = []
     }
-    if needs_feed_update {
-        bad.update_median_feeds(db.head_block_time(), db.dynamic_global_property.next_maintenance_time)
-        bad.current_feed = bad.median_feed.clone()
-    } else {
-        bad.refresh_cache()
-    }
     db.asset_bitasset.insert(bid, bad)
-    let _ = db.check_call_orders_for_asset(asset.id)?
+    db.update_bitasset_current_feed(bid, !needs_feed_update)
+    let _ = db.check_call_orders(asset.id, true, false, false, false)?
     bitshares.protocol.OperationResult.VoidResult
 }
 
@@ -279,10 +274,9 @@ pub fn apply_asset_update_feed_producers(mut db: Database, op: bitshares.protoco
         if !exists { new_feeds.push((a, bitshares.protocol.TimePointSec {}, PriceFeedWithIcr {})) }
     }
     bad.feeds = new_feeds
-    bad.update_median_feeds(db.head_block_time(), db.dynamic_global_property.next_maintenance_time)
-    bad.current_feed = bad.median_feed.clone()
     db.asset_bitasset.insert(bid, bad)
-    let _ = db.check_call_orders_for_asset(asset.id)?
+    db.update_bitasset_current_feed(bid, false)
+    let _ = db.check_call_orders(asset.id, true, false, false, false)?
     bitshares.protocol.OperationResult.VoidResult
 }
 
@@ -333,42 +327,232 @@ pub fn apply_asset_fund_fee_pool(mut db: Database, op: bitshares.protocol.AssetF
     bitshares.protocol.OperationResult.VoidResult
 }
 
+fn pay_collateral_fees(
+    mut db: Database,
+    pays: bitshares.protocol.Asset,
+    settled_amount: bitshares.protocol.Asset,
+    asset_to_settle: AssetObject,
+    bitasset: AssetBitassetDataObject
+) -> Option<bitshares.protocol.Asset> fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let head_time = db.head_block_time()
+    if hardfork_passed(head_time, HARDFORK_CORE_2591_TIME)
+        && !bitasset.is_prediction_market
+        && !bitshares.protocol.Price.is_null(bitasset.current_feed.feed.settlement_price) {
+        let fill_price = bitasset.get_margin_call_order_price()
+        let mcop = try {
+            pays.multiply_and_round_up(fill_price)?
+        } catch {
+            _ => return .None,
+        }
+        if mcop.amount > 0 && mcop.amount < settled_amount.amount {
+            let collateral_fees = bitshares.protocol.Asset.sub(settled_amount, mcop)?
+            db.accumulate_asset_fee(asset_to_settle, collateral_fees)?
+            return .Some(collateral_fees)
+        }
+    }
+    .None
+}
+
+fn settle_result(
+    pays: bitshares.protocol.Asset,
+    settled_amount: bitshares.protocol.Asset,
+    collateral_fees: Option<bitshares.protocol.Asset>,
+    issuer_fees: bitshares.protocol.Asset
+) -> bitshares.protocol.OperationResult {
+    let fees: Vec<bitshares.protocol.Asset> = []
+    match collateral_fees { .Some(f) => fees.push(f), .None => () }
+    fees.push(issuer_fees)
+    let ext = bitshares.protocol.ExtendableOperationResult {}
+    ext.paid = .Some([pays])
+    ext.received = .Some([settled_amount])
+    ext.fees = .Some(fees)
+    bitshares.protocol.OperationResult.ExtendableResult(ext)
+}
+
+fn pay_settle_from_gs_fund(
+    mut db: Database,
+    op: bitshares.protocol.AssetSettleOperation,
+    asset_to_settle: AssetObject,
+    bitasset_id: bitshares.protocol.ObjectId,
+    bitasset: AssetBitassetDataObject
+) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let head_time = db.head_block_time()
+    let maint_time = db.dynamic_global_property.next_maintenance_time
+    let dyn = db.require_dynamic(asset_to_settle.id)?
+    let collateral_id = bitasset.options.short_backing_asset
+    let full_supply = op.amount.amount == dyn.current_supply
+    let settled_amount = if full_supply {
+        bitshares.protocol.Asset.new(bitasset.settlement_fund, collateral_id)
+    } else {
+        bitshares.protocol.Price.mul_asset(bitasset.settlement_price, op.amount)?
+    }
+    if !full_supply && settled_amount.amount > bitasset.settlement_fund {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Internal error: amount in the global settlement fund is not sufficient to pay the settlement")
+    }
+    if settled_amount.amount == 0 && !bitasset.is_prediction_market && maint_time.sec_since_epoch > HARDFORK_CORE_184_TIME {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Settle amount is too small to receive anything due to rounding")
+    }
+    let pays = if !full_supply && settled_amount.amount != 0 && maint_time.sec_since_epoch > HARDFORK_CORE_342_TIME {
+        settled_amount.multiply_and_round_up(bitasset.settlement_price)?
+    } else {
+        op.amount
+    }
+    let neg_pays = bitshares.protocol.Asset.neg(pays)?
+    db.adjust_balance(op.account, neg_pays)?
+    let issuer_fees = bitshares.protocol.Asset.new(0, collateral_id)
+    let mut_settled = settled_amount
+    let mut_collateral_fees: Option<bitshares.protocol.Asset> = .None
+    let mut_issuer_fees = issuer_fees
+    if settled_amount.amount > 0 {
+        let upd = bitasset.clone()
+        upd.settlement_fund -= settled_amount.amount
+        db.asset_bitasset.insert(bitasset_id, upd)
+        mut_collateral_fees = pay_collateral_fees(mut db, pays, settled_amount, asset_to_settle.clone(), bitasset.clone())?
+        match mut_collateral_fees {
+            .Some(f) => mut_settled = bitshares.protocol.Asset.sub(mut_settled, f)?,
+            .None => (),
+        }
+        if head_time.sec_since_epoch >= HARDFORK_CORE_1780_TIME {
+            let collateral_asset = db.require_asset(mut_settled.asset_id)?
+            let paid_fee = db.pay_market_fees(op.account, collateral_asset, mut_settled, false)?
+            mut_issuer_fees = paid_fee
+            mut_settled = bitshares.protocol.Asset.sub(mut_settled, paid_fee)?
+        }
+        if mut_settled.amount > 0 { db.adjust_balance(op.account, mut_settled)? }
+    }
+    let dyn_upd = db.require_dynamic(asset_to_settle.id)?
+    dyn_upd.current_supply -= pays.amount
+    db.asset_dynamic.insert(asset_to_settle.dynamic_asset_data_id, dyn_upd)
+    settle_result(pays, mut_settled, mut_collateral_fees, mut_issuer_fees)
+}
+
+fn pay_settle_from_individual_pool(
+    mut db: Database,
+    op: bitshares.protocol.AssetSettleOperation,
+    asset_to_settle: AssetObject,
+    bitasset_id: bitshares.protocol.ObjectId,
+    bitasset: AssetBitassetDataObject
+) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let collateral_id = bitasset.options.short_backing_asset
+    let mut_pays = bitshares.protocol.Asset.new(bitasset.individual_settlement_debt, bitasset.asset_id)
+    let mut_settled = bitshares.protocol.Asset.new(bitasset.individual_settlement_fund, collateral_id)
+    if op.amount.amount < bitasset.individual_settlement_debt {
+        let sp = bitasset.get_individual_settlement_price()
+        mut_settled = bitshares.protocol.Price.mul_asset(sp, op.amount)?
+        if mut_settled.amount <= 0 {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Settle amount is too small to receive anything due to rounding")
+        }
+        mut_pays = mut_settled.multiply_and_round_up(sp)?
+    }
+    let neg_pays = bitshares.protocol.Asset.neg(mut_pays)?
+    db.adjust_balance(op.account, neg_pays)?
+    let upd = bitasset.clone()
+    upd.individual_settlement_debt -= mut_pays.amount
+    upd.individual_settlement_fund -= mut_settled.amount
+    db.asset_bitasset.insert(bitasset_id, upd)
+    let dyn = db.require_dynamic(asset_to_settle.id)?
+    dyn.current_supply -= mut_pays.amount
+    db.asset_dynamic.insert(asset_to_settle.dynamic_asset_data_id, dyn)
+    let collateral_fees = pay_collateral_fees(mut db, mut_pays, mut_settled, asset_to_settle.clone(), bitasset.clone())?
+    match collateral_fees {
+        .Some(f) => mut_settled = bitshares.protocol.Asset.sub(mut_settled, f)?,
+        .None => (),
+    }
+    let collateral_asset = db.require_asset(mut_settled.asset_id)?
+    let issuer_fees = db.pay_market_fees(op.account, collateral_asset, mut_settled, false)?
+    mut_settled = bitshares.protocol.Asset.sub(mut_settled, issuer_fees)?
+    if mut_settled.amount > 0 { db.adjust_balance(op.account, mut_settled)? }
+    let old_feed_price = bitasset.current_feed.feed.settlement_price
+    db.update_bitasset_current_feed(bitasset_id, true)
+    let bad2 = db.asset_bitasset.lookup(bitasset_id) ?? AssetBitassetDataObject {}
+    if bad2.individual_settlement_debt == 0 && !bitshares.protocol.Price.eq_price(old_feed_price, bad2.current_feed.feed.settlement_price) {
+        let _ = db.check_call_orders(asset_to_settle.id, true, false, false, false)?
+    }
+    settle_result(mut_pays, mut_settled, collateral_fees, issuer_fees)
+}
+
 pub fn apply_asset_settle(mut db: Database, op: bitshares.protocol.AssetSettleOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.AssetSettleOperation.validate(op)?
     let _acct = db.require_account(op.account)?
     let asset = db.require_asset(op.amount.asset_id)?
     if !asset.is_market_issued() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "can only settle market-issued asset") }
-    if db.get_balance(op.account, op.amount.asset_id).amount < op.amount.amount {
-        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance to settle")
-    }
-    let bad_id = match asset.bitasset_data_id { .Some(id) => id, .None => bitshares.protocol.ObjectId {} }
+    let bad_id = match asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "missing bitasset data") }
     let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
-    let neg = bitshares.protocol.Asset.neg(op.amount)?
-    db.adjust_balance(op.account, neg)?
-    if bad.is_globally_settled() {
-        let collateral_id = bad.options.short_backing_asset
-        let collateral = bitshares.protocol.Price.mul_asset(bad.settlement_price, op.amount)?
-        if collateral.asset_id != collateral_id || collateral.amount <= 0 {
-            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "settle amount too small")
-        }
-        if collateral.amount > bad.settlement_fund {
-            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient global settlement fund")
-        }
-        let upd = bad
-        upd.settlement_fund -= collateral.amount
-        db.asset_bitasset.insert(bad_id, upd)
-        let dyn = db.require_dynamic(asset.id)?
-        dyn.current_supply -= op.amount.amount
-        db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
-        db.adjust_balance(op.account, collateral)?
-        return bitshares.protocol.OperationResult.VoidResult
+    if !asset.can_force_settle() && !bad.is_globally_settled() && !bad.is_individually_settled_to_fund() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Either the asset need to have the force_settle flag enabled, or it need to be globally settled, or the individual settlement pool is not empty")
     }
+    let now = db.head_block_time()
+    if bad.is_prediction_market {
+        if !bad.is_globally_settled() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Global settlement must occur before force settling a prediction market") }
+    } else if bitshares.protocol.Price.is_null(bad.current_feed.feed.settlement_price) {
+        if now.sec_since_epoch <= HARDFORK_CORE_216_TIME {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Before the core-216 hard fork, unable to force settle when there is no sufficient price feeds")
+        }
+        if !bad.is_globally_settled() && !bad.is_individually_settled_to_fund() {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot force settle with no price feed if the asset is not globally settled and the individual settlement pool is not empty")
+        }
+    }
+    if db.get_balance(op.account, op.amount.asset_id).amount < op.amount.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Insufficient balance")
+    }
+    if hardfork_passed(now, HARDFORK_CORE_973_TIME) {
+        if !is_authorized_asset(db, _acct, asset) {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "The account is not allowed to settle the asset")
+        }
+        let collateral_asset = db.require_asset(bad.options.short_backing_asset)?
+        if !is_authorized_asset(db, _acct, collateral_asset) {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "The account is not allowed to receive the backing asset")
+        }
+    }
+    if bad.is_globally_settled() {
+        return pay_settle_from_gs_fund(mut db, op, asset, bad_id, bad)?
+    }
+    let mut_result: bitshares.protocol.OperationResult = bitshares.protocol.OperationResult.VoidResult
+    let mut_to_settle = op.amount
+    let mut_has_result = false
+    if bad.is_individually_settled_to_fund() {
+        mut_result = pay_settle_from_individual_pool(mut db, op, asset.clone(), bad_id, bad.clone())?
+        mut_has_result = true
+        let bad_after = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+        if bad_after.is_individually_settled_to_fund() || !asset.can_force_settle() {
+            return mut_result
+        }
+        match mut_result {
+            .ExtendableResult(ext) => match ext.paid {
+                .Some(ps) => { if ps.len() > 0 { mut_to_settle = bitshares.protocol.Asset.sub(op.amount, ps[0])? } },
+                .None => (),
+            },
+            _ => (),
+        }
+    }
+    if hardfork_passed(now, HARDFORK_CORE_2582_TIME) && mut_to_settle.amount == 0 {
+        return mut_result
+    }
+    if hardfork_passed(now, HARDFORK_CORE_2587_TIME) && bitshares.protocol.Price.is_null(bad.current_feed.feed.settlement_price) {
+        return mut_result
+    }
+    let neg = bitshares.protocol.Asset.neg(mut_to_settle)?
+    db.adjust_balance(op.account, neg)?
     let fs = ForceSettlementObject {}
     fs.id = db.next_id(1, bitshares.protocol.FORCE_SETTLEMENT_OBJECT_TYPE)
     fs.owner = op.account
-    fs.balance = op.amount
-    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: db.head_block_time().sec_since_epoch + bad.options.force_settlement_delay_sec }
+    fs.balance = mut_to_settle
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: now.sec_since_epoch + bad.options.force_settlement_delay_sec }
+    let fs_id = fs.id
     db.force_settlements.insert(fs.id, fs)
+    if db.dynamic_global_property.next_maintenance_time.sec_since_epoch > HARDFORK_CORE_2481_TIME {
+        db.apply_force_settlement(fs_id, bad_id, asset.id)?
+    }
+    if mut_has_result {
+        match mut_result {
+            .ExtendableResult(ext) => {
+                let r2 = ext
+                r2.new_objects = .Some([fs_id])
+                return bitshares.protocol.OperationResult.ExtendableResult(r2)
+            },
+            _ => (),
+        }
+    }
     bitshares.protocol.OperationResult.VoidResult
 }
 
@@ -394,6 +578,12 @@ pub fn apply_asset_global_settle(mut db: Database, op: bitshares.protocol.AssetG
     bitshares.protocol.OperationResult.VoidResult
 }
 
+fn feed_margin_call_params_equal(a: bitshares.protocol.PriceFeed, b: bitshares.protocol.PriceFeed) -> bool {
+    bitshares.protocol.Price.eq_price(a.settlement_price, b.settlement_price)
+        && a.maintenance_collateral_ratio == b.maintenance_collateral_ratio
+        && a.maximum_short_squeeze_ratio == b.maximum_short_squeeze_ratio
+}
+
 pub fn apply_asset_publish_feed(mut db: Database, op: bitshares.protocol.AssetPublishFeedOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.AssetPublishFeedOperation.validate(op)?
     check_asset_publish_feed_extensions_hf_bsip77(db.head_block_time(), op)?
@@ -401,6 +591,8 @@ pub fn apply_asset_publish_feed(mut db: Database, op: bitshares.protocol.AssetPu
     let asset = db.require_asset(op.asset_id)?
     let bid = match asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not a bitasset") }
     let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+    let old_feed = bad.current_feed.feed
+    let old_median_feed = bad.median_feed.feed
     let pf = PriceFeedWithIcr.new(op.feed, op.initial_collateral_ratio)
     let updated = false
     let feeds: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.TimePointSec, PriceFeedWithIcr)> = []
@@ -414,9 +606,47 @@ pub fn apply_asset_publish_feed(mut db: Database, op: bitshares.protocol.AssetPu
     }
     if !updated { feeds.push((op.publisher, db.head_block_time(), pf)) }
     bad.feeds = feeds
-    bad.update_median_feeds(db.head_block_time(), db.dynamic_global_property.next_maintenance_time)
-    bad.current_feed = bad.median_feed.clone()
     db.asset_bitasset.insert(bid, bad)
+    db.update_bitasset_current_feed(bid, false)
+    let head_time = db.head_block_time()
+    let next_maint = db.dynamic_global_property.next_maintenance_time
+    let after_2582 = hardfork_passed(head_time, HARDFORK_CORE_2582_TIME)
+    let bad2 = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+    if !after_2582 && feed_margin_call_params_equal(old_feed, bad2.current_feed.feed) {
+        return bitshares.protocol.OperationResult.VoidResult
+    }
+    if after_2582 && feed_margin_call_params_equal(old_median_feed, bad2.median_feed.feed) {
+        return bitshares.protocol.OperationResult.VoidResult
+    }
+    // Feed changed: revive a globally settled asset when its fund is healthy enough.
+    if bad2.is_globally_settled() && !bitshares.protocol.Price.is_null(bad2.current_feed.feed.settlement_price) {
+        let should_revive = false
+        let mia_dyn = db.require_dynamic(asset.id)?
+        if mia_dyn.current_supply == 0 {
+            should_revive = true
+        } else if next_maint.sec_since_epoch <= HARDFORK_CORE_1270_TIME {
+            let fund_call_price = bitshares.protocol.Price.invert(
+                bitshares.protocol.Price.call_price(
+                    bitshares.protocol.Asset.new(mia_dyn.current_supply, op.asset_id),
+                    bitshares.protocol.Asset.new(bad2.settlement_fund, bad2.options.short_backing_asset),
+                    bad2.current_feed.feed.maintenance_collateral_ratio
+                )?
+            )
+            should_revive = bitshares.protocol.Price.lt_price(fund_call_price, bad2.current_feed.feed.settlement_price)
+        } else {
+            let fund_coll = bitshares.protocol.Price.from_assets(
+                bitshares.protocol.Asset.new(bad2.settlement_fund, bad2.options.short_backing_asset),
+                bitshares.protocol.Asset.new(mia_dyn.current_supply, op.asset_id)
+            )?
+            if hardfork_next_maintenance_passed(next_maint, HARDFORK_CORE_2290_TIME) {
+                should_revive = bitshares.protocol.Price.gt_price(fund_coll, bad2.current_initial_collateralization)
+            } else {
+                should_revive = bitshares.protocol.Price.gt_price(fund_coll, bad2.current_maintenance_collateralization)
+            }
+        }
+        if should_revive { db.revive_bitasset(asset.id, bid) }
+    }
+    let _ = db.check_call_orders(asset.id, true, false, false, false)?
     bitshares.protocol.OperationResult.VoidResult
 }
 

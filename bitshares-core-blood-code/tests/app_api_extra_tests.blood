@@ -15,7 +15,9 @@ test "block api and network broadcast api" {
     let trx = bitshares.protocol.SignedTransaction {}
     let op = bitshares.protocol.CustomOperation {}
     op.payer = bitshares.protocol.account_id(0)
-    op.fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    let base_fee = bitshares.protocol.FeeSchedule.get_default()
+    let req_fee = base_fee.calculate_fee(.Custom(op.clone()))?
+    op.fee = bitshares.protocol.Asset.new(req_fee.amount + 10_000, bitshares.protocol.asset_id(0))
     trx.transaction.operations.push(.Custom(op))
     trx.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 10 }
     napi.broadcast_transaction(trx.clone())?

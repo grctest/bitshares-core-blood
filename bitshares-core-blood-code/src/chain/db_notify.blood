@@ -89,6 +89,57 @@ pub fn operation_impacted_accounts(op: bitshares.protocol.Operation) -> Vec<bits
     out
 }
 
+
+fn record_result_changes(mut db: Database, result: bitshares.protocol.OperationResult) {
+    match result {
+        .ExtendableResult(ext) => {
+            match ext.new_objects {
+                .Some(ids) => { for id in ids { notify_add(mut db.changed_objects, id) } },
+                .None => (),
+            }
+            match ext.updated_objects {
+                .Some(ids) => { for id in ids { notify_add(mut db.changed_objects, id) } },
+                .None => (),
+            }
+            match ext.removed_objects {
+                .Some(ids) => { for id in ids { notify_add(mut db.removed_objects, id) } },
+                .None => (),
+            }
+        },
+        .GenericResult(g) => {
+            for id in g.new_objects { notify_add(mut db.changed_objects, id) }
+            for id in g.updated_objects { notify_add(mut db.changed_objects, id) }
+            for id in g.removed_objects { notify_add(mut db.removed_objects, id) }
+        },
+        .ObjectId(id) => notify_add(mut db.changed_objects, id),
+        _ => (),
+    }
+}
+
+pub fn Database.take_changed_objects(mut db: Database) -> (Vec<bitshares.protocol.ObjectId>, Vec<bitshares.protocol.ObjectId>, Vec<bitshares.protocol.ObjectId>) {
+    let changed = db.changed_objects.clone()
+    let removed = db.removed_objects.clone()
+    let impacted = db.impacted_accounts.clone()
+    db.changed_objects = []
+    db.removed_objects = []
+    db.impacted_accounts = []
+    (changed, removed, impacted)
+}
+
+pub fn Database.clear_changed_objects(mut db: Database) {
+    db.changed_objects = []
+    db.removed_objects = []
+    db.impacted_accounts = []
+}
+
+pub fn Database.record_changed_object(mut db: Database, id: bitshares.protocol.ObjectId) {
+    notify_add(mut db.changed_objects, id)
+}
+
+pub fn Database.record_removed_object(mut db: Database, id: bitshares.protocol.ObjectId) {
+    notify_add(mut db.removed_objects, id)
+}
+
 test "impacted accounts includes payer and counterparties" {
     let op = bitshares.protocol.TransferOperation {}
     op.from = bitshares.protocol.account_id(1)

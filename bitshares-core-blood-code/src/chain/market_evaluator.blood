@@ -8,6 +8,7 @@ pub fn apply_limit_order_create(mut db: Database, op: bitshares.protocol.LimitOr
     let recv_asset = db.require_asset(op.min_to_receive.asset_id)?
     if !is_authorized_asset(db, _seller, sell_asset) { fail ChainError.new(9101, "seller not authorized for selling asset") }
     if !is_authorized_asset(db, _seller, recv_asset) { fail ChainError.new(9102, "seller not authorized for receiving asset") }
+    let deferred_charge = db.charge_deferred_fee(op.seller, op.fee)?
     if db.get_balance(op.seller, op.amount_to_sell.asset_id).amount < op.amount_to_sell.amount {
         fail ChainError.new(LIMIT_ORDER_CREATE_INSUFFICIENT_BALANCE, "insufficient balance for limit order")
     }
@@ -19,6 +20,8 @@ pub fn apply_limit_order_create(mut db: Database, op: bitshares.protocol.LimitOr
     order.seller = op.seller
     order.for_sale = op.amount_to_sell.amount
     order.sell_price = bitshares.protocol.Price.from_assets(op.amount_to_sell, op.min_to_receive)?
+    order.deferred_fee = deferred_charge.core_fee
+    order.deferred_paid_fee = deferred_charge.paid_fee
     match op.on_fill {
         .Some(actions) => order.on_fill = actions.clone(),
         .None => (),
@@ -44,6 +47,7 @@ pub fn apply_limit_order_update(mut db: Database, op: bitshares.protocol.LimitOr
         .None => fail ChainError.new(LIMIT_ORDER_UPDATE_NONEXIST_ORDER, "order does not exist"),
     }
     if order.seller != op.seller { fail ChainError.new(LIMIT_ORDER_UPDATE_OWNER_MISMATCH, "order owner mismatch") }
+    let deferred_charge = db.charge_deferred_fee(op.seller, op.fee)?
     match op.new_price {
         .Some(p) => {
             bitshares.protocol.Price.validate(p, false)?
@@ -75,6 +79,11 @@ pub fn apply_limit_order_update(mut db: Database, op: bitshares.protocol.LimitOr
         },
         .None => (),
     }
+    // Refund the previous deferred fee (less the scaled cancellation fee)
+    // before replacing it with the fee charged for this update.
+    db.process_limit_order_update_deferred_fee(order)?
+    order.deferred_fee = deferred_charge.core_fee
+    order.deferred_paid_fee = deferred_charge.paid_fee
     let updated_id = order.id
     let base_asset_id = order.sell_price.base.asset_id
     db.limit_orders.insert(order.id, order)
@@ -154,10 +163,23 @@ pub fn apply_call_order_update(mut db: Database, op: bitshares.protocol.CallOrde
     co.collateral = next_collateral
     co.debt = next_debt
     if co.debt > 0 && co.collateral > 0 {
-        co.call_price = bitshares.protocol.Price.from_assets(
-            bitshares.protocol.Asset.new(co.collateral, collateral_asset.id),
-            bitshares.protocol.Asset.new(co.debt, debt_asset.id)
-        ) ?? co.call_price
+        let next_maint = db.dynamic_global_property.next_maintenance_time
+        if next_maint.sec_since_epoch <= HARDFORK_CORE_1270_TIME {
+            let bad = match debt_asset.bitasset_data_id {
+                .Some(id) => db.asset_bitasset.lookup(id) ?? AssetBitassetDataObject {},
+                .None => AssetBitassetDataObject {},
+            }
+            co.call_price = bitshares.protocol.Price.call_price(
+                bitshares.protocol.Asset.new(co.debt, debt_asset.id),
+                bitshares.protocol.Asset.new(co.collateral, collateral_asset.id),
+                bad.current_feed.feed.maintenance_collateral_ratio
+            ) ?? co.call_price
+        } else {
+            co.call_price = bitshares.protocol.Price.from_assets(
+                bitshares.protocol.Asset.new(1, collateral_asset.id),
+                bitshares.protocol.Asset.new(1, debt_asset.id)
+            ) ?? co.call_price
+        }
     }
     match op.target_collateral_ratio {
         .Some(r) => co.target_collateral_ratio = .Some(r),
@@ -174,23 +196,63 @@ pub fn apply_call_order_update(mut db: Database, op: bitshares.protocol.CallOrde
 
 pub fn apply_bid_collateral(mut db: Database, op: bitshares.protocol.BidCollateralOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.BidCollateralOperation.validate(op)?
-    let _bidder = db.require_account(op.bidder)?
+    let now = db.head_block_time()
+    if now.sec_since_epoch <= HARDFORK_CORE_216_TIME {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Not yet!")
+    }
+    let bidder = db.require_account(op.bidder)?
     let debt_asset = db.require_asset(op.debt_covered.asset_id)?
     if !debt_asset.is_market_issued() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Unable to cover asset: not collateralized") }
+    let next_maint_time = db.dynamic_global_property.next_maintenance_time
+    if hardfork_next_maintenance_passed(next_maint_time, HARDFORK_CORE_2281_TIME) {
+        if !debt_asset.can_bid_collateral() {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Collateral bidding is disabled for this asset")
+        }
+    }
     let bad_id = match debt_asset.bitasset_data_id { .Some(id) => id, .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "missing bitasset data") }
     let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
     if !bad.is_globally_settled() { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot bid since the asset is not globally settled") }
-    if bad.is_prediction_market { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot bid on a prediction market") }
     if op.additional_collateral.asset_id != bad.options.short_backing_asset {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "collateral asset mismatch")
     }
-    // Cancel/replace any existing bid by this bidder for the same debt asset.
+    if bad.is_prediction_market { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot bid on a prediction market") }
     let existing_id: Option<bitshares.protocol.ObjectId> = .None
     let bid_ids = db.collateral_bids.keys()
     for bid_id in bid_ids {
         let bid = db.collateral_bids.lookup(bid_id) ?? CollateralBidObject {}
         if bid.bidder == op.bidder && bid.inv_swan_price.quote.asset_id == op.debt_covered.asset_id {
             existing_id = .Some(bid_id)
+        }
+    }
+    if existing_id is .None && op.debt_covered.amount <= 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can't find bid to cancel?!")
+    }
+    if op.additional_collateral.amount > 0 {
+        let existing_coll: i64 = 0
+        match existing_id {
+            .Some(bid_id) => {
+                let old_bid = db.collateral_bids.lookup(bid_id) ?? CollateralBidObject {}
+                existing_coll = old_bid.get_additional_collateral().amount
+            },
+            .None => (),
+        }
+        let balance = db.get_balance(op.bidder, op.additional_collateral.asset_id).amount
+        let required = if existing_id is .Some(_) && now.sec_since_epoch >= HARDFORK_CORE_1692_TIME {
+            op.additional_collateral.amount - existing_coll
+        } else {
+            op.additional_collateral.amount
+        }
+        if balance < required {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot bid collateral when payer balance is insufficient")
+        }
+    }
+    if hardfork_passed(now, HARDFORK_CORE_973_TIME) {
+        if !is_authorized_asset(db, bidder, debt_asset) {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "The account is not allowed to transact the debt asset")
+        }
+        let coll_asset = db.require_asset(bad.options.short_backing_asset)?
+        if !is_authorized_asset(db, bidder, coll_asset) {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "The account is not allowed to transact the collateral asset")
         }
     }
     match existing_id {
@@ -202,14 +264,8 @@ pub fn apply_bid_collateral(mut db: Database, op: bitshares.protocol.BidCollater
         },
         .None => (),
     }
-    if op.debt_covered.amount <= 0 {
+    if op.debt_covered.amount == 0 {
         return bitshares.protocol.OperationResult.VoidResult
-    }
-    if op.additional_collateral.amount <= 0 {
-        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "additional collateral must be positive")
-    }
-    if db.get_balance(op.bidder, op.additional_collateral.asset_id).amount < op.additional_collateral.amount {
-        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient collateral for bid")
     }
     let neg = bitshares.protocol.Asset.neg(op.additional_collateral)?
     db.adjust_balance(op.bidder, neg)?

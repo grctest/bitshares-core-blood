@@ -1,0 +1,39 @@
+// Live TCP glue over std.sys.Net. All protocol framing and state transitions
+// stay in pure helpers; these wrappers only perform host socket I/O.
+namespace bitshares.net
+
+/// Attempt a TCP connection to `address` ("host:port" or "ip:port").
+/// Returns true when the connection succeeds (socket closed immediately).
+pub fn tcp_connect_once(address: str) -> bool needs { std.sys.Net } {
+    let parsed = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => return false }
+    let fd = try { std.sys.Net.connect(parsed, .None)? } catch { std.sys.IoError { .. } => return false }
+    let _ = try { std.sys.Net.close(fd)?; true } catch { std.sys.IoError { .. } => false }
+    true
+}
+
+/// Bind a TCP listener on `address`, returning true if binding succeeds.
+pub fn tcp_can_listen(address: str) -> bool needs { std.sys.Net } {
+    let parsed = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => return false }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None }
+    let fd = try { std.sys.Net.listen(parsed, opts)? } catch { std.sys.IoError { .. } => return false }
+    let _ = try { std.sys.Net.close(fd)?; true } catch { std.sys.IoError { .. } => false }
+    true
+}
+
+/// Connect to `address`, send `payload` (typically a framed P2P message) and
+/// read at most `max_response` bytes before closing.
+pub fn tcp_exchange(address: str, payload: [u8], max_response: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let parsed = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => return .None }
+    let fd = try { std.sys.Net.connect(parsed, .None)? } catch { std.sys.IoError { .. } => return .None }
+    let sent_ok = try { std.sys.Net.send(fd, payload)?; true } catch { std.sys.IoError { .. } => false }
+    let out: Vec<u8> = []
+    if sent_ok && max_response > 0 {
+        let buf = std.bytes.Bytes.new()
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, max_response)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0 {
+            for b in buf.view_of() { out.push(b) }
+        }
+    }
+    let _ = try { std.sys.Net.close(fd)?; true } catch { std.sys.IoError { .. } => false }
+    if sent_ok { .Some(out) } else { .None }
+}

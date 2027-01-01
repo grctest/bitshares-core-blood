@@ -1,0 +1,128 @@
+// P2.1 wallet JSON/encryption compatibility tests (pure VM-testable parts).
+namespace tests.wallet_file
+
+test "wallet json format encrypts keys and reloads with password" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.wallet.WalletApi.new(db.clone())
+    api.set_password("secret")
+    assert api.unlock("secret")
+    let info = bitshares.wallet.suggest_brain_key(7)
+    api.import_key("committee-account", info.wif_priv_key)
+    let pubkey = {
+        let keys: Vec<bitshares.protocol.PublicKey> = []
+        for k in api.impl.keys.keys() { keys.push(k) }
+        if keys.len() > 0 { keys[0] } else { bitshares.protocol.PublicKey {} }
+    }
+    assert api.impl.keys.len() == 1
+    let orig_key = api.impl.keys.lookup(pubkey) ?? bitshares.protocol.PrivateKey {}
+    api.impl.wallet.labeled_keys.push(bitshares.wallet.KeyLabel { label: "main".clone(), key: pubkey })
+    api.impl.wallet.ws_server = "ws://node:8090".clone()
+    api.impl.wallet.ws_user = "user".clone()
+    api.impl.wallet.ws_password = "pass".clone()
+    api.impl.wallet.extra_keys.insert(bitshares.protocol.account_id(0), [pubkey])
+    api.impl.wallet.pending_account_registrations.insert("pending1".clone(), [info.wif_priv_key.clone()])
+    api.impl.wallet.pending_witness_registrations.insert("witness1".clone(), "keydata".clone())
+
+    // lock encrypts keys with AES and removes in-memory private keys
+    api.lock()
+    assert api.impl.keys.len() == 0
+    assert api.impl.wallet.cipher_keys.len() > 0
+    let json = api.impl.wallet_to_json()
+    assert json.contains("\"chain_id\"")
+    assert json.contains("\"cipher_keys\"")
+    assert json.contains("\"ws_server\"")
+    assert json.contains("\"labeled_keys\"")
+    assert json.contains("main")
+    assert json.contains("ws://node:8090")
+    // plaintext private key bytes must not appear in the serialized wallet
+    let json_bytes = std.bytes.of_str(json)
+    let key_bytes = api.impl.wallet.cipher_keys
+    assert json_bytes.len() > 0
+    assert key_bytes.len() % 16 == 0
+
+    // JSON load into a fresh wallet keeps ciphertext and metadata
+    let fresh = bitshares.wallet.WalletApi.new(db.clone())
+    assert fresh.impl.load_wallet_json(json) == true
+    assert fresh.impl.wallet.cipher_keys.len() == api.impl.wallet.cipher_keys.len()
+    assert fresh.impl.wallet.ws_server == "ws://node:8090"
+    assert fresh.impl.wallet.ws_user == "user"
+    assert fresh.impl.wallet.ws_password == "pass"
+    assert fresh.impl.wallet.labeled_keys.len() == 1
+    assert fresh.impl.wallet.labeled_keys[0].key == pubkey
+    assert fresh.impl.wallet.extra_keys.lookup(bitshares.protocol.account_id(0)) is .Some(_)
+    assert fresh.impl.wallet.pending_account_registrations.lookup_str("pending1") is .Some(_)
+    assert fresh.impl.wallet.pending_witness_registrations.lookup_str("witness1") == .Some("keydata")
+    assert fresh.unlock("wrong") == false
+    // reset fresh wallet and unlock with the correct password
+    let fresh2 = bitshares.wallet.WalletApi.new(db)
+    assert fresh2.impl.load_wallet_json(json) == true
+    assert fresh2.unlock("secret") == true
+    assert fresh2.impl.keys.len() == 1
+    match fresh2.impl.keys.lookup(pubkey) {
+        .Some(sk) => assert sk.bytes == orig_key.bytes,
+        .None => assert false,
+    }
+}
+
+fn t_hex(data: [u8]) -> str {
+    let alpha: [u8; 16] = b"0123456789abcdef"
+    let out = ""
+    for b in data {
+        let hi: Vec<u8> = [alpha[(b >> 4).to_u64()]]
+        let lo: Vec<u8> = [alpha[(b & 0xf).to_u64()]]
+        out.push(std.text.from_utf8(hi) ?? "")
+        out.push(std.text.from_utf8(lo) ?? "")
+    }
+    out
+}
+
+test "wallet cipher_keys byte-compatible with fc plain_keys and openssl aes-256-cbc" {
+    // Golden vector: fc::raw::pack(plain_keys{map{pub2:5HqAsN8eAPtwrsLp4kKuKDfrCCT8pTcE5e7znamgZ559usgDtWE, pub1:5HpjE2Hs7vjU4SN3YyPQCdhzCu92WoEeuE6PWNuiPyTu3ESGnzn}, sha512("testpass")})
+    // re-encrypted with `openssl enc -aes-256-cbc -K sha512(testpass)[0..32] -iv sha512(testpass)[32..48] -nosalt`
+    // (identical to fc::aes_encrypt key/iv slicing). Secrets 0101…01 / 0202…02 are
+    // known secp256k1 scalars with published compressed public keys.
+    let wif_old = "5HpjE2Hs7vjU4SN3YyPQCdhzCu92WoEeuE6PWNuiPyTu3ESGnzn"
+    let wif_new = "5HqAsN8eAPtwrsLp4kKuKDfrCCT8pTcE5e7znamgZ559usgDtWE"
+    let pub_old = "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+    let pub_new = "024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+    let golden = "638c70864fa9c4b719211cb4c52bb95f3a30a0558b7a88c96037f3ebb754db186d17efd7b874fdcfb6254bd407ccd7491313be2fa90f1dd4fac6f5fbe6a956c5e30e01cb2c228211f4718235e22648fa6eb1bd3ca3e29f40660b00f320fd45964d170431fdd959b5086b4c0e38981d19ad6940306d1aa62d61f383b3be4bb8b6383be4ebfddf885b3949d06e5c0b07542ab31c0778b5075c06979cdf46363569959e9ebe52365f2eccddc34b323979c7453b53d51f8208a30c775e69052cf76a20cde0e2a09111ff5b0ec12aa4f60fd378304eecaaa0df6b6a804eebf69ec7a6ec86a1328d9c849cc735e7fe0ee06a3e30ea9122a484d7204071638e1f0dc4e9"
+
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.wallet.WalletApi.new(db.clone())
+    api.set_password("testpass")
+    assert api.unlock("testpass")
+    // Import in reverse map order to prove entries are packed sorted by pubkey.
+    assert api.import_key("acct1", wif_old)
+    assert api.import_key("acct2", wif_new)
+    // Public key derivation matches the openssl-derived constants above.
+    let derived = api.impl.keys.keys()
+    let hit_old = false
+    let hit_new = false
+    for k in derived {
+        if t_hex(k.bytes) == pub_old { hit_old = true }
+        if t_hex(k.bytes) == pub_new { hit_new = true }
+    }
+    assert hit_old && hit_new
+    api.lock()
+    assert api.impl.wallet.cipher_keys.len() == 256
+    assert t_hex(api.impl.wallet.cipher_keys) == golden
+
+    // The C++ unlock path: same digest must decrypt back to the same keys, any
+    // other password must fail (checksum tail check).
+    let fresh = bitshares.wallet.WalletApi.new(db.clone())
+    assert fresh.impl.wallet.cipher_keys.len() == 0
+    let json = api.impl.wallet_to_json()
+    assert fresh.impl.load_wallet_json(json)
+    fresh.set_password("testpass")
+    assert fresh.unlock("testpass")
+    assert fresh.impl.keys.len() == 2
+    let got_old = false
+    for k in fresh.impl.keys.keys() { if t_hex(k.bytes) == pub_old { got_old = true } }
+    assert got_old
+
+    let wrong = bitshares.wallet.WalletApi.new(db)
+    assert wrong.impl.load_wallet_json(json)
+    wrong.set_password("nope")
+    assert !wrong.unlock("nope")
+    assert wrong.impl.keys.len() == 0
+}

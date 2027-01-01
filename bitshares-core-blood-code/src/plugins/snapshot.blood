@@ -72,6 +72,46 @@ pub fn SnapshotPlugin.capture_snapshot(p: SnapshotPlugin, db: bitshares.chain.Da
         let c = db.call_orders.lookup(id) ?? bitshares.chain.CallOrderObject {}
         out.push("{\"id\":\"${c.id.to_string()}\",\"borrower\":\"${c.borrower.to_string()}\",\"collateral\":${c.collateral},\"debt\":${c.debt}}\n")
     }
+    for id in db.asset_dynamic.keys() {
+        let d = db.asset_dynamic.lookup(id) ?? bitshares.chain.AssetDynamicDataObject {}
+        out.push("{\"id\":\"${d.id.to_string()}\",\"object\":\"asset_dynamic_data\",\"current_supply\":${d.current_supply},\"confidential_supply\":${d.confidential_supply},\"accumulated_fees\":${d.accumulated_fees},\"fee_pool\":${d.fee_pool}}\n")
+    }
+    for id in db.asset_bitasset.keys() {
+        let b = db.asset_bitasset.lookup(id) ?? bitshares.chain.AssetBitassetDataObject {}
+        out.push("{\"id\":\"${b.id.to_string()}\",\"object\":\"asset_bitasset_data\",\"short_backing_asset\":\"${b.options.short_backing_asset.to_string()}\",\"settlement_price\":${b.current_feed.feed.settlement_price.base.amount}}\n")
+    }
+    for id in db.proposals.keys() {
+        let pr = db.proposals.lookup(id) ?? bitshares.chain.ProposalObject {}
+        out.push("{\"id\":\"${pr.id.to_string()}\",\"object\":\"proposal\",\"proposer\":\"${pr.proposer.to_string()}\",\"operations\":${pr.proposed_transaction.operations.len()}}\n")
+    }
+    for id in db.vesting_balances.keys() {
+        let v = db.vesting_balances.lookup(id) ?? bitshares.chain.VestingBalanceObject {}
+        out.push("{\"id\":\"${v.id.to_string()}\",\"object\":\"vesting_balance\",\"owner\":\"${v.owner.to_string()}\",\"balance\":${v.balance.amount}}\n")
+    }
+    for id in db.htlc_objects.keys() {
+        let h = db.htlc_objects.lookup(id) ?? bitshares.chain.HtlcObject {}
+        out.push("{\"id\":\"${h.id.to_string()}\",\"object\":\"htlc\",\"from\":\"${h.transfer.from.to_string()}\",\"to\":\"${h.transfer.to.to_string()}\",\"amount\":${h.transfer.amount}}\n")
+    }
+    for id in db.liquidity_pools.keys() {
+        let l = db.liquidity_pools.lookup(id) ?? bitshares.chain.LiquidityPoolObject {}
+        out.push("{\"id\":\"${l.id.to_string()}\",\"object\":\"liquidity_pool\",\"asset_a\":\"${l.asset_a.to_string()}\",\"asset_b\":\"${l.asset_b.to_string()}\",\"balance_a\":${l.balance_a},\"balance_b\":${l.balance_b}}\n")
+    }
+    for id in db.samet_funds.keys() {
+        let f = db.samet_funds.lookup(id) ?? bitshares.chain.SametFundObject {}
+        out.push("{\"id\":\"${f.id.to_string()}\",\"object\":\"samet_fund\",\"owner\":\"${f.owner_account.to_string()}\",\"asset\":\"${f.asset_type.to_string()}\",\"balance\":${f.balance}}\n")
+    }
+    for id in db.credit_offers.keys() {
+        let c = db.credit_offers.lookup(id) ?? bitshares.chain.CreditOfferObject {}
+        out.push("{\"id\":\"${c.id.to_string()}\",\"object\":\"credit_offer\",\"owner\":\"${c.owner_account.to_string()}\",\"asset\":\"${c.asset_type.to_string()}\",\"balance\":${c.current_balance}}\n")
+    }
+    for id in db.tickets.keys() {
+        let t = db.tickets.lookup(id) ?? bitshares.chain.TicketObject {}
+        out.push("{\"id\":\"${t.id.to_string()}\",\"object\":\"ticket\",\"account\":\"${t.account.to_string()}\"}\n")
+    }
+    for id in db.custom_authorities.keys() {
+        let c = db.custom_authorities.lookup(id) ?? bitshares.chain.CustomAuthorityObject {}
+        out.push("{\"id\":\"${c.id.to_string()}\",\"object\":\"custom_authority\",\"account\":\"${c.account.to_string()}\"}\n")
+    }
     let _ = p
     out
 }

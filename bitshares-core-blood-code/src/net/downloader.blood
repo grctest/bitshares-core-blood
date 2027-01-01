@@ -1,0 +1,186 @@
+// Inventory tracking / downloader state machine (ported from node.cpp fetch and
+// inventory loops into pure, testable functions).
+namespace bitshares.net
+
+fn dl_contains(xs: Vec<ItemId>, id: ItemId) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+pub struct InventoryDownloader {
+    /// Items already present locally (or confirmed applied).
+    pub known: Map<ItemId, bool> = Map.new()
+    /// Items currently requested from a peer, mapped to that peer's address.
+    pub in_flight: Map<ItemId, str> = Map.new()
+    pub requested_at: Map<ItemId, u64> = Map.new()
+    /// Items advertised by peers that still need to be fetched.
+    pub pending: Vec<ItemId> = []
+    /// Latest inventory advertised by each peer.
+    pub peer_inventory: Map<str, Vec<ItemId>> = Map.new()
+    /// Recently failed (not available) items and the time of failure.
+    pub recently_failed: Map<ItemId, u64> = Map.new()
+    pub timeout_seconds: u64 = 30
+    pub failure_window_seconds: u64 = 900
+    pub requests_sent: u64 = 0
+    pub items_received: u64 = 0
+    pub items_failed: u64 = 0
+    pub items_retried: u64 = 0
+}
+
+pub fn InventoryDownloader.new() -> InventoryDownloader { InventoryDownloader {} }
+
+pub fn InventoryDownloader.mark_known(mut d: InventoryDownloader, id: ItemId) {
+    d.known.insert(id, true)
+}
+
+pub fn InventoryDownloader.is_known(d: InventoryDownloader, id: ItemId) -> bool {
+    d.known.lookup(id) ?? false
+}
+
+fn dl_add_pending(mut d: InventoryDownloader, id: ItemId) {
+    if d.is_known(id) { return }
+    if dl_contains(d.pending, id) { return }
+    d.pending.push(id)
+}
+
+fn dl_prune_failed(mut d: InventoryDownloader, now: u64) {
+    let ids = d.recently_failed.keys()
+    for id in ids {
+        let ts = d.recently_failed.lookup(id) ?? 0
+        if now >= ts && now - ts > d.failure_window_seconds {
+            let _ = d.recently_failed.remove(id)
+        }
+    }
+}
+
+/// Process inventory advertised by a peer and return the candidate items that
+/// should be fetched (mirrors on_item_ids_inventory_message selection logic).
+pub fn InventoryDownloader.on_inventory(
+    mut d: InventoryDownloader,
+    address: str,
+    item_type: u32,
+    hashes: Vec<ItemHash>,
+    now: u64
+) -> Vec<ItemId> {
+    dl_prune_failed(mut d, now)
+    let advertised: Vec<ItemId> = []
+    let selected: Vec<ItemId> = []
+    for h in hashes {
+        let id = ItemId { item_type: item_type, item_hash: h }
+        advertised.push(id)
+        if d.is_known(id) { continue }
+        if d.in_flight.lookup(id) is .Some(_) { continue }
+        if dl_contains(d.pending, id) { continue }
+        match d.recently_failed.lookup(id) {
+            .Some(ts) => {
+                if now >= ts && now - ts <= d.failure_window_seconds { continue }
+            },
+            .None => (),
+        }
+        if dl_contains(selected, id) { continue }
+        selected.push(id)
+        dl_add_pending(mut d, id)
+    }
+    d.peer_inventory.insert(address.clone(), advertised)
+    selected
+}
+
+/// Pop up to `max` pending items and mark them in-flight for `peer`.
+pub fn InventoryDownloader.next_batch(mut d: InventoryDownloader, peer: str, max: u64, now: u64) -> Vec<ItemId> {
+    dl_prune_failed(mut d, now)
+    let out: Vec<ItemId> = []
+    let remaining: Vec<ItemId> = []
+    for id in d.pending.clone() {
+        if out.len() >= max {
+            remaining.push(id)
+            continue
+        }
+        if d.is_known(id) { continue }
+        if d.in_flight.lookup(id) is .Some(_) {
+            remaining.push(id)
+            continue
+        }
+        match d.recently_failed.lookup(id) {
+            .Some(ts) => {
+                if now >= ts && now - ts <= d.failure_window_seconds {
+                    continue
+                }
+            },
+            .None => (),
+        }
+        out.push(id)
+        d.in_flight.insert(id, peer.clone())
+        d.requested_at.insert(id, now)
+        d.requests_sent += 1
+    }
+    d.pending = remaining
+    out
+}
+
+pub fn InventoryDownloader.on_received(mut d: InventoryDownloader, id: ItemId) {
+    let _ = d.in_flight.remove(id)
+    let _ = d.requested_at.remove(id)
+    let _ = d.recently_failed.remove(id)
+    d.known.insert(id, true)
+    let kept: Vec<ItemId> = []
+    for p in d.pending { if p != id { kept.push(p) } }
+    d.pending = kept
+    d.items_received += 1
+}
+
+pub fn InventoryDownloader.on_not_available(mut d: InventoryDownloader, id: ItemId, now: u64) {
+    let _ = d.in_flight.remove(id)
+    let _ = d.requested_at.remove(id)
+    d.recently_failed.insert(id, now)
+    let kept: Vec<ItemId> = []
+    for p in d.pending { if p != id { kept.push(p) } }
+    d.pending = kept
+    d.items_failed += 1
+}
+
+/// Requeue every in-flight item that was being fetched from a disconnected peer.
+pub fn InventoryDownloader.on_peer_disconnected(mut d: InventoryDownloader, peer: str) -> Vec<ItemId> {
+    let requeued: Vec<ItemId> = []
+    let ids = d.in_flight.keys()
+    for id in ids {
+        let owner = d.in_flight.lookup(id) ?? ""
+        if owner == peer {
+            let _ = d.in_flight.remove(id)
+            let _ = d.requested_at.remove(id)
+            if !d.is_known(id) && !dl_contains(d.pending, id) {
+                d.pending.push(id)
+                requeued.push(id)
+            }
+        }
+    }
+    requeued
+}
+
+/// Find in-flight requests that exceeded the timeout and requeue them for retry.
+pub fn InventoryDownloader.expire_requests(mut d: InventoryDownloader, now: u64) -> Vec<ItemId> {
+    let expired: Vec<ItemId> = []
+    let ids = d.requested_at.keys()
+    for id in ids {
+        if d.in_flight.lookup(id) is .None { continue }
+        let ts = d.requested_at.lookup(id) ?? now
+        if now >= ts && now - ts >= d.timeout_seconds {
+            let _ = d.in_flight.remove(id)
+            let _ = d.requested_at.remove(id)
+            if !d.is_known(id) && !dl_contains(d.pending, id) {
+                d.pending.push(id)
+                expired.push(id)
+                d.items_retried += 1
+            }
+        }
+    }
+    expired
+}
+
+pub fn InventoryDownloader.pending_count(d: InventoryDownloader) -> u64 { d.pending.len() }
+pub fn InventoryDownloader.in_flight_count(d: InventoryDownloader) -> u64 { d.in_flight.len() }
+pub fn InventoryDownloader.is_in_flight(d: InventoryDownloader, id: ItemId) -> bool {
+    d.in_flight.lookup(id) is .Some(_)
+}
+pub fn InventoryDownloader.failed_until(d: InventoryDownloader, id: ItemId) -> Option<u64> {
+    d.recently_failed.lookup(id)
+}

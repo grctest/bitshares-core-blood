@@ -20,19 +20,52 @@ pub struct CreditOfferCreateOperation {
     pub acceptable_borrowers: Vec<(ObjectId, i64)> = []
 }
 pub fn CreditOfferCreateOperation.fee_payer(op: CreditOfferCreateOperation) -> ObjectId { op.owner_account }
+fn credit_validate_acceptable_borrowers(acceptable_borrowers: Vec<(ObjectId, i64)>) -> () fails { AssertionFailed } {
+    for b in acceptable_borrowers {
+        if b.1 < 0 || b.1 > GRAPHENE_MAX_SHARE_SUPPLY {
+            fail AssertionFailed.new(ERR_VALIDATION, "invalid maximum borrow amount for acceptable borrower")
+        }
+    }
+}
+
+fn credit_validate_acceptable_collateral_relative(acceptable_collateral: Vec<(ObjectId, Price)>) -> () fails { AssertionFailed } {
+    if acceptable_collateral.len() == 0 {
+        fail AssertionFailed.new(ERR_VALIDATION, "Acceptable collateral list should not be empty")
+    }
+    let asset_type = acceptable_collateral[0].1.base.asset_id
+    for c in acceptable_collateral {
+        if c.1.base.asset_id != asset_type {
+            fail AssertionFailed.new(ERR_VALIDATION, "Base asset ID in price of acceptable collateral should be same as offer asset type")
+        }
+        if c.1.quote.asset_id != c.0 {
+            fail AssertionFailed.new(ERR_VALIDATION, "Quote asset ID in price of acceptable collateral should be same as collateral asset type")
+        }
+        Price.validate(c.1, true)?
+    }
+}
+
 pub fn CreditOfferCreateOperation.validate(op: CreditOfferCreateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.balance <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "balance must be positive") }
-    if op.min_deal_amount <= 0 || op.min_deal_amount > op.balance { fail AssertionFailed.new(ERR_VALIDATION, "invalid min deal amount") }
-    if op.fee_rate > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "fee rate too high") }
+    if op.min_deal_amount < 0 || op.min_deal_amount > GRAPHENE_MAX_SHARE_SUPPLY {
+        fail AssertionFailed.new(ERR_VALIDATION, "invalid min deal amount")
+    }
     if op.max_duration_seconds > GRAPHENE_MAX_CREDIT_OFFER_SECS.to_u32() {
         fail AssertionFailed.new(ERR_VALIDATION, "duration too long")
     }
-    if op.acceptable_collateral.len() > 0 {
-        for c in op.acceptable_collateral {
-            Price.validate(c.1, false)?
-        }
+    if op.acceptable_collateral.len() == 0 {
+        fail AssertionFailed.new(ERR_VALIDATION, "Acceptable collateral list should not be empty")
     }
+    for c in op.acceptable_collateral {
+        if c.1.base.asset_id != op.asset_type {
+            fail AssertionFailed.new(ERR_VALIDATION, "Base asset ID in price of acceptable collateral should be same as offer asset type")
+        }
+        if c.1.quote.asset_id != c.0 {
+            fail AssertionFailed.new(ERR_VALIDATION, "Quote asset ID in price of acceptable collateral should be same as collateral asset type")
+        }
+        Price.validate(c.1, true)?
+    }
+    credit_validate_acceptable_borrowers(op.acceptable_borrowers)?
 }
 fn credit_offer_create_packed_size(op: CreditOfferCreateOperation) -> u64 {
     let w = Writer.new()
@@ -75,10 +108,7 @@ pub fn CreditOfferUpdateOperation.validate(op: CreditOfferUpdateOperation) -> ()
         updating = true
         if a.amount == 0 { fail AssertionFailed.new(ERR_VALIDATION, "delta amount must not be zero") }
     }
-    if op.fee_rate is .Some(r) {
-        updating = true
-        if r > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "fee rate too high") }
-    }
+    if op.fee_rate is .Some(_) { updating = true }
     if op.max_duration_seconds is .Some(d) {
         updating = true
         if d > GRAPHENE_MAX_CREDIT_OFFER_SECS.to_u32() { fail AssertionFailed.new(ERR_VALIDATION, "duration too long") }
@@ -91,9 +121,12 @@ pub fn CreditOfferUpdateOperation.validate(op: CreditOfferUpdateOperation) -> ()
     if op.auto_disable_time is .Some(_) { updating = true }
     if op.acceptable_collateral is .Some(list) {
         updating = true
-        for c in list { Price.validate(c.1, false)? }
+        credit_validate_acceptable_collateral_relative(list.clone())?
     }
-    if op.acceptable_borrowers is .Some(_) { updating = true }
+    if op.acceptable_borrowers is .Some(list) {
+        updating = true
+        credit_validate_acceptable_borrowers(list.clone())?
+    }
     if !updating { fail AssertionFailed.new(ERR_VALIDATION, "should update something") }
 }
 fn credit_offer_update_packed_size(op: CreditOfferUpdateOperation) -> u64 {
@@ -120,7 +153,6 @@ pub fn CreditOfferAcceptOperation.fee_payer(op: CreditOfferAcceptOperation) -> O
 pub fn CreditOfferAcceptOperation.validate(op: CreditOfferAcceptOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.borrow_amount.amount <= 0 || op.collateral.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amounts must be positive") }
-    if op.max_fee_rate > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "max fee rate too high") }
     if op.auto_repay is .Some(a) && a >= CDAR_TYPE_COUNT { fail AssertionFailed.new(ERR_VALIDATION, "invalid auto repay type") }
 }
 
@@ -135,6 +167,9 @@ pub fn CreditDealRepayOperation.fee_payer(op: CreditDealRepayOperation) -> Objec
 pub fn CreditDealRepayOperation.validate(op: CreditDealRepayOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.repay_amount.amount <= 0 || op.credit_fee.amount < 0 { fail AssertionFailed.new(ERR_VALIDATION, "invalid repay amounts") }
+    if op.repay_amount.asset_id != op.credit_fee.asset_id {
+        fail AssertionFailed.new(ERR_VALIDATION, "Asset type of repay amount and credit fee should be the same")
+    }
 }
 
 pub struct CreditDealExpiredOperation {

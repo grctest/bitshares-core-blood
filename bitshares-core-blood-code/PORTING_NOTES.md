@@ -1,0 +1,547 @@
+# Porting notes — session log
+
+Progress log for the C++ → Blood port of BitShares Core. Updated after each
+working session.
+
+## Done in the latest session
+
+### P0.1 — limit order deferred fees (CORE-604 / BSIP-85)
+
+- `src/chain/database.blood`:
+  - added `DeferredFeeCharge` and `Database.charge_deferred_fee`, mirroring the
+    `limit_order_create_evaluator` / `limit_order_update_evaluator`
+    `convert_fee` / `pay_fee` overrides (deduct fee from payer, convert
+    non-CORE through the asset fee pool, defer fee on the order instead of
+    booking it to statistics immediately);
+  - added `Database.pay_fee_statistics` for deferred-fee settlement;
+  - `apply_operation` no longer charges the generic fee for
+    `LimitOrderCreate` / `LimitOrderUpdate`.
+- `src/chain/market_evaluator.blood`:
+  - `apply_limit_order_create` stores `deferred_fee` / `deferred_paid_fee`;
+  - `apply_limit_order_update` charges/deferrs the update fee and calls
+    `process_limit_order_update_deferred_fee` to refund the prior deferred fee
+    less the update-scaled cancellation fee.
+- `src/chain/db_market_matching.blood`:
+  - implemented `Database.process_limit_order_update_deferred_fee` (update
+    cancellation-fee scaling, proportional round-up for non-CORE paid fees,
+    fee-pool refund);
+  - `limit_fill_order` charges the deferred fee on first fill and applies the
+    BSIP-85 maker fee discount refund (including fee-pool refund for non-CORE
+    fees);
+  - `cancel_limit_order_refund` / `cancel_limit_order` implement CORE-604
+    refund routing and virtual-operation cancellation fee deduction.
+- `src/chain/db_update.blood`: `clear_expired_orders` now uses
+  `cancel_limit_order(..., true, false)` so expiry charges the cancel fee from
+  the deferred fee (with `fails` propagation).
+- `tests/fee_tests.blood`: 5 tests covering create/update/fill, CORE-604
+  non-CORE cancel refunds, BSIP-85 maker discount, price-update cancel-refund,
+  and expired-order cancel fee.
+
+### Phase 0.3 — hardfork validation (complete for asset/proposal/HTLC)
+
+New `src/chain/hardfork_checks.blood` (namespace `bitshares.chain`):
+
+- `check_asset_options_hf_1774`, `check_asset_options_hf_bsip_48_75`,
+  `check_asset_options_hf_bsip81`, `check_asset_options_hf_core2281`,
+  `check_asset_options_hf_core2467`
+- `check_bitasset_options_hf_bsip_48_75`, `check_bitasset_options_hf_bsip74`,
+  `check_bitasset_options_hf_bsip77`, `check_bitasset_options_hf_bsip87`,
+  `check_bitasset_opts_hf_core2467`
+- `check_asset_update_extensions_hf_bsip_48_75`,
+  `check_asset_publish_feed_extensions_hf_bsip77`,
+  `check_asset_claim_fees_hardfork_87_74_collatfee`
+- `check_htlc_create_hf_bsip64`, `check_htlc_redeem_hf_bsip64`
+- `proposal_operation_hardfork_check` + `check_global_parameters_hf`
+  (mirror of `proposal_operation_hardfork_visitor`).
+
+Wired into `src/chain/asset_evaluator.blood` (create/update/update_bitasset/
+publish_feed/claim_fees), `src/chain/governance_evaluator.blood`
+(proposal_create), `src/chain/modern_evaluator.blood` (htlc create/redeem).
+`src/chain/hardfork.blood` gained `HARDFORK_CORE_1774_TIME` and the
+`hardfork_*_passed` helpers.
+
+Note: the wallet test that proposes a parameter change must move the chain
+clock past `HARDFORK_BSIP_40_TIME` (1.893e9) because the default fee schedule
+contains every operation.
+
+### Phase 0.2 — real crypto and memo parity
+
+- `src/protocol/aes.blood`: pure AES-128/192/256 + CBC + PKCS#7, FIPS-197
+  vectors and NIST CBC vector checked.
+- `src/protocol/sha512.blood`: FIPS 180-4 SHA-512 with standard vectors.
+- `src/protocol/memo.blood`: `MemoData.set_message` / `get_message` now do
+  ECDH (x-coordinate of the shared point → sha512) + AES-256-CBC with
+  `sha512(nonce + hex(secret))`, matching fc byte for byte. Golden vector
+  cross-checked against Node's secp256k1 ECDH + aes-256-cbc.
+- `src/protocol/pedersen.blood`: real secp256k1 Pedersen commitments
+  (`blind`, `blind_sum`, `verify_sum`) with the zkp second generator H, plus
+  reference vectors.
+- `src/protocol/rangeproof.blood`: full Borromean-ring range proofs
+  (`range_proof_sign`, `verify_range`, `range_get_info`,
+  `verify_range_proof_rewind`) matching the C++ fc implementation. Reference
+  vectors are in `@skip`ped tests because the VM step cap (50M) is below a
+  single theorem proof; run them with the native engine.
+- `secp256k1_shared_secret` now returns the shared point's x coordinate
+  (matching fc) instead of the compressed prefix+x[0..31].
+- `wallet/wallet_memo.blood` `sign_memo` / `read_memo` use the real memo code.
+- `app/api.blood` CryptoApi `blind`/`blind_sum`/`verify_sum`/
+  `range_proof_sign`/`verify_range`/`verify_range_proof_rewind`/
+  `range_get_info` call the real protocol implementations.
+
+### Phase 0.1 — missing protocol methods
+
+- `MemoData.set_message` / `get_message` (see above)
+- `Price.min` / `Price.max` instance methods
+- `PriceFeed.get_margin_call_price_numerator` (was a private helper)
+- `Asset.multiply_and_round_up` (alias of `mul_price_round_up`)
+- `src/protocol/sign_state.blood`: full partial-authority `SignState`
+  (`signed_by`, `check_authority`, recursion, `remove_unused_signatures`) and
+  `verify_authority_ops`, `SignedTransaction.get_required_signatures`,
+  `minimize_required_signatures`, `verify_authority`.
+- `proposal_update_operation.get_required_active_authorities` /
+  `get_required_owner_authorities` / `get_required_key_authority`, wired into
+  `operation_get_required_authorities`.
+- `StealthConfirmation` helpers: base58 `to_base58_string` /
+  `from_base58_string` and `validate` (mirrors the C++ operators).
+
+### Phase 1.6 — fork/block lifecycle
+
+- `src/chain/db_push_block.blood` (new): `Database.push_block` (fork database
+  integration, witness schedule check, reorg to a longer fork, branch push and
+  pop), `Database.pop_block` (undoes the current head and records the popped
+  transactions), `Database.update_fork_item_witnesses` and
+  `Database.verify_signing_witness_for_fork`.
+- `ForkItem` gained the `has_scheduled`/`scheduled_witnesses`/`scheduled_keys`
+  fields that mirror the C++ `scheduled_witnesses` shared pointer.
+- `Database` gained `fork_db` and `popped_transactions`; `checkpoints` now
+  stores real block ids (`Map<u32, Ripemd160>`), so `add_checkpoints` rejects
+  a checkpoint whose id is not in the block database and `apply_block`
+  compares a block against its checkpoint.
+- `apply_block` now also: checks the block size, computes missed blocks,
+  updates global dynamic data / signing witness / LIB, performs chain
+  maintenance at the interval, runs the expiry cleanups (`clear_expired_*`,
+  `update_expired_feeds`, `update_core_exchange_rates`,
+  `update_withdraw_permissions`, `update_credit_offers_and_deals`), updates
+  the maintenance flag and witness schedule, and keeps the pre-block undo
+  snapshot for `pop_block`.
+- `tests/fork_tests.blood`: push/pop, longer-fork reorg, unlinked block
+  rejection, merkle mismatch rejection, checkpoints.
+
+### Phase 1.7 / 1.8 / 1.12 — market, indexes, voting
+
+- `src/db/secondary_indexes.blood` (new): `AccountMemberIndex`,
+  `BalancesByAccountIndex`, `RequiredApprovalIndex` with add / remove /
+  lookup helpers mirroring `index.hpp`.
+- Existing `update_active_witnesses` / `update_vote_tallies` already cover the
+  `sort_votable_objects` ordering (votes desc, then vote_id); the call-order
+  match path is reached from `apply_limit_order_create` via
+  `check_call_orders_for_asset`.
+
+### Phase 1.7 — settled-debt matching / fill helpers (this session)
+
+- `src/chain/db_settled_debt.blood` (new): `MatchResultType` + `get_match_result`,
+  `Database.match_limit_normal_limit` (CORE-342 rounding rules),
+  `Database.match_limit_settled_debt`, `Database.match_settled_debt_limit`,
+  `Database.match_limit_pair` dispatcher and the full
+  `Database.individually_settle_impl` (BSRM individual settlement to fund /
+  to order, creating or updating the settled-debt order).
+- `Database.fill_call_order` upgraded to the full BSIP-74 signature
+  (`margin_call_fee` + `reduce_current_supply`), `Database.fill_settle_order`
+  gained `pay_force_settle_fee` and market/force-settle fee charging,
+  `Database.pay_force_settle_fees` implemented for BSIP-87, and
+  `Database.accumulate_asset_fee` added.
+- `match_new_limit_order` now delegates to `match_limit_pair`.
+- `tests/settled_debt_tests.blood`: limit-vs-settled-debt, settled-debt-vs-limit
+  and individually-settle-to-order tests.
+
+### Phase 1.9 — fee framework (this session)
+
+- `Database.charge_fee` now mirrors `prepare_fee`/`convert_fee`/`pay_fee`:
+  rejects negative fees, checks fee-payer asset authorization, requires the
+  core_exchange_rate conversion to yield CORE, converts through the fee pool
+  and records the core fee in statistics.
+- `Database.replace_skip_flags` / `Database.restore_skip_flags` mirror
+  `detail::with_skip_flags`.
+
+### Phase 2.15 — application plugin lifecycle (this session)
+
+- `Application.initialize_plugins`, `startup_plugins`, `shutdown_plugins`,
+  `open_chain_database`, `get_started_plugins`.
+
+### Phase 1.13/P0.3 — BSRM, black swan and force settlement (this session)
+
+- `src/chain/db_market_matching.blood`: ported `check_for_blackswan` (CORE-2481
+  force-settlement early return, least-collateralized short, limit-order price
+  window with MCFR, individual settlement loop, global-settle variants),
+  `globally_settle_asset` / `globally_settle_asset_impl` (margin-call split,
+  CORE-342 round-up, MSSR/MCFR fee split, `fill_call_order`, settled-debt order
+  removal, individual-settlement pool fold-in, BSRM reset, median feed restore,
+  settlement price = original supply / collateral gathered), `check_call_orders`
+  (all five flags, limit-order matching, force-settlement fallback, no_settlement
+  feed re-capping), `match_force_settlements`, `apply_force_settlement`,
+  `check_settled_debt_order` (CORE-2591 MCOP matching) and `revive_bitasset`.
+- `src/chain/asset_object.blood`: `is_current_feed_price_capped`,
+  `get_individual_settlement_price`, margin-call price helpers.
+- `src/chain/db_update.blood`: exact `update_bitasset_current_feed`,
+  derived/capped feed price for no_settlement and individual-settlement-to-fund,
+  and `update_settled_debt_order`.
+- `src/chain/asset_evaluator.blood`: feed publishing updates the derived feed,
+  revives globally settled assets when the settlement fund is healthy, then runs
+  `check_call_orders`; `asset_settle` invokes `apply_force_settlement` after
+  CORE-2481.
+- `src/chain/market_evaluator.blood`: call orders store the expected cached
+  `call_price` before CORE-1270 and a 1:1 price afterwards (the pre-1270 branch
+  had inverted the ratio).
+- Fixed two pre-existing tests whose expectations were wrong after the exact
+  margin-call logic was restored (`chain_tests.blood` leftover collateral 940k /
+  zero fee; `feature_checklist_tests.blood` feed price 2:1 so global settle is
+  valid).
+- `tests/bsrm_tests.blood`: 10 tests covering black-swan detection, CORE-2481
+  force-settlement deferral, all four BSRM modes, margin-call fee split in
+  global settlement, force-settlement matching, CORE-2591 settled-debt matching,
+  immediate `apply_force_settlement`, feed-protection, and feed-triggered
+  revive.
+
+## Next up
+
+1. Finish the remaining Phase 0.5: audit all 78 operation `validate()` bodies
+   against C++ and finish HF-dependent fee behaviour.
+2. Phase 1: finish the remaining P0.2 evaluator audit (withdraw permissions,
+   custom authority predicates, vesting policy, asset_settle individual branch,
+   bid/execute_bid) and P0.4 voting/maintenance exactness.
+3. Phase 2: persistent block database and application lifecycle.
+
+## Testing
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood test --engine vm .                     # 235 passed, 2 skipped (native-only)
+blood check src/<file>.blood                 # per-file type check
+```
+
+
+### Phase 1.13/P0.2 — evaluator audit completion (this session)
+
+- Added `src/protocol/restriction_predicate.blood` full runtime evaluator and typed
+  validator: reflected member indices per supported op (including extension attribute
+  fields, variant assertions on vesting policy, optional void comparisons), exact
+  container IN/NOT_IN/HAS_ALL/HAS_NONE semantics for all container types, object/container
+  type checking for custom authority create/update, and `restriction_count` parity
+  (composite args count 1 + children; fixed sets count 1 as in C++).
+- Added `CustomAuthorityData`/`RejectedPredicateMap` and `custom_lookup` parameter to
+  `verify_authority_ops` / `SignedTransaction.verify_authority`; added
+  `Database.get_custom_authority_lookup` and wired app `custom_authority_ok` to
+  `evaluate_restrictions`.
+- Completed custom authority create/update/delete validation (`modern_evaluator.blood`):
+  hardfork/config checks, lifetime, operation hardfork visitor, max counts, restriction
+  validation, valid_from<valid_to on update, counter wrap check (65535), auth account
+  existence, delete special-account protocol validation.
+- Completed withdraw permission evaluator parity and `deposit_lazy_vesting` CDD
+  `start_claim` fix (`TimePointSec {}` instead of `now`), CDD `is_withdraw_allowed`
+  asset-id check, linear u128 overflow handling.
+- Completed `asset_settle` global fund / individual pool branches with collateral fees
+  (CORE-2591 MCOP), issuer market fees (CORE-1780), balance/supply deltas, and feed
+  refresh + `check_call_orders`; `bid_collateral` validation/market-hold checks and
+  `process_bids` invariant fix (`fund_left` vs `remaining_fund`).
+- Audited `samet_fund`: C++ evaluator has no interest accrual or share accounting; Blood
+  create/delete/update/borrow/repay/fee rounding already matches (unit-checked in
+  `tests/samet_fund_tests.blood`).
+- Added `tests/p0_2_tests.blood` (6 tests: withdraw permissions, restriction predicate
+  validation/evaluation, vesting/cashback, individual settlement pool, collateral bids /
+  process_bids, custom authority restriction rejection).
+- Full suite: **216 passed, 2 skipped, 0 failed** (range-proof tests still need native
+  engine: VM step cap).
+
+
+### Phase 1.13/P0.4 — voting and maintenance exactness (this session)
+
+- Added transient vote buffers on `Database` (`vote_tally_buffer`,
+  witness/committee histogram buffers, total voting stake) matching C++ maintenance state.
+- Rewrote `update_vote_tallies`/`vote_stake_for`/`update_active_witnesses`/
+  `update_active_committee_members`/`update_worker_votes` in `db_maint.blood`: incremental
+  CORE balance `maintenance_flag` processing, PoB stake formula, hf2103 vote decay,
+  delegation to opinion account with vp stats written there, histograms, total stakes,
+  vote_id tie-break sorting, hf533 witness/committee authority weighting vs VoteCounter,
+  hf607 `total_votes_against` cutoff, and committee active list reverse-insert parity.
+- Fixed `pay_workers` u128 day proration, removed double supply increment for vesting
+  worker pay, fixed `process_budget` worker budget u128 overflow, and changed maintenance
+  scheduling to C++ cadence (keep old cadence, flip only when due) plus
+  `last_vote_tally_time`.
+- Fixed `Database.adjust_balance` maintenance flag to core asset only (and existing
+  balance updates); account update now records `last_vote_time` when options change;
+  `verify_account_votes` adds hf143 existence checks and hf607 anti-worker-vote rule.
+- Added `tests/voting_tests.blood` (8 tests) and updated one stale market_extra test
+  expectation for the corrected maintenance cadence.
+- Full suite: **224 passed, 2 skipped, 0 failed**.
+
+
+### Phase 2/P1 — initial persistence and live API (this session)
+
+- Added `BlockDatabase.save_to_bytes` / `load_from_bytes` and `PeerDatabase.save_to_bytes`
+  / `load_from_bytes` with deterministic binary formats and malformed-input checks.
+- Added `Database` change-tracking fields (`changed_objects`, `removed_objects`,
+  `impacted_accounts`) populated from `record_operation` and operation results, with
+  `take_changed_objects` / `clear_changed_objects` / `record_changed_object` /
+  `record_removed_object`.
+- Added live `DatabaseApi` subscription state and broadcast helpers
+  (`broadcast_updates`, `broadcast_market_updates`, `on_changed_objects`,
+  `on_applied_block`, `on_pending_transaction`) with market-pair matching and callback
+  notification counters.
+- Added `tests/persistence_tests.blood` (3 tests) and `tests/live_api_tests.blood`
+  (2 tests). Full suite: **229 passed, 2 skipped, 0 failed**.
+
+
+### Deep audit P0 parity batch (this session)
+
+Applied high-priority fixes from `AUDIT_REMAINING.md`:
+- `Database.check_operation_fee` enforces chain fee schedule on transaction
+  apply/validate; wallet `submit_transaction` preserves sufficient fees.
+- Wired previously skipped operation validators (`AssetUpdateBitasset`,
+  `AssetUpdateFeedProducers`, `AssetGlobalSettle`, `BalanceClaim`) and added
+  balance-claim validation.
+- Ported C++ `AssetOptions`, `BitassetOptions`, `ChainParameters`, `FeeSchedule`
+  validation details; fixed `get_enabled_issuer_permissions_mask`.
+- `sign_state`: committee-approval gate via `verify_authority_ops_with_committee`,
+  corrected `get_required_signatures` output filter, custom-aware minimizer helper.
+- Confidential operations: Pedersen commitment sum checks, sorted commitments,
+  impossible authority, input asset/owner and output account checks.
+- Force settlement expiry no longer no-op; expired feeds trigger call-order checks;
+  median feeds median MCR/MSSR/ICR with extension overrides and CORE-1270 cache gate.
+- Buyback orders cancelled after creation; pre-CORE-606 expired-order call-order
+  checks; expired HTLCs emit refund virtual op; `pay_order` updates core-in-orders.
+- Proposal creation owner-dedup active approvals + proposed transaction validation;
+  proposal hardfork fallback; per-block `process_tickets`.
+- FBA accumulator C++ `is_configured` and 20/60/20 split for confidential accumulators.
+- Wallet blind commitment/blinding-factor persistence and sufficient-fee handling.
+- Tests: added `tests/consensus_parity_tests.blood`; fixed stale fixtures in
+  `tests/{feature_checklist,wallet_missing,app_api_extra,database_api,market_extra}_tests.blood`.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### P2.1 wallet JSON/AES + remaining P0 parity follow-up
+
+- Wallet files now use JSON (`chain_id`, `cipher_keys`, `ws_server`, `ws_user`,
+  `ws_password`, `labeled_keys`) with AES-256-CBC PKCS#7 encryption of private keys
+  and an embedded password checksum; no plaintext private keys are written.
+  Added `load_wallet_json`/`wallet_to_json` pure helpers and
+  `tests/wallet_file_tests.blood`.
+- Implemented `Database.process_limit_order_on_fill` (CORE-2535 take-profit orders):
+  percent sizing with round-up, spread pricing, CORE/fee-asset CER fee conversion,
+  repeat flag, linked-order update path and linking on partial fills.
+- Confidential operation fees now route to the configured FBA accumulator after
+  HF563 via `Database.charge_fee_to_fba` with generic fallback.
+- Added tests for take-profit creation/update and FBA fee routing to
+  `tests/consensus_parity_tests.blood`.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### P1/P2 follow-up batch
+
+- Added `src/chain/db_snapshot.blood` with JSON snapshot/restore for core database
+  state (accounts, stats, balances, assets/dynamic data, chain/global properties).
+- Encrypted wallet memos via `sign_memo` in `transfer`/`htlc_create`.
+- Implemented API access password checks in `LoginApi`, config constants in
+  `DatabaseApi.get_config`, and stored-value lookup for `get_blind_balances`.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### Utility / egenesis / API lookup batch
+
+- `wif_to_key` now enforces the C++ double-SHA256 checksum and 0x80 prefix.
+- Implemented coherent `egenesis.compute_egenesis_json`, hash and chain id.
+- `DatabaseApi.get_objects` recognises all chain object maps and singleton objects.
+- `ApiHelperIndexesPlugin.about_to_modify` now refreshes dependent indexes.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### API fidelity batch
+
+- `DatabaseApi.get_full_accounts` now populates votes, cashback balance, lifetime
+  referrer name, limit/call/settle orders, proposals, withdrawal permissions, and
+  HTLC lists.
+- `DatabaseApi.get_order_book` formats prices using actual asset precisions instead of
+  hardcoded 5/5.
+- `HistoryApi.get_account_history_derived` now returns populated operation detail
+  entries (`OperationDetailEx`) with descriptions instead of an empty details list.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### Plugin fidelity follow-up
+
+- `GroupedOrdersPlugin` now computes `total_to_receive` for the final grouped
+  price bucket instead of leaving it zero.
+- `SnapshotPlugin.capture_snapshot` now emits additional records for dynamic asset
+  data, bitasset data, proposals, vesting balances, HTLCs, liquidity pools,
+  samet funds, credit offers, tickets and custom authorities.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### History API bounds fix
+
+- `HistoryApi.get_account_history` now resolves the account and applies `stop`/`start`
+  object-id bounds and limits over sequence-sorted account history, instead of ignoring
+  bounds. Added regression test.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### Persistence and P2P follow-up
+
+- Added file-backed wrappers `BlockDatabase.save_to_file/load_from_file` and
+  `PeerDatabase.save_to_file/load_from_file` using `std.sys.Fs` with hex encoding and
+  roundtrip error handling.
+- `PeerDatabase` now refuses to add/update/find banned peers and `ban()` removes the
+  peer from the known set; `Node.connect_to_peer` honours configured `allowed_peers`.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### Blind wallet receipts
+
+- `transfer_to_blind` now attaches encrypted stealth confirmation memo data to each
+  output and populates `BlindConfirmationOutput` confirmation/receipt/decrypted memo.
+- `receive_blind_transfer` parses base58 confirmation receipts, decrypts the memo
+  data, fills receipt amount/to/from labels/control authority/date, and records the
+  receipt, keeping legacy fallback behaviour for plain receipt strings.
+- Added receipt roundtrip assertions to `tests/wallet_missing_tests.blood`.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### Wallet JSON fields expansion
+
+- Wallet JSON now persists and reloads `extra_keys`, `pending_account_registrations`
+  and `pending_witness_registrations` in addition to keys/labels/WS settings.
+- Added roundtrip assertions to `tests/wallet_file_tests.blood`.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### ES objects plugin hook
+
+- `EsObjectsPlugin.on_applied_block` now indexes changed and removed object ids from
+  database tracking (honouring `start_es_after_block`), instead of being a no-op.
+- Added plugin regression test.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### Block database exact block sizes
+
+- `BlockDatabase.store` now records the exact packed `SignedBlock` byte length as
+  `block_size` and advances `blocks_written` by that size instead of an estimate.
+- Added persistence assertion; full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### Elasticsearch version parsing
+
+- `EsClient.get_version` now parses `version.number` from a configured `/` response
+  before falling back to the default version.
+- Full suite: **242 passed, 2 skipped, 0 failed**.
+
+
+### Phase 1.1 full database snapshots (P1.1)
+
+- Added `src/chain/db_snapshot.blood`: `Database.snapshot_json()` serializes the whole
+  chain state as `{"version":1,"state":"<hex>"}`, and `Database.restore_snapshot_json`
+  rebuilds an empty `Database` on malformed input. The payload uses magic `BTSNAP2`,
+  the protocol `Writer`/`Reader` codecs and tagged encodings for every object map
+  (properties, ID counters, checkpoints, custom storage, accounts/statistics/balances,
+  assets/bitassets, market objects, governance, vesting, modern protocol objects,
+  history, misc objects, block summaries, block database, fork database).
+- Tests: comprehensive round trip in `tests/persistence_tests.blood`.
+
+### Phase 1.2 live notifications and subscriptions (P1.2)
+
+- `Database` now tracks pending transactions and emits per-block notification snapshots;
+  block application emits applied-block/changed-object notifications, transaction push
+  emits pending-transaction notifications.
+- `DatabaseApi` gained subscribed items/accounts, filtered update counters,
+  `subscribe_to_item` / `subscribe_account` / `is_impacted_account`; account/asset/object
+  lookups subscribe automatically, and `on_changed_objects` filters by subscription,
+  handles removals and derives market updates.
+- `NetworkBroadcastApi` tracks pending-transaction callbacks and emits
+  pending-transaction notifications during broadcasts.
+- Tests: `tests/live_api_tests.blood` (3 tests).
+
+### Phase 1.3 P2P transport, inventory, bandwidth, reputation (P1.3)
+
+- `src/net/transport.blood`: pure `TransportMachine` handshake state machine
+  (connect/accept/hello/close) with second-window rate limiting and counters.
+- `src/net/downloader.blood`: `InventoryDownloader` — known/pending/in-flight sets,
+  per-peer advertised inventory, request batch pop, 30 s timeout expiry with retry,
+  `ItemNotAvailable` failure window (900 s), disconnect requeue and counters; inventory
+  selection skips known, in-flight, pending and recently-failed items.
+- `src/net/tcp_transport.blood`: `tcp_connect_once` / `tcp_can_listen` / `tcp_exchange`
+  glue over `std.sys.Net` (`SocketAddr.parse` fails `std.Malformed`, socket ops fail
+  `std.sys.IoError`; both are named in `catch` arms for the `silent_catch` lint).
+- `src/net/node.blood`: peer handshake state constants (our/their/negotiation),
+  peer reputation (valid/invalid message scoring, failed-handshake penalty, ban/unban),
+  inventory-driven fetch requests, `ItemNotAvailable` handling, per-second bandwidth
+  windows with deferred-message queue (`set_upload_download_bandwidth_limit`,
+  `advance_bandwidth_window`, `flush_deferred_messages`), download-window enforcement in
+  `deliver_incoming`, malformed-message bookkeeping in every decode path, and
+  `network_get_usage_stats` byte/limited/downloader counters.
+- Fixed a timestamp-zero window-reset bug: rate windows now use an `*_window_active`
+  flag instead of `window_start == 0` as the "never seen" sentinel (second zero-time
+  call no longer reset the window and re-allowed budget).
+- Tests: 4 new tests in `tests/net_tests.blood` (transport machine + bandwidth,
+  downloader request lifecycle, node bandwidth deferral/flush, reputation/ban +
+  inventory fetch).
+
+- Toolchain updated to **blood 0.0.30**; `blood check .` is clean
+  (`api_extra.lookup_asset_symbols` needed a fresh local for the new
+  `mut`-argument place rule). Full suite: **248 passed, 2 skipped, 0 failed**
+  (2 skipped = Borromean range proofs, native engine only).
+
+### Native engine is available (clang 19.1.7)
+
+- `--engine native` now works once `TMPDIR` points at an exec-mounted directory
+  (the default `/tmp` is `noexec`, which makes the runner refuse with
+  `selected.bin: Permission denied`). Confirmed with:
+
+  ```sh
+  mkdir -p /workspace/.bloodtmp
+  TMPDIR=/workspace/.bloodtmp blood test --engine native -k 'range proof' .
+  # ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0
+  ```
+
+- Both Borromean range-proof reference-vector tests (`rangeproof.blood`) pass under
+  the native engine — the ZKP reference proof, mutation rejection, rewind and
+  `range_get_info` are byte-exact against the C++ reference vectors. They stay
+  `@skip(...)` (the skip message now records the native verification) because the VM
+  50M-step cap still makes them un-runnable in the default `--engine vm .` lane.
+  There is no `@native_only` test attribute in blood 0.0.30 (`@tag`/`@skip` only).
+
+### P3 market_history plugin: incremental state (C++ update_market_histories)
+
+- `src/plugins/market_history_plugin.blood`: `MarketHistoryPlugin.on_applied_block` is no
+  longer a no-op. It now ports C++ `market_history_plugin_impl::update_market_histories`:
+  - `mh_process_fill_order` = C++ `operation_process_fill_order`: creates the
+    `order_history_object` with the `(base, quote, sequence)` history key (sequence
+    descending from 0 per market, found by scanning the minimum existing sequence),
+    creates the `market_ticker_meta_object` on first fill, applies the rolling
+    record/seconds retention cut (both C++ removal branches: by-key `lower_bound` vs
+    by-market-time `lower_bound`, with the `time DESC, sequence ASC` composite order),
+    then for maker fills updates the `market_ticker_object` (latest/base/quote volumes)
+    and each tracked bucket (create/open/high/low/close/volumes + `open < cutoff`
+    pruning, `cutoff = bucket * (bucket_num - max_history)`).
+  - `rollout_ticker_window` = the 24 h ticker roll-out tail: walks the order-history
+    objects in id order behind `rolling_min_order_his_id`, decrements the ticker volumes
+    of aged-out maker fills, sets `last_day_base/quote`, and advances the meta cursor with
+    the C++ `skip_min_order_his_id` rule for both "still rolling" and "all rolled out".
+  - `update_market_histories` walks the block's `operation_history` entries
+    (`block_num == current_block_num`, id > a watermark so re-notifying the same block
+    does not double count) and then runs the roll-out.
+- Blood traps hit: integer arithmetic traps on overflow, while C++ says "ignore
+  overflow/underflow" on the volume fields, so volumes use clamped
+  `mh_sat_add`/`mh_sat_sub` (divergence only at `i64` extremes); `fc::time_point_sec`
+  subtraction clamps at 0 instead of wrapping; `db.next_id` gained a space-5
+  (`MARKET_HISTORY_SPACE_ID`) branch; the plugin objects live in `Database`
+  (`market_tickers`, `market_buckets`, `order_history_objects`, `market_ticker_meta`)
+  so undo snapshots roll them back like the C++ plugin object types.
+- `MarketTickerObject` gained the C++ `last_day_base/last_day_quote/latest_base/latest_quote`
+  fields and `BucketObject` gained `base`/`quote` (the pre-existing on-demand
+  `get_market_history`/`get_ticker` helpers keep working unchanged).
+- Test: `tests/plugins_tests.blood` — "market history plugin on_applied_block maintains
+  ticker buckets and order history" (ticker volumes, bucket open/volumes, order-history
+  sequences 0 / -1, idempotent re-notify). Full suite:
+  **250 passed, 2 skipped, 0 failed**.
+
+- Not yet ported from the same C++ function: `update_liquidity_pool_histories`
+  (LP history objects / LP ticker 24 h counters, `lp_ticker_meta_object` roll-out).

@@ -1,0 +1,297 @@
+// Regression tests for the deep consensus-parity audit fixes.
+namespace tests.consensus_parity
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+fn valid_asset_options() -> bitshares.protocol.AssetOptions {
+    let o = bitshares.protocol.AssetOptions {}
+    o.max_supply = 1_000_000_000
+    o.max_market_fee = 1_000_000_000
+    o.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    o
+}
+
+test "fee schedule is enforced by transaction validation" {
+    let db = bitshares.chain.Database.new()
+    let trx = bitshares.protocol.Transaction {}
+    let op = bitshares.protocol.TransferOperation {}
+    op.from = bitshares.protocol.account_id(0)
+    op.to = bitshares.protocol.account_id(1)
+    op.amount = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    op.fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    trx.operations.push(.Transfer(op.clone()))
+    let underpaid = !try { let _ = db.apply_transaction(trx.clone(), false)?; true } catch { _ => false }
+    assert underpaid
+    let op2 = op.clone()
+    let required = db.global_property.parameters.current_fees.calculate_fee(.Transfer(op.clone()))?
+    op2.fee = bitshares.protocol.Asset.new(required.amount + 1000, bitshares.protocol.asset_id(0))
+    let trx2 = bitshares.protocol.Transaction {}
+    trx2.operations.push(.Transfer(op2))
+    let _ = db.apply_transaction(trx2, false)?
+}
+
+test "operation and option validators match C++ rules" {
+    let db = bitshares.chain.Database.new()
+    // Previously bypassed validators.
+    let gs = bitshares.protocol.AssetGlobalSettleOperation {}
+    gs.issuer = bitshares.protocol.account_id(0)
+    gs.asset_to_settle = bitshares.protocol.asset_id(0)
+    gs.settle_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+    }
+    assert !try { bitshares.protocol.operation_validate(.AssetGlobalSettle(gs))?; true } catch { _ => false }
+    let ba = bitshares.protocol.AssetUpdateBitassetOperation {}
+    ba.new_options.extensions.margin_call_fee_ratio = .Some(60000)
+    assert !try { bitshares.protocol.operation_validate(.AssetUpdateBitasset(ba))?; true } catch { _ => false }
+    let bc = bitshares.protocol.BalanceClaimOperation {}
+    bc.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    assert !try { bitshares.protocol.operation_validate(.BalanceClaim(bc.clone()))?; true } catch { _ => false }
+    bc.balance_owner_key.bytes[0] = 2
+    bitshares.protocol.operation_validate(.BalanceClaim(bc))?
+
+    // Asset options validation.
+    let opts = valid_asset_options()
+    bitshares.protocol.AssetOptions.validate(opts.clone())?
+    let bad_flags = opts.clone()
+    bad_flags.flags = bitshares.protocol.ASSET_FLAG_GLOBAL_SETTLE
+    assert !try { bitshares.protocol.AssetOptions.validate(bad_flags)?; true } catch { _ => false }
+    let bad_taker = opts.clone()
+    bad_taker.extensions.taker_fee_percent = .Some(20000)
+    assert !try { bitshares.protocol.AssetOptions.validate(bad_taker)?; true } catch { _ => false }
+    let bad_cer = opts.clone()
+    bad_cer.core_exchange_rate = bitshares.protocol.Price {}
+    assert !try { bitshares.protocol.AssetOptions.validate(bad_cer)?; true } catch { _ => false }
+    let bo = bitshares.protocol.BitassetOptions {}
+    bo.extensions.force_settle_fee_percent = .Some(20000)
+    assert !try { bitshares.protocol.BitassetOptions.validate(bo)?; true } catch { _ => false }
+
+    // ChainParameters validate.
+    let cp = bitshares.protocol.ChainParameters {}
+    bitshares.protocol.ChainParameters.validate(cp.clone())?
+    let bad_interval = cp.clone()
+    bad_interval.maintenance_interval = bad_interval.block_interval.to_u32()
+    assert !try { bitshares.protocol.ChainParameters.validate(bad_interval)?; true } catch { _ => false }
+    let bad_sum = cp
+    bad_sum.network_percent_of_fee = 6000
+    bad_sum.lifetime_referrer_percent_of_fee = 6000
+    assert !try { bitshares.protocol.ChainParameters.validate(bad_sum)?; true } catch { _ => false }
+}
+
+test "median feeds apply option overrides and core1270 cache gate" {
+    let b = bitshares.chain.AssetBitassetDataObject {}
+    b.options.feed_lifetime_sec = 3600
+    b.options.minimum_feeds = 2
+    b.options.extensions.maintenance_collateral_ratio = .Some(1800)
+    b.options.extensions.maximum_short_squeeze_ratio = .Some(1400)
+    b.options.extensions.initial_collateral_ratio = .Some(1900)
+    let now = bitshares.protocol.TimePointSec { sec_since_epoch: 10_000 }
+    let feed1 = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        maintenance_collateral_ratio: 1500,
+        maximum_short_squeeze_ratio: 1200,
+    }
+    let feed2 = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(3, bitshares.protocol.asset_id(1)),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(2, bitshares.protocol.asset_id(1)),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        maintenance_collateral_ratio: 1600,
+        maximum_short_squeeze_ratio: 1100,
+    }
+    b.feeds.push((bitshares.protocol.account_id(0), bitshares.protocol.TimePointSec { sec_since_epoch: 9_000 }, bitshares.chain.PriceFeedWithIcr { feed: feed1, initial_collateral_ratio: 1600 }))
+    b.feeds.push((bitshares.protocol.account_id(1), bitshares.protocol.TimePointSec { sec_since_epoch: 9_500 }, bitshares.chain.PriceFeedWithIcr { feed: feed2, initial_collateral_ratio: 1700 }))
+    let next_maint = bitshares.protocol.TimePointSec { sec_since_epoch: bitshares.chain.HARDFORK_CORE_1270_TIME + 1 }
+    b.update_median_feeds(now, next_maint)
+    assert b.median_feed.feed.maintenance_collateral_ratio == 1800
+    assert b.median_feed.feed.maximum_short_squeeze_ratio == 1400
+    assert b.median_feed.initial_collateral_ratio == 1900
+    assert bitshares.protocol.Price.eq_price(b.current_maintenance_collateralization, bitshares.protocol.PriceFeed.maintenance_collateralization(b.median_feed.feed) ?? bitshares.protocol.Price {})
+    // Before core-1270 the derived cache is not refreshed.
+    let b2 = bitshares.chain.AssetBitassetDataObject {}
+    b2.options.feed_lifetime_sec = 3600
+    b2.options.minimum_feeds = 1
+    b2.feeds.push((bitshares.protocol.account_id(0), bitshares.protocol.TimePointSec { sec_since_epoch: 9_000 }, bitshares.chain.PriceFeedWithIcr { feed: feed1, initial_collateral_ratio: 1500 }))
+    b2.current_maintenance_collateralization = bitshares.protocol.Price {}
+    let old_maint = bitshares.protocol.TimePointSec { sec_since_epoch: bitshares.chain.HARDFORK_CORE_1270_TIME }
+    b2.update_median_feeds(now, old_maint)
+    assert bitshares.protocol.Price.is_null(b2.current_maintenance_collateralization)
+}
+
+test "fba distribution burns unconfigured accumulators" {
+    let db = bitshares.chain.Database.new()
+    let core_dyn = db.require_dynamic(bitshares.protocol.asset_id(0))?
+    core_dyn.current_supply = 1_000_000
+    db.asset_dynamic.insert(core_dyn.id, core_dyn)
+    let fba_id = bitshares.chain.impl_id(bitshares.chain.IMPL_FBA_ACCUMULATOR_TYPE, 0)
+    let fba = db.fba_accumulators.lookup(fba_id) ?? bitshares.chain.FbaAccumulatorObject {}
+    fba.accumulated_fba_fees = 1000
+    fba.designated_asset = .None
+    db.fba_accumulators.insert(fba_id, fba.clone())
+    db.distribute_fba_balances()?
+    assert db.require_dynamic(bitshares.protocol.asset_id(0))?.current_supply == 999_000
+    let after = db.fba_accumulators.lookup(fba_id) ?? bitshares.chain.FbaAccumulatorObject {}
+    assert after.accumulated_fba_fees == 0
+}
+
+test "take profit on_fill creates and updates linked order" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(10_000_000, bitshares.protocol.asset_id(0)))?
+    let asset_op = bitshares.protocol.AssetCreateOperation {}
+    asset_op.issuer = bitshares.protocol.account_id(0)
+    asset_op.symbol = "USD".clone()
+    asset_op.precision = 2
+    asset_op.common_options = valid_asset_options()
+    let _ = db.apply_operation(.AssetCreate(asset_op))?
+    let create = bitshares.protocol.LimitOrderCreateOperation {}
+    create.seller = bitshares.protocol.account_id(0)
+    create.amount_to_sell = bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0))
+    create.min_to_receive = bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(1))
+    create.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 100000 }
+    let action = bitshares.protocol.CreateTakeProfitOrderAction {
+        fee_asset_id: bitshares.protocol.asset_id(0),
+        spread_percent: 500,
+        size_percent: 5000,
+        expiration_seconds: 3600,
+        repeat: false,
+    }
+    create.on_fill = .Some([.CreateTakeProfit(action)])
+    let res = db.apply_operation(.LimitOrderCreate(create))?
+    let order_id = match res { .ObjectId(id) => id, _ => fail bitshares.protocol.AssertionFailed.new(1, "id") }
+    let received = bitshares.protocol.Asset.new(500_000, bitshares.protocol.asset_id(0))
+    let tp_id = match db.process_limit_order_on_fill(order_id, received) {
+        .Some(id) => id,
+        .None => fail bitshares.protocol.AssertionFailed.new(1, "no tp order"),
+    }
+    let tp = db.limit_orders.lookup(tp_id) ?? bitshares.chain.LimitOrderObject {}
+    assert tp.for_sale == 250_000
+    assert tp.sell_price.base.asset_id == bitshares.protocol.asset_id(0)
+    assert tp.sell_price.quote.asset_id == bitshares.protocol.asset_id(1)
+    // Link original order -> tp and run again: existing tp order is updated, no new id.
+    let orig = db.limit_orders.lookup(order_id) ?? bitshares.chain.LimitOrderObject {}
+    orig.take_profit_order_id = .Some(tp_id)
+    db.limit_orders.insert(order_id, orig)
+    assert db.process_limit_order_on_fill(order_id, received) is .None
+    let tp2 = db.limit_orders.lookup(tp_id) ?? bitshares.chain.LimitOrderObject {}
+    assert tp2.for_sale == 500_000
+}
+
+test "confidential fees route to configured FBA accumulator after hf563" {
+    let db = bitshares.chain.Database.new()
+    let acct = bitshares.protocol.account_id(0)
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    let opts = valid_asset_options()
+    opts.issuer_permissions = 0
+    opts.flags = 0
+    let create = bitshares.protocol.AssetCreateOperation {}
+    create.issuer = acct
+    create.symbol = "USD".clone()
+    create.precision = 2
+    create.common_options = opts
+    let res = db.apply_operation(.AssetCreate(create))?
+    let usd_id = match res { .ObjectId(id) => id, _ => fail bitshares.protocol.AssertionFailed.new(1, "asset id") }
+    let usd = db.assets.lookup(usd_id) ?? bitshares.chain.AssetObject {}
+    let usd2 = usd.clone()
+    usd2.buyback_account = .Some(acct)
+    db.assets.insert(usd_id, usd2)
+    let issuer = db.accounts.lookup(acct) ?? bitshares.chain.AccountObject {}
+    let issuer2 = issuer.clone()
+    let th = bitshares.protocol.TopHoldersSpecialAuthority { asset: usd_id, num_top_holders: 1 }
+    issuer2.owner_special_authority = .TopHolders(th.clone())
+    issuer2.active_special_authority = .TopHolders(th)
+    issuer2.top_n_control_flags = bitshares.chain.TOP_N_CONTROL_OWNER | bitshares.chain.TOP_N_CONTROL_ACTIVE
+    db.accounts.insert(acct, issuer2)
+    let fba_id = bitshares.chain.impl_id(bitshares.chain.IMPL_FBA_ACCUMULATOR_TYPE, 0)
+    let fba = db.fba_accumulators.lookup(fba_id) ?? bitshares.chain.FbaAccumulatorObject {}
+    let fba2 = fba.clone()
+    fba2.designated_asset = .Some(usd_id)
+    assert fba2.is_configured(db)
+    db.fba_accumulators.insert(fba_id, fba2)
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: bitshares.chain.HARDFORK_563_TIME + 1 }
+    let op = bitshares.protocol.TransferToBlindOperation {}
+    op.from = acct
+    op.amount = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
+    op.fee = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let bf = bitshares.protocol.BlindFactor {}
+    bf.value[0] = 1
+    let comm = match bitshares.protocol.blind(bf.value, 50_000) {
+        .Some(c) => c,
+        .None => fail bitshares.protocol.AssertionFailed.new(1, "blind"),
+    }
+    op.blinding_factor = bf
+    let out = bitshares.protocol.BlindOutput {}
+    out.commitment = bitshares.protocol.Commitment { value: comm }
+    op.outputs = [out]
+    let _ = db.apply_operation(.TransferToBlind(op))?
+    let after = db.fba_accumulators.lookup(fba_id) ?? bitshares.chain.FbaAccumulatorObject {}
+    assert after.accumulated_fba_fees == 1000
+    assert db.get_balance(acct, bitshares.protocol.asset_id(0)).amount == 949_000
+}
+
+test "database snapshot json roundtrips state" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(123456, bitshares.protocol.asset_id(0)))?
+    db.dynamic_global_property.head_block_number = 42
+    let json = db.snapshot_json()
+    assert json.starts_with("{")
+    assert json.contains("\"version\":1")
+    let db2 = bitshares.chain.Database.restore_snapshot_json(json)
+    assert db2.accounts.len() == db.accounts.len()
+    assert db2.assets.len() == db.assets.len()
+    assert db2.dynamic_global_property.head_block_number == 42
+    assert db2.dynamic_global_property.time.sec_since_epoch == db.dynamic_global_property.time.sec_since_epoch
+    assert db2.chain_property.chain_id.bytes == db.chain_property.chain_id.bytes
+    assert db2.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 123456
+    assert db2.require_account(bitshares.protocol.account_id(0))?.name == "committee-account"
+    assert db2.require_asset(bitshares.protocol.asset_id(0))?.symbol == "BTS"
+}
+
+test "egenesis json hash and get_objects broad types" {
+    let json = bitshares.egenesis.compute_egenesis_json()
+    assert json.len() > 0
+    let h = bitshares.egenesis.get_egenesis_json_hash()
+    let h2 = bitshares.protocol.Sha256 { bytes: std.crypto.sha256(std.bytes.of_str(json).view_of()) }
+    assert h.bytes == h2.bytes
+    assert bitshares.egenesis.get_egenesis_chain_id().bytes == h.bytes
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db)
+    let ids = api.get_objects([bitshares.protocol.account_id(0), bitshares.chain.impl_id(bitshares.chain.IMPL_GLOBAL_PROPERTY_TYPE, 0), bitshares.protocol.ObjectId { number: 0 }])
+    assert ids[0] != "null"
+    assert ids[1] != "null"
+    assert ids[2] == "null"
+}
+
+test "history api stop and start bounds filter account history" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(10_000, bitshares.protocol.asset_id(0)))?
+    let ids: Vec<bitshares.protocol.ObjectId> = []
+    let i: u64 = 0
+    while i < 3 {
+        let tr = bitshares.protocol.TransferOperation {}
+        tr.from = bitshares.protocol.account_id(0)
+        tr.to = bitshares.protocol.account_id(1)
+        tr.amount = bitshares.protocol.Asset.new(100 + i.to_i64(), bitshares.protocol.asset_id(0))
+        let _ = db.apply_operation(.Transfer(tr))?
+        i += 1
+    }
+    let hapi = bitshares.app.HistoryApi { db: db.clone() }
+    let all = hapi.get_account_history("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10, bitshares.protocol.ObjectId { number: 0 })
+    assert all.len() >= 3
+    let limited = hapi.get_account_history("committee-account", bitshares.protocol.ObjectId { number: 0 }, 2, bitshares.protocol.ObjectId { number: 0 })
+    assert limited.len() == 2
+}

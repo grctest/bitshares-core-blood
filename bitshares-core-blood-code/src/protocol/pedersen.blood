@@ -157,7 +157,7 @@ test "pedersen generator H is zkp's second generator" {
     assert ec_scalar_mul(secp_n(), h).infinity
 }
 
-test "pedersen blind oracle vectors" {
+test "pedersen blind reference vectors" {
     // blind 0, value 1 -> H
     let b0: [u8; 32] = [0; 32]
     let c = match blind(b0, 1) { .Some(v) => v, .None => fail AssertionFailed.new(ERR_VALIDATION, "no commit") }
@@ -180,7 +180,7 @@ test "pedersen blind oracle vectors" {
     assert blind(order, 5) is .None
 }
 
-test "pedersen blind_sum oracle vectors" {
+test "pedersen blind_sum reference vectors" {
     let a = pedersen_bytes32("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
     let b = pedersen_bytes32("fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321")
     // sum of one blind, non_neg 1 -> unchanged
@@ -208,7 +208,7 @@ test "pedersen blind_sum oracle vectors" {
     assert blind_sum([order], 0) is .None
 }
 
-test "pedersen verify_sum oracle vectors" {
+test "pedersen verify_sum reference vectors" {
     let c_mixed = pedersen_bytes33("02bb50e2d89a4ed70663d080659fe0ad4b9bc3e06c17a227433966cb59ceee020d")
     let c_3e = pedersen_bytes33("03e20c4858090a9281e03b25c6b028268d967ac2fe20797be448babebe0c03046a")
     let c_2eb = pedersen_bytes33("02ebaeb8502f033c1b237353366c553275fa349241887a0f02949503ccb87fb68d")
@@ -218,7 +218,7 @@ test "pedersen verify_sum oracle vectors" {
     // empty tallies
     assert verify_sum([], [], 0)
     assert !verify_sum([], [], 1)
-    // excess -2 case from the oracle
+    // excess -2 reference case
     let c_a = pedersen_bytes33("037368654ea18854080e8cac1ecc76274e5cb6d0ad97f0a97f367a7dc3b0e5b79f")
     let c_b = pedersen_bytes33("0257f870bc136f4534b8cea78624e3c8d20ffffc1dc110edbb49c071a29eb0c7d0")
     assert verify_sum([c_a], [c_b], -2)

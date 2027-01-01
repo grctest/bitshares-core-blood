@@ -1,0 +1,1925 @@
+// Full database snapshot / restore.
+// The state payload uses the protocol binary codecs for nested protocol types
+// and a small tagged binary encoding for the chain object maps, wrapped in a
+// JSON envelope `{"version":1,"state":"<hex>"}`.
+namespace bitshares.chain
+
+fn snap_hex(bytes: [u8]) -> str {
+    let alpha: [u8; 16] = b"0123456789abcdef"
+    let out = ""
+    for v in bytes {
+        let pair: Vec<u8> = [alpha[(v >> 4).to_u64()], alpha[(v & 0xf).to_u64()]]
+        out.push(std.text.from_utf8(pair) ?? "")
+    }
+    out
+}
+
+fn snap_hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - 48u8) }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+fn snap_unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    if (b.len() % 2) != 0 { fail std.Malformed { at: 0 } }
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let hi = match snap_hex_val(b[i]) { .Some(v) => v, .None => fail std.Malformed { at: i } }
+        let lo = match snap_hex_val(b[i + 1]) { .Some(v) => v, .None => fail std.Malformed { at: i + 1 } }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+// --- primitive helpers -----------------------------------------------------
+
+fn snap_w_ids(mut w: bitshares.protocol.Writer, xs: Vec<bitshares.protocol.ObjectId>) {
+    w.write_u32(xs.len().to_u32())
+    for x in xs { w.write_full_id(x) }
+}
+fn snap_r_ids(mut r: bitshares.protocol.Reader) -> Vec<bitshares.protocol.ObjectId> fails { std.Malformed } {
+    let out: Vec<bitshares.protocol.ObjectId> = []
+    let n = r.read_u32()?
+    let i: u32 = 0
+    while i < n { out.push(r.read_full_id()?); i += 1 }
+    out
+}
+
+fn snap_w_keys(mut w: bitshares.protocol.Writer, xs: Vec<bitshares.protocol.PublicKey>) {
+    w.write_u32(xs.len().to_u32())
+    for x in xs { w.write_public_key(x) }
+}
+fn snap_r_keys(mut r: bitshares.protocol.Reader) -> Vec<bitshares.protocol.PublicKey> fails { std.Malformed } {
+    let out: Vec<bitshares.protocol.PublicKey> = []
+    let n = r.read_u32()?
+    let i: u32 = 0
+    while i < n { out.push(r.read_public_key()?); i += 1 }
+    out
+}
+
+fn snap_w_opt_id(mut w: bitshares.protocol.Writer, o: Option<bitshares.protocol.ObjectId>) {
+    match o {
+        .Some(v) => { w.write_bool(true); w.write_full_id(v) },
+        .None => w.write_bool(false),
+    }
+}
+fn snap_r_opt_id(mut r: bitshares.protocol.Reader) -> Option<bitshares.protocol.ObjectId> fails { std.Malformed } {
+    if r.read_bool()? { .Some(r.read_full_id()?) } else { .None }
+}
+
+fn snap_w_opt_u16(mut w: bitshares.protocol.Writer, o: Option<u16>) {
+    match o {
+        .Some(v) => { w.write_bool(true); w.write_u16(v) },
+        .None => w.write_bool(false),
+    }
+}
+fn snap_r_opt_u16(mut r: bitshares.protocol.Reader) -> Option<u16> fails { std.Malformed } {
+    if r.read_bool()? { .Some(r.read_u16()?) } else { .None }
+}
+
+fn snap_w_opt_time(mut w: bitshares.protocol.Writer, o: Option<bitshares.protocol.TimePointSec>) {
+    match o {
+        .Some(v) => { w.write_bool(true); w.write_time_point_sec(v) },
+        .None => w.write_bool(false),
+    }
+}
+fn snap_r_opt_time(mut r: bitshares.protocol.Reader) -> Option<bitshares.protocol.TimePointSec> fails { std.Malformed } {
+    if r.read_bool()? { .Some(r.read_time_point_sec()?) } else { .None }
+}
+
+fn snap_w_ids_opt(mut w: bitshares.protocol.Writer, o: Option<Vec<bitshares.protocol.ObjectId>>) {
+    match o {
+        .Some(vs) => { w.write_bool(true); snap_w_ids(mut w, vs) },
+        .None => w.write_bool(false),
+    }
+}
+fn snap_r_ids_opt(mut r: bitshares.protocol.Reader) -> Option<Vec<bitshares.protocol.ObjectId>> fails { std.Malformed } {
+    if r.read_bool()? { .Some(snap_r_ids(mut r)?) } else { .None }
+}
+
+// --- per-object write helpers ----------------------------------------------
+
+fn snap_w_stat(mut w: bitshares.protocol.Writer, s: AccountStatisticsObject) {
+    w.write_full_id(s.id)
+    w.write_full_id(s.owner)
+    w.write_str(s.name)
+    w.write_full_id(s.most_recent_op)
+    w.write_u64(s.total_ops)
+    w.write_u64(s.removed_ops)
+    w.write_i64(s.total_core_in_orders)
+    w.write_i64(s.total_core_inactive)
+    w.write_i64(s.total_core_pob)
+    w.write_i64(s.total_core_pol)
+    w.write_i64(s.total_pob_value)
+    w.write_i64(s.total_pol_value)
+    w.write_i64(s.core_in_balance)
+    w.write_bool(s.has_cashback_vb)
+    w.write_bool(s.is_voting)
+    w.write_time_point_sec(s.last_vote_time)
+    w.write_u64(s.vp_all)
+    w.write_u64(s.vp_active)
+    w.write_u64(s.vp_committee)
+    w.write_u64(s.vp_witness)
+    w.write_u64(s.vp_worker)
+    w.write_time_point_sec(s.vote_tally_time)
+    w.write_i64(s.lifetime_fees_paid)
+    w.write_i64(s.pending_fees)
+    w.write_i64(s.pending_vested_fees)
+}
+
+fn snap_w_account_balance(mut w: bitshares.protocol.Writer, b: AccountBalanceObject) {
+    w.write_full_id(b.id)
+    w.write_full_id(b.owner)
+    w.write_full_id(b.asset_type)
+    w.write_i64(b.balance)
+    w.write_bool(b.maintenance_flag)
+}
+
+fn snap_w_account(mut w: bitshares.protocol.Writer, a: AccountObject) {
+    w.write_full_id(a.id)
+    w.write_time_point_sec(a.membership_expiration_date)
+    w.write_full_id(a.registrar)
+    w.write_full_id(a.referrer)
+    w.write_full_id(a.lifetime_referrer)
+    w.write_u16(a.network_fee_percentage)
+    w.write_u16(a.lifetime_referrer_fee_percentage)
+    w.write_u16(a.referrer_rewards_percentage)
+    w.write_str(a.name)
+    w.write_authority(a.owner)
+    w.write_authority(a.active)
+    w.write_account_options(a.options)
+    w.write_u16(a.num_committee_voted)
+    w.write_full_id(a.statistics)
+    snap_w_ids(mut w, a.whitelisting_accounts)
+    snap_w_ids(mut w, a.whitelisted_accounts)
+    snap_w_ids(mut w, a.blacklisted_accounts)
+    snap_w_ids(mut w, a.blacklisting_accounts)
+    snap_w_opt_id(mut w, a.cashback_vb)
+    w.write_special_authority(a.owner_special_authority)
+    w.write_special_authority(a.active_special_authority)
+    w.write_u8(a.top_n_control_flags)
+    snap_w_ids_opt(mut w, a.allowed_assets)
+    w.write_u32(a.creation_block_num)
+    w.write_time_point_sec(a.creation_time)
+}
+
+fn snap_w_asset_dyn(mut w: bitshares.protocol.Writer, d: AssetDynamicDataObject) {
+    w.write_full_id(d.id)
+    w.write_i64(d.current_supply)
+    w.write_i64(d.confidential_supply)
+    w.write_i64(d.accumulated_fees)
+    w.write_i64(d.accumulated_collateral_fees)
+    w.write_i64(d.fee_pool)
+}
+
+fn snap_w_feed_with_icr(mut w: bitshares.protocol.Writer, p: PriceFeedWithIcr) {
+    w.write_price_feed(p.feed)
+    w.write_u16(p.initial_collateral_ratio)
+}
+fn snap_r_feed_with_icr(mut r: bitshares.protocol.Reader) -> PriceFeedWithIcr fails { std.Malformed } {
+    let p = PriceFeedWithIcr {}
+    p.feed = r.read_price_feed()?
+    p.initial_collateral_ratio = r.read_u16()?
+    p
+}
+
+fn snap_w_bitasset(mut w: bitshares.protocol.Writer, b: AssetBitassetDataObject) {
+    w.write_full_id(b.id)
+    w.write_full_id(b.asset_id)
+    w.write_bitasset_options(b.options)
+    w.write_u32(b.feeds.len().to_u32())
+    for entry in b.feeds {
+        w.write_full_id(entry.0)
+        w.write_time_point_sec(entry.1)
+        snap_w_feed_with_icr(mut w, entry.2)
+    }
+    snap_w_feed_with_icr(mut w, b.median_feed)
+    snap_w_feed_with_icr(mut w, b.current_feed)
+    w.write_time_point_sec(b.current_feed_publication_time)
+    w.write_price(b.current_maintenance_collateralization)
+    w.write_price(b.current_initial_collateralization)
+    w.write_bool(b.is_prediction_market)
+    w.write_i64(b.force_settled_volume)
+    w.write_price(b.settlement_price)
+    w.write_i64(b.settlement_fund)
+    w.write_i64(b.individual_settlement_debt)
+    w.write_i64(b.individual_settlement_fund)
+    w.write_bool(b.asset_cer_updated)
+    w.write_bool(b.feed_cer_updated)
+}
+
+fn snap_w_asset(mut w: bitshares.protocol.Writer, a: AssetObject) {
+    w.write_full_id(a.id)
+    w.write_str(a.symbol)
+    w.write_u8(a.precision)
+    w.write_full_id(a.issuer)
+    w.write_asset_options(a.options)
+    w.write_full_id(a.dynamic_asset_data_id)
+    snap_w_opt_id(mut w, a.bitasset_data_id)
+    snap_w_opt_id(mut w, a.buyback_account)
+    snap_w_opt_id(mut w, a.for_liquidity_pool)
+    w.write_u32(a.creation_block_num)
+    w.write_time_point_sec(a.creation_time)
+}
+
+fn snap_w_limit_order(mut w: bitshares.protocol.Writer, o: LimitOrderObject) {
+    w.write_full_id(o.id)
+    w.write_time_point_sec(o.expiration)
+    w.write_full_id(o.seller)
+    w.write_i64(o.for_sale)
+    w.write_price(o.sell_price)
+    w.write_u64(o.filled_amount_hi)
+    w.write_u64(o.filled_amount_lo)
+    w.write_i64(o.deferred_fee)
+    w.write_asset(o.deferred_paid_fee)
+    w.write_bool(o.is_settled_debt)
+    w.write_u32(o.on_fill.len().to_u32())
+    for a in o.on_fill { w.write_limit_order_action(a) }
+    snap_w_opt_id(mut w, o.take_profit_order_id)
+}
+
+fn snap_w_call_order(mut w: bitshares.protocol.Writer, o: CallOrderObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.borrower)
+    w.write_i64(o.collateral)
+    w.write_i64(o.debt)
+    w.write_price(o.call_price)
+    snap_w_opt_u16(mut w, o.target_collateral_ratio)
+}
+
+fn snap_w_force_settlement(mut w: bitshares.protocol.Writer, o: ForceSettlementObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.owner)
+    w.write_asset(o.balance)
+    w.write_time_point_sec(o.settlement_date)
+}
+
+fn snap_w_collateral_bid(mut w: bitshares.protocol.Writer, o: CollateralBidObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.bidder)
+    w.write_price(o.inv_swan_price)
+}
+
+fn snap_w_witness(mut w: bitshares.protocol.Writer, o: WitnessObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.witness_account)
+    w.write_u64(o.last_aslot)
+    w.write_public_key(o.signing_key)
+    snap_w_opt_id(mut w, o.pay_vb)
+    w.write_u32(o.vote_id.content)
+    w.write_u64(o.total_votes)
+    w.write_str(o.url)
+    w.write_i64(o.total_missed)
+    w.write_u32(o.last_confirmed_block_num)
+}
+
+fn snap_w_committee(mut w: bitshares.protocol.Writer, o: CommitteeMemberObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.committee_member_account)
+    w.write_u32(o.vote_id.content)
+    w.write_u64(o.total_votes)
+    w.write_str(o.url)
+}
+
+fn snap_w_proposal(mut w: bitshares.protocol.Writer, o: ProposalObject) {
+    w.write_full_id(o.id)
+    w.write_time_point_sec(o.expiration_time)
+    snap_w_opt_time(mut w, o.review_period_time)
+    w.write_transaction(o.proposed_transaction)
+    snap_w_ids(mut w, o.required_active_approvals)
+    snap_w_ids(mut w, o.available_active_approvals)
+    snap_w_ids(mut w, o.required_owner_approvals)
+    snap_w_ids(mut w, o.available_owner_approvals)
+    snap_w_keys(mut w, o.available_key_approvals)
+    w.write_full_id(o.proposer)
+    w.write_str(o.fail_reason)
+}
+
+fn snap_w_worker_type(mut w: bitshares.protocol.Writer, t: WorkerType) {
+    match t {
+        .Refund(x) => { w.write_u8(0); w.write_i64(x.total_burned) },
+        .VestingBalance(x) => { w.write_u8(1); w.write_full_id(x.balance) },
+        .Burn(x) => { w.write_u8(2); w.write_i64(x.total_burned) },
+    }
+}
+
+fn snap_w_worker(mut w: bitshares.protocol.Writer, o: WorkerObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.worker_account)
+    w.write_time_point_sec(o.work_begin_date)
+    w.write_time_point_sec(o.work_end_date)
+    w.write_i64(o.daily_pay)
+    snap_w_worker_type(mut w, o.worker)
+    w.write_str(o.name)
+    w.write_str(o.url)
+    w.write_u32(o.vote_for.content)
+    w.write_u32(o.vote_against.content)
+    w.write_u64(o.total_votes_for)
+    w.write_u64(o.total_votes_against)
+}
+
+fn snap_w_linear_policy(mut w: bitshares.protocol.Writer, p: LinearVestingPolicy) {
+    w.write_time_point_sec(p.begin_timestamp)
+    w.write_u32(p.vesting_cliff_seconds)
+    w.write_u32(p.vesting_duration_seconds)
+    w.write_i64(p.begin_balance)
+}
+fn snap_r_linear_policy(mut r: bitshares.protocol.Reader) -> LinearVestingPolicy fails { std.Malformed } {
+    let p = LinearVestingPolicy {}
+    p.begin_timestamp = r.read_time_point_sec()?
+    p.vesting_cliff_seconds = r.read_u32()?
+    p.vesting_duration_seconds = r.read_u32()?
+    p.begin_balance = r.read_i64()?
+    p
+}
+
+fn snap_w_vesting_policy(mut w: bitshares.protocol.Writer, p: VestingPolicy) {
+    match p {
+        .Linear(x) => { w.write_u8(0); snap_w_linear_policy(mut w, x) },
+        .Cdd(x) => {
+            w.write_u8(1)
+            w.write_u32(x.vesting_seconds)
+            w.write_u64(x.coin_seconds_earned_hi)
+            w.write_u64(x.coin_seconds_earned_lo)
+            w.write_time_point_sec(x.start_claim)
+            w.write_time_point_sec(x.coin_seconds_earned_last_update)
+        },
+        .Instant(_) => w.write_u8(2),
+    }
+}
+
+fn snap_w_vesting_balance(mut w: bitshares.protocol.Writer, o: VestingBalanceObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.owner)
+    w.write_asset(o.balance)
+    snap_w_vesting_policy(mut w, o.policy)
+    w.write_u8(o.balance_type)
+}
+
+fn snap_w_balance_object(mut w: bitshares.protocol.Writer, o: BalanceObject) {
+    w.write_full_id(o.id)
+    w.write_address(o.owner)
+    w.write_asset(o.balance)
+    match o.vesting_policy {
+        .Some(p) => { w.write_bool(true); snap_w_linear_policy(mut w, p) },
+        .None => w.write_bool(false),
+    }
+    w.write_time_point_sec(o.last_claim_date)
+}
+
+fn snap_w_withdraw_permission(mut w: bitshares.protocol.Writer, o: WithdrawPermissionObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.withdraw_from_account)
+    w.write_full_id(o.authorized_account)
+    w.write_asset(o.withdrawal_limit)
+    w.write_u32(o.withdrawal_period_sec)
+    w.write_time_point_sec(o.period_start_time)
+    w.write_time_point_sec(o.expiration)
+    w.write_i64(o.claimed_this_period)
+}
+
+fn snap_w_htlc(mut w: bitshares.protocol.Writer, o: HtlcObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.transfer.from)
+    w.write_full_id(o.transfer.to)
+    w.write_i64(o.transfer.amount)
+    w.write_full_id(o.transfer.asset_id)
+    w.write_htlc_hash(o.conditions.preimage_hash)
+    w.write_u16(o.conditions.preimage_size)
+    w.write_time_point_sec(o.conditions.expiration)
+    match o.memo {
+        .Some(m) => { w.write_bool(true); w.write_memo_data(m) },
+        .None => w.write_bool(false),
+    }
+}
+
+fn snap_w_liquidity_pool(mut w: bitshares.protocol.Writer, o: LiquidityPoolObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.asset_a)
+    w.write_full_id(o.asset_b)
+    w.write_i64(o.balance_a)
+    w.write_i64(o.balance_b)
+    w.write_full_id(o.share_asset)
+    w.write_u16(o.taker_fee_percent)
+    w.write_u16(o.withdrawal_fee_percent)
+    w.write_u64(o.virtual_value_hi)
+    w.write_u64(o.virtual_value_lo)
+}
+
+fn snap_w_samet_fund(mut w: bitshares.protocol.Writer, o: SametFundObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.owner_account)
+    w.write_full_id(o.asset_type)
+    w.write_i64(o.balance)
+    w.write_u32(o.fee_rate)
+    w.write_i64(o.unpaid_amount)
+}
+
+fn snap_w_credit_offer(mut w: bitshares.protocol.Writer, o: CreditOfferObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.owner_account)
+    w.write_full_id(o.asset_type)
+    w.write_i64(o.total_balance)
+    w.write_i64(o.current_balance)
+    w.write_u32(o.fee_rate)
+    w.write_u32(o.max_duration_seconds)
+    w.write_i64(o.min_deal_amount)
+    w.write_bool(o.enabled)
+    w.write_time_point_sec(o.auto_disable_time)
+    w.write_u32(o.acceptable_collateral.len().to_u32())
+    for pair in o.acceptable_collateral {
+        w.write_full_id(pair.0)
+        w.write_price(pair.1)
+    }
+    w.write_u32(o.acceptable_borrowers.len().to_u32())
+    for pair in o.acceptable_borrowers {
+        w.write_full_id(pair.0)
+        w.write_i64(pair.1)
+    }
+}
+
+fn snap_w_credit_deal(mut w: bitshares.protocol.Writer, o: CreditDealObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.borrower)
+    w.write_full_id(o.offer_id)
+    w.write_full_id(o.offer_owner)
+    w.write_full_id(o.debt_asset)
+    w.write_i64(o.debt_amount)
+    w.write_full_id(o.collateral_asset)
+    w.write_i64(o.collateral_amount)
+    w.write_u32(o.fee_rate)
+    w.write_time_point_sec(o.latest_repay_time)
+    w.write_u8(o.auto_repay)
+}
+
+fn snap_w_credit_deal_summary(mut w: bitshares.protocol.Writer, o: CreditDealSummaryObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.borrower)
+    w.write_full_id(o.offer_id)
+    w.write_full_id(o.offer_owner)
+    w.write_full_id(o.debt_asset)
+    w.write_i64(o.total_debt_amount)
+}
+
+fn snap_w_custom_authority(mut w: bitshares.protocol.Writer, o: CustomAuthorityObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.account)
+    w.write_bool(o.enabled)
+    w.write_time_point_sec(o.valid_from)
+    w.write_time_point_sec(o.valid_to)
+    w.write_u32(o.operation_type)
+    w.write_authority(o.auth)
+    w.write_u32(o.restrictions.len().to_u32())
+    for pair in o.restrictions {
+        w.write_u16(pair.0)
+        w.write_restriction(pair.1)
+    }
+    w.write_u16(o.restriction_counter)
+}
+
+fn snap_w_operation_history(mut w: bitshares.protocol.Writer, o: OperationHistoryObject) {
+    w.write_full_id(o.id)
+    w.write_operation(o.op)
+    w.write_operation_result(o.result)
+    w.write_u32(o.block_num)
+    w.write_u16(o.trx_in_block)
+    w.write_u16(o.op_in_trx)
+    w.write_u32(o.virtual_op)
+    w.write_bool(o.is_virtual)
+    w.write_time_point_sec(o.block_time)
+}
+
+fn snap_w_account_history(mut w: bitshares.protocol.Writer, o: AccountHistoryObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.account)
+    w.write_full_id(o.operation_id)
+    w.write_u64(o.sequence)
+    w.write_full_id(o.next)
+}
+
+fn snap_w_transaction_history(mut w: bitshares.protocol.Writer, o: TransactionHistoryObject) {
+    w.write_full_id(o.id)
+    w.write_signed_transaction(o.trx)
+    w.write_ripemd160(o.trx_id)
+}
+
+fn snap_w_budget(mut w: bitshares.protocol.Writer, o: BudgetRecordObject) {
+    w.write_full_id(o.id)
+    w.write_time_point_sec(o.time)
+    let r = o.record
+    w.write_u64(r.time_since_last_budget)
+    w.write_i64(r.from_initial_reserve)
+    w.write_i64(r.from_accumulated_fees)
+    w.write_i64(r.from_unused_witness_budget)
+    w.write_i64(r.requested_witness_budget)
+    w.write_i64(r.total_budget)
+    w.write_i64(r.witness_budget)
+    w.write_i64(r.worker_budget)
+    w.write_i64(r.leftover_worker_funds)
+    w.write_i64(r.supply_delta)
+    w.write_i64(r.max_supply)
+    w.write_i64(r.current_supply)
+}
+
+fn snap_w_buyback(mut w: bitshares.protocol.Writer, o: BuybackObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.asset_to_buy)
+}
+
+fn snap_w_blinded_balance(mut w: bitshares.protocol.Writer, o: BlindedBalanceObject) {
+    w.write_full_id(o.id)
+    w.write_commitment(o.commitment)
+    w.write_full_id(o.asset_id)
+    w.write_authority(o.owner)
+}
+
+fn snap_w_special_authority(mut w: bitshares.protocol.Writer, o: SpecialAuthorityObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.account)
+}
+
+fn snap_w_fba(mut w: bitshares.protocol.Writer, o: FbaAccumulatorObject) {
+    w.write_full_id(o.id)
+    w.write_i64(o.accumulated_fba_fees)
+    snap_w_opt_id(mut w, o.designated_asset)
+}
+
+fn snap_w_ticket(mut w: bitshares.protocol.Writer, o: TicketObject) {
+    w.write_full_id(o.id)
+    w.write_full_id(o.account)
+    w.write_u32(o.target_type)
+    w.write_asset(o.amount)
+    w.write_u32(o.current_type)
+    w.write_u32(o.status)
+    w.write_i64(o.value)
+    w.write_time_point_sec(o.next_auto_update_time)
+    w.write_time_point_sec(o.next_type_downgrade_time)
+}
+
+fn snap_w_global_property(mut w: bitshares.protocol.Writer, o: GlobalPropertyObject) {
+    w.write_full_id(o.id)
+    w.write_chain_parameters(o.parameters)
+    match o.pending_parameters {
+        .Some(p) => { w.write_bool(true); w.write_chain_parameters(p) },
+        .None => w.write_bool(false),
+    }
+    w.write_u32(o.next_available_vote_id)
+    snap_w_ids(mut w, o.active_committee_members)
+    snap_w_ids(mut w, o.active_witnesses)
+}
+
+fn snap_w_dynamic_global(mut w: bitshares.protocol.Writer, o: DynamicGlobalPropertyObject) {
+    w.write_full_id(o.id)
+    w.write_u32(o.head_block_number)
+    w.write_ripemd160(o.head_block_id)
+    w.write_time_point_sec(o.time)
+    w.write_full_id(o.current_witness)
+    w.write_time_point_sec(o.next_maintenance_time)
+    w.write_time_point_sec(o.last_vote_tally_time)
+    w.write_time_point_sec(o.last_budget_time)
+    w.write_i64(o.witness_budget)
+    w.write_i64(o.total_pob)
+    w.write_i64(o.total_inactive)
+    w.write_u32(o.accounts_registered_this_interval)
+    w.write_u32(o.recently_missed_count)
+    w.write_u64(o.current_aslot)
+    w.write_u64(o.recent_slots_filled_hi)
+    w.write_u64(o.recent_slots_filled_lo)
+    w.write_u32(o.dynamic_flags)
+    w.write_u32(o.last_irreversible_block_num)
+}
+
+fn snap_w_chain_property(mut w: bitshares.protocol.Writer, o: ChainPropertyObject) {
+    w.write_full_id(o.id)
+    w.write_sha256(o.chain_id)
+    w.write_u16(o.immutable_parameters.min_committee_member_count)
+    w.write_u16(o.immutable_parameters.min_witness_count)
+    w.write_u32(o.immutable_parameters.num_special_accounts)
+    w.write_u32(o.immutable_parameters.num_special_assets)
+}
+
+fn snap_w_witness_schedule(mut w: bitshares.protocol.Writer, o: WitnessScheduleObject) {
+    w.write_full_id(o.id)
+    snap_w_ids(mut w, o.current_shuffled_witnesses)
+}
+
+fn snap_w_block_summary(mut w: bitshares.protocol.Writer, o: BlockSummaryObject) {
+    w.write_full_id(o.id)
+    w.write_ripemd160(o.block_id)
+}
+
+// --- per-object read helpers -----------------------------------------------
+
+fn snap_r_stat(mut r: bitshares.protocol.Reader) -> AccountStatisticsObject fails { std.Malformed } {
+    let s = AccountStatisticsObject {}
+    s.id = r.read_full_id()?
+    s.owner = r.read_full_id()?
+    s.name = r.read_str()?
+    s.most_recent_op = r.read_full_id()?
+    s.total_ops = r.read_u64()?
+    s.removed_ops = r.read_u64()?
+    s.total_core_in_orders = r.read_i64()?
+    s.total_core_inactive = r.read_i64()?
+    s.total_core_pob = r.read_i64()?
+    s.total_core_pol = r.read_i64()?
+    s.total_pob_value = r.read_i64()?
+    s.total_pol_value = r.read_i64()?
+    s.core_in_balance = r.read_i64()?
+    s.has_cashback_vb = r.read_bool()?
+    s.is_voting = r.read_bool()?
+    s.last_vote_time = r.read_time_point_sec()?
+    s.vp_all = r.read_u64()?
+    s.vp_active = r.read_u64()?
+    s.vp_committee = r.read_u64()?
+    s.vp_witness = r.read_u64()?
+    s.vp_worker = r.read_u64()?
+    s.vote_tally_time = r.read_time_point_sec()?
+    s.lifetime_fees_paid = r.read_i64()?
+    s.pending_fees = r.read_i64()?
+    s.pending_vested_fees = r.read_i64()?
+    s
+}
+
+fn snap_r_account_balance(mut r: bitshares.protocol.Reader) -> AccountBalanceObject fails { std.Malformed } {
+    let b = AccountBalanceObject {}
+    b.id = r.read_full_id()?
+    b.owner = r.read_full_id()?
+    b.asset_type = r.read_full_id()?
+    b.balance = r.read_i64()?
+    b.maintenance_flag = r.read_bool()?
+    b
+}
+
+fn snap_r_account(mut r: bitshares.protocol.Reader) -> AccountObject fails { std.Malformed } {
+    let a = AccountObject {}
+    a.id = r.read_full_id()?
+    a.membership_expiration_date = r.read_time_point_sec()?
+    a.registrar = r.read_full_id()?
+    a.referrer = r.read_full_id()?
+    a.lifetime_referrer = r.read_full_id()?
+    a.network_fee_percentage = r.read_u16()?
+    a.lifetime_referrer_fee_percentage = r.read_u16()?
+    a.referrer_rewards_percentage = r.read_u16()?
+    a.name = r.read_str()?
+    a.owner = r.read_authority()?
+    a.active = r.read_authority()?
+    a.options = r.read_account_options()?
+    a.num_committee_voted = r.read_u16()?
+    a.statistics = r.read_full_id()?
+    a.whitelisting_accounts = snap_r_ids(mut r)?
+    a.whitelisted_accounts = snap_r_ids(mut r)?
+    a.blacklisted_accounts = snap_r_ids(mut r)?
+    a.blacklisting_accounts = snap_r_ids(mut r)?
+    a.cashback_vb = snap_r_opt_id(mut r)?
+    a.owner_special_authority = r.read_special_authority()?
+    a.active_special_authority = r.read_special_authority()?
+    a.top_n_control_flags = r.read_u8()?
+    a.allowed_assets = snap_r_ids_opt(mut r)?
+    a.creation_block_num = r.read_u32()?
+    a.creation_time = r.read_time_point_sec()?
+    a
+}
+
+fn snap_r_asset_dyn(mut r: bitshares.protocol.Reader) -> AssetDynamicDataObject fails { std.Malformed } {
+    let d = AssetDynamicDataObject {}
+    d.id = r.read_full_id()?
+    d.current_supply = r.read_i64()?
+    d.confidential_supply = r.read_i64()?
+    d.accumulated_fees = r.read_i64()?
+    d.accumulated_collateral_fees = r.read_i64()?
+    d.fee_pool = r.read_i64()?
+    d
+}
+
+fn snap_r_bitasset(mut r: bitshares.protocol.Reader) -> AssetBitassetDataObject fails { std.Malformed } {
+    let b = AssetBitassetDataObject {}
+    b.id = r.read_full_id()?
+    b.asset_id = r.read_full_id()?
+    b.options = r.read_bitasset_options()?
+    let feed_count = r.read_u32()?
+    let i: u32 = 0
+    while i < feed_count {
+        let pub_id = r.read_full_id()?
+        let pub_time = r.read_time_point_sec()?
+        let ico = snap_r_feed_with_icr(mut r)?
+        b.feeds.push((pub_id, pub_time, ico))
+        i += 1
+    }
+    b.median_feed = snap_r_feed_with_icr(mut r)?
+    b.current_feed = snap_r_feed_with_icr(mut r)?
+    b.current_feed_publication_time = r.read_time_point_sec()?
+    b.current_maintenance_collateralization = r.read_price()?
+    b.current_initial_collateralization = r.read_price()?
+    b.is_prediction_market = r.read_bool()?
+    b.force_settled_volume = r.read_i64()?
+    b.settlement_price = r.read_price()?
+    b.settlement_fund = r.read_i64()?
+    b.individual_settlement_debt = r.read_i64()?
+    b.individual_settlement_fund = r.read_i64()?
+    b.asset_cer_updated = r.read_bool()?
+    b.feed_cer_updated = r.read_bool()?
+    b
+}
+
+fn snap_r_asset(mut r: bitshares.protocol.Reader) -> AssetObject fails { std.Malformed } {
+    let a = AssetObject {}
+    a.id = r.read_full_id()?
+    a.symbol = r.read_str()?
+    a.precision = r.read_u8()?
+    a.issuer = r.read_full_id()?
+    a.options = r.read_asset_options()?
+    a.dynamic_asset_data_id = r.read_full_id()?
+    a.bitasset_data_id = snap_r_opt_id(mut r)?
+    a.buyback_account = snap_r_opt_id(mut r)?
+    a.for_liquidity_pool = snap_r_opt_id(mut r)?
+    a.creation_block_num = r.read_u32()?
+    a.creation_time = r.read_time_point_sec()?
+    a
+}
+
+fn snap_r_limit_order(mut r: bitshares.protocol.Reader) -> LimitOrderObject fails { std.Malformed } {
+    let o = LimitOrderObject {}
+    o.id = r.read_full_id()?
+    o.expiration = r.read_time_point_sec()?
+    o.seller = r.read_full_id()?
+    o.for_sale = r.read_i64()?
+    o.sell_price = r.read_price()?
+    o.filled_amount_hi = r.read_u64()?
+    o.filled_amount_lo = r.read_u64()?
+    o.deferred_fee = r.read_i64()?
+    o.deferred_paid_fee = r.read_asset()?
+    o.is_settled_debt = r.read_bool()?
+    let action_count = r.read_u32()?
+    let i: u32 = 0
+    while i < action_count { o.on_fill.push(r.read_limit_order_action()?); i += 1 }
+    o.take_profit_order_id = snap_r_opt_id(mut r)?
+    o
+}
+
+fn snap_r_call_order(mut r: bitshares.protocol.Reader) -> CallOrderObject fails { std.Malformed } {
+    let o = CallOrderObject {}
+    o.id = r.read_full_id()?
+    o.borrower = r.read_full_id()?
+    o.collateral = r.read_i64()?
+    o.debt = r.read_i64()?
+    o.call_price = r.read_price()?
+    o.target_collateral_ratio = snap_r_opt_u16(mut r)?
+    o
+}
+
+fn snap_r_force_settlement(mut r: bitshares.protocol.Reader) -> ForceSettlementObject fails { std.Malformed } {
+    let o = ForceSettlementObject {}
+    o.id = r.read_full_id()?
+    o.owner = r.read_full_id()?
+    o.balance = r.read_asset()?
+    o.settlement_date = r.read_time_point_sec()?
+    o
+}
+
+fn snap_r_collateral_bid(mut r: bitshares.protocol.Reader) -> CollateralBidObject fails { std.Malformed } {
+    let o = CollateralBidObject {}
+    o.id = r.read_full_id()?
+    o.bidder = r.read_full_id()?
+    o.inv_swan_price = r.read_price()?
+    o
+}
+
+fn snap_r_witness(mut r: bitshares.protocol.Reader) -> WitnessObject fails { std.Malformed } {
+    let o = WitnessObject {}
+    o.id = r.read_full_id()?
+    o.witness_account = r.read_full_id()?
+    o.last_aslot = r.read_u64()?
+    o.signing_key = r.read_public_key()?
+    o.pay_vb = snap_r_opt_id(mut r)?
+    o.vote_id = bitshares.protocol.VoteId { content: r.read_u32()? }
+    o.total_votes = r.read_u64()?
+    o.url = r.read_str()?
+    o.total_missed = r.read_i64()?
+    o.last_confirmed_block_num = r.read_u32()?
+    o
+}
+
+fn snap_r_committee(mut r: bitshares.protocol.Reader) -> CommitteeMemberObject fails { std.Malformed } {
+    let o = CommitteeMemberObject {}
+    o.id = r.read_full_id()?
+    o.committee_member_account = r.read_full_id()?
+    o.vote_id = bitshares.protocol.VoteId { content: r.read_u32()? }
+    o.total_votes = r.read_u64()?
+    o.url = r.read_str()?
+    o
+}
+
+fn snap_r_proposal(mut r: bitshares.protocol.Reader) -> ProposalObject fails { std.Malformed } {
+    let o = ProposalObject {}
+    o.id = r.read_full_id()?
+    o.expiration_time = r.read_time_point_sec()?
+    o.review_period_time = snap_r_opt_time(mut r)?
+    o.proposed_transaction = r.read_transaction()?
+    o.required_active_approvals = snap_r_ids(mut r)?
+    o.available_active_approvals = snap_r_ids(mut r)?
+    o.required_owner_approvals = snap_r_ids(mut r)?
+    o.available_owner_approvals = snap_r_ids(mut r)?
+    o.available_key_approvals = snap_r_keys(mut r)?
+    o.proposer = r.read_full_id()?
+    o.fail_reason = r.read_str()?
+    o
+}
+
+fn snap_r_worker_type(mut r: bitshares.protocol.Reader) -> WorkerType fails { std.Malformed } {
+    let tag = r.read_u8()?
+    if tag == 0 {
+        .Refund(RefundWorkerType { total_burned: r.read_i64()? })
+    } else if tag == 1 {
+        .VestingBalance(VestingBalanceWorkerType { balance: r.read_full_id()? })
+    } else if tag == 2 {
+        .Burn(BurnWorkerType { total_burned: r.read_i64()? })
+    } else {
+        fail std.Malformed { at: r.pos }
+    }
+}
+
+fn snap_r_worker(mut r: bitshares.protocol.Reader) -> WorkerObject fails { std.Malformed } {
+    let o = WorkerObject {}
+    o.id = r.read_full_id()?
+    o.worker_account = r.read_full_id()?
+    o.work_begin_date = r.read_time_point_sec()?
+    o.work_end_date = r.read_time_point_sec()?
+    o.daily_pay = r.read_i64()?
+    o.worker = snap_r_worker_type(mut r)?
+    o.name = r.read_str()?
+    o.url = r.read_str()?
+    o.vote_for = bitshares.protocol.VoteId { content: r.read_u32()? }
+    o.vote_against = bitshares.protocol.VoteId { content: r.read_u32()? }
+    o.total_votes_for = r.read_u64()?
+    o.total_votes_against = r.read_u64()?
+    o
+}
+
+fn snap_r_vesting_policy(mut r: bitshares.protocol.Reader) -> VestingPolicy fails { std.Malformed } {
+    let tag = r.read_u8()?
+    if tag == 0 {
+        .Linear(snap_r_linear_policy(mut r)?)
+    } else if tag == 1 {
+        let p = CddVestingPolicy {}
+        p.vesting_seconds = r.read_u32()?
+        p.coin_seconds_earned_hi = r.read_u64()?
+        p.coin_seconds_earned_lo = r.read_u64()?
+        p.start_claim = r.read_time_point_sec()?
+        p.coin_seconds_earned_last_update = r.read_time_point_sec()?
+        .Cdd(p)
+    } else if tag == 2 {
+        .Instant(InstantVestingPolicy {})
+    } else {
+        fail std.Malformed { at: r.pos }
+    }
+}
+
+fn snap_r_vesting_balance(mut r: bitshares.protocol.Reader) -> VestingBalanceObject fails { std.Malformed } {
+    let o = VestingBalanceObject {}
+    o.id = r.read_full_id()?
+    o.owner = r.read_full_id()?
+    o.balance = r.read_asset()?
+    o.policy = snap_r_vesting_policy(mut r)?
+    o.balance_type = r.read_u8()?
+    o
+}
+
+fn snap_r_balance_object(mut r: bitshares.protocol.Reader) -> BalanceObject fails { std.Malformed } {
+    let o = BalanceObject {}
+    o.id = r.read_full_id()?
+    o.owner = r.read_address()?
+    o.balance = r.read_asset()?
+    if r.read_bool()? { o.vesting_policy = .Some(snap_r_linear_policy(mut r)?) }
+    o.last_claim_date = r.read_time_point_sec()?
+    o
+}
+
+fn snap_r_withdraw_permission(mut r: bitshares.protocol.Reader) -> WithdrawPermissionObject fails { std.Malformed } {
+    let o = WithdrawPermissionObject {}
+    o.id = r.read_full_id()?
+    o.withdraw_from_account = r.read_full_id()?
+    o.authorized_account = r.read_full_id()?
+    o.withdrawal_limit = r.read_asset()?
+    o.withdrawal_period_sec = r.read_u32()?
+    o.period_start_time = r.read_time_point_sec()?
+    o.expiration = r.read_time_point_sec()?
+    o.claimed_this_period = r.read_i64()?
+    o
+}
+
+fn snap_r_htlc(mut r: bitshares.protocol.Reader) -> HtlcObject fails { std.Malformed } {
+    let o = HtlcObject {}
+    o.id = r.read_full_id()?
+    o.transfer.from = r.read_full_id()?
+    o.transfer.to = r.read_full_id()?
+    o.transfer.amount = r.read_i64()?
+    o.transfer.asset_id = r.read_full_id()?
+    o.conditions.preimage_hash = r.read_htlc_hash()?
+    o.conditions.preimage_size = r.read_u16()?
+    o.conditions.expiration = r.read_time_point_sec()?
+    if r.read_bool()? { o.memo = .Some(r.read_memo_data()?) }
+    o
+}
+
+fn snap_r_liquidity_pool(mut r: bitshares.protocol.Reader) -> LiquidityPoolObject fails { std.Malformed } {
+    let o = LiquidityPoolObject {}
+    o.id = r.read_full_id()?
+    o.asset_a = r.read_full_id()?
+    o.asset_b = r.read_full_id()?
+    o.balance_a = r.read_i64()?
+    o.balance_b = r.read_i64()?
+    o.share_asset = r.read_full_id()?
+    o.taker_fee_percent = r.read_u16()?
+    o.withdrawal_fee_percent = r.read_u16()?
+    o.virtual_value_hi = r.read_u64()?
+    o.virtual_value_lo = r.read_u64()?
+    o
+}
+
+fn snap_r_samet_fund(mut r: bitshares.protocol.Reader) -> SametFundObject fails { std.Malformed } {
+    let o = SametFundObject {}
+    o.id = r.read_full_id()?
+    o.owner_account = r.read_full_id()?
+    o.asset_type = r.read_full_id()?
+    o.balance = r.read_i64()?
+    o.fee_rate = r.read_u32()?
+    o.unpaid_amount = r.read_i64()?
+    o
+}
+
+fn snap_r_credit_offer(mut r: bitshares.protocol.Reader) -> CreditOfferObject fails { std.Malformed } {
+    let o = CreditOfferObject {}
+    o.id = r.read_full_id()?
+    o.owner_account = r.read_full_id()?
+    o.asset_type = r.read_full_id()?
+    o.total_balance = r.read_i64()?
+    o.current_balance = r.read_i64()?
+    o.fee_rate = r.read_u32()?
+    o.max_duration_seconds = r.read_u32()?
+    o.min_deal_amount = r.read_i64()?
+    o.enabled = r.read_bool()?
+    o.auto_disable_time = r.read_time_point_sec()?
+    let acc_count = r.read_u32()?
+    let i: u32 = 0
+    while i < acc_count {
+        let aid = r.read_full_id()?
+        let price = r.read_price()?
+        o.acceptable_collateral.push((aid, price))
+        i += 1
+    }
+    let bor_count = r.read_u32()?
+    let j: u32 = 0
+    while j < bor_count {
+        let bid = r.read_full_id()?
+        let amount = r.read_i64()?
+        o.acceptable_borrowers.push((bid, amount))
+        j += 1
+    }
+    o
+}
+
+fn snap_r_credit_deal(mut r: bitshares.protocol.Reader) -> CreditDealObject fails { std.Malformed } {
+    let o = CreditDealObject {}
+    o.id = r.read_full_id()?
+    o.borrower = r.read_full_id()?
+    o.offer_id = r.read_full_id()?
+    o.offer_owner = r.read_full_id()?
+    o.debt_asset = r.read_full_id()?
+    o.debt_amount = r.read_i64()?
+    o.collateral_asset = r.read_full_id()?
+    o.collateral_amount = r.read_i64()?
+    o.fee_rate = r.read_u32()?
+    o.latest_repay_time = r.read_time_point_sec()?
+    o.auto_repay = r.read_u8()?
+    o
+}
+
+fn snap_r_credit_deal_summary(mut r: bitshares.protocol.Reader) -> CreditDealSummaryObject fails { std.Malformed } {
+    let o = CreditDealSummaryObject {}
+    o.id = r.read_full_id()?
+    o.borrower = r.read_full_id()?
+    o.offer_id = r.read_full_id()?
+    o.offer_owner = r.read_full_id()?
+    o.debt_asset = r.read_full_id()?
+    o.total_debt_amount = r.read_i64()?
+    o
+}
+
+fn snap_r_custom_authority(mut r: bitshares.protocol.Reader) -> CustomAuthorityObject fails { std.Malformed } {
+    let o = CustomAuthorityObject {}
+    o.id = r.read_full_id()?
+    o.account = r.read_full_id()?
+    o.enabled = r.read_bool()?
+    o.valid_from = r.read_time_point_sec()?
+    o.valid_to = r.read_time_point_sec()?
+    o.operation_type = r.read_u32()?
+    o.auth = r.read_authority()?
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let member = r.read_u16()?
+        let restriction = r.read_restriction()?
+        o.restrictions.push((member, restriction))
+        i += 1
+    }
+    o.restriction_counter = r.read_u16()?
+    o
+}
+
+fn snap_r_operation_history(mut r: bitshares.protocol.Reader) -> OperationHistoryObject fails { std.Malformed } {
+    let o = OperationHistoryObject {}
+    o.id = r.read_full_id()?
+    o.op = r.read_operation()?
+    o.result = r.read_operation_result()?
+    o.block_num = r.read_u32()?
+    o.trx_in_block = r.read_u16()?
+    o.op_in_trx = r.read_u16()?
+    o.virtual_op = r.read_u32()?
+    o.is_virtual = r.read_bool()?
+    o.block_time = r.read_time_point_sec()?
+    o
+}
+
+fn snap_r_account_history(mut r: bitshares.protocol.Reader) -> AccountHistoryObject fails { std.Malformed } {
+    let o = AccountHistoryObject {}
+    o.id = r.read_full_id()?
+    o.account = r.read_full_id()?
+    o.operation_id = r.read_full_id()?
+    o.sequence = r.read_u64()?
+    o.next = r.read_full_id()?
+    o
+}
+
+fn snap_r_transaction_history(mut r: bitshares.protocol.Reader) -> TransactionHistoryObject fails { std.Malformed } {
+    let o = TransactionHistoryObject {}
+    o.id = r.read_full_id()?
+    o.trx = r.read_signed_transaction()?
+    o.trx_id = r.read_ripemd160()?
+    o
+}
+
+fn snap_r_budget(mut r: bitshares.protocol.Reader) -> BudgetRecordObject fails { std.Malformed } {
+    let o = BudgetRecordObject {}
+    o.id = r.read_full_id()?
+    o.time = r.read_time_point_sec()?
+    let rec = BudgetRecord {}
+    rec.time_since_last_budget = r.read_u64()?
+    rec.from_initial_reserve = r.read_i64()?
+    rec.from_accumulated_fees = r.read_i64()?
+    rec.from_unused_witness_budget = r.read_i64()?
+    rec.requested_witness_budget = r.read_i64()?
+    rec.total_budget = r.read_i64()?
+    rec.witness_budget = r.read_i64()?
+    rec.worker_budget = r.read_i64()?
+    rec.leftover_worker_funds = r.read_i64()?
+    rec.supply_delta = r.read_i64()?
+    rec.max_supply = r.read_i64()?
+    rec.current_supply = r.read_i64()?
+    o.record = rec
+    o
+}
+
+fn snap_r_buyback(mut r: bitshares.protocol.Reader) -> BuybackObject fails { std.Malformed } {
+    BuybackObject { id: r.read_full_id()?, asset_to_buy: r.read_full_id()? }
+}
+
+fn snap_r_blinded_balance(mut r: bitshares.protocol.Reader) -> BlindedBalanceObject fails { std.Malformed } {
+    let o = BlindedBalanceObject {}
+    o.id = r.read_full_id()?
+    o.commitment = r.read_commitment()?
+    o.asset_id = r.read_full_id()?
+    o.owner = r.read_authority()?
+    o
+}
+
+fn snap_r_special_authority(mut r: bitshares.protocol.Reader) -> SpecialAuthorityObject fails { std.Malformed } {
+    SpecialAuthorityObject { id: r.read_full_id()?, account: r.read_full_id()? }
+}
+
+fn snap_r_fba(mut r: bitshares.protocol.Reader) -> FbaAccumulatorObject fails { std.Malformed } {
+    let o = FbaAccumulatorObject {}
+    o.id = r.read_full_id()?
+    o.accumulated_fba_fees = r.read_i64()?
+    o.designated_asset = snap_r_opt_id(mut r)?
+    o
+}
+
+fn snap_r_ticket(mut r: bitshares.protocol.Reader) -> TicketObject fails { std.Malformed } {
+    let o = TicketObject {}
+    o.id = r.read_full_id()?
+    o.account = r.read_full_id()?
+    o.target_type = r.read_u32()?
+    o.amount = r.read_asset()?
+    o.current_type = r.read_u32()?
+    o.status = r.read_u32()?
+    o.value = r.read_i64()?
+    o.next_auto_update_time = r.read_time_point_sec()?
+    o.next_type_downgrade_time = r.read_time_point_sec()?
+    o
+}
+
+fn snap_r_global_property(mut r: bitshares.protocol.Reader) -> GlobalPropertyObject fails { std.Malformed } {
+    let o = GlobalPropertyObject {}
+    o.id = r.read_full_id()?
+    o.parameters = r.read_chain_parameters()?
+    if r.read_bool()? { o.pending_parameters = .Some(r.read_chain_parameters()?) }
+    o.next_available_vote_id = r.read_u32()?
+    o.active_committee_members = snap_r_ids(mut r)?
+    o.active_witnesses = snap_r_ids(mut r)?
+    o
+}
+
+fn snap_r_dynamic_global(mut r: bitshares.protocol.Reader) -> DynamicGlobalPropertyObject fails { std.Malformed } {
+    let o = DynamicGlobalPropertyObject {}
+    o.id = r.read_full_id()?
+    o.head_block_number = r.read_u32()?
+    o.head_block_id = r.read_ripemd160()?
+    o.time = r.read_time_point_sec()?
+    o.current_witness = r.read_full_id()?
+    o.next_maintenance_time = r.read_time_point_sec()?
+    o.last_vote_tally_time = r.read_time_point_sec()?
+    o.last_budget_time = r.read_time_point_sec()?
+    o.witness_budget = r.read_i64()?
+    o.total_pob = r.read_i64()?
+    o.total_inactive = r.read_i64()?
+    o.accounts_registered_this_interval = r.read_u32()?
+    o.recently_missed_count = r.read_u32()?
+    o.current_aslot = r.read_u64()?
+    o.recent_slots_filled_hi = r.read_u64()?
+    o.recent_slots_filled_lo = r.read_u64()?
+    o.dynamic_flags = r.read_u32()?
+    o.last_irreversible_block_num = r.read_u32()?
+    o
+}
+
+fn snap_r_chain_property(mut r: bitshares.protocol.Reader) -> ChainPropertyObject fails { std.Malformed } {
+    let o = ChainPropertyObject {}
+    o.id = r.read_full_id()?
+    o.chain_id = r.read_sha256()?
+    o.immutable_parameters.min_committee_member_count = r.read_u16()?
+    o.immutable_parameters.min_witness_count = r.read_u16()?
+    o.immutable_parameters.num_special_accounts = r.read_u32()?
+    o.immutable_parameters.num_special_assets = r.read_u32()?
+    o
+}
+
+fn snap_r_witness_schedule(mut r: bitshares.protocol.Reader) -> WitnessScheduleObject fails { std.Malformed } {
+    let o = WitnessScheduleObject {}
+    o.id = r.read_full_id()?
+    o.current_shuffled_witnesses = snap_r_ids(mut r)?
+    o
+}
+
+fn snap_r_block_summary(mut r: bitshares.protocol.Reader) -> BlockSummaryObject fails { std.Malformed } {
+    let o = BlockSummaryObject {}
+    o.id = r.read_full_id()?
+    o.block_id = r.read_ripemd160()?
+    o
+}
+
+// --- full database serializer ----------------------------------------------
+
+fn snap_write_state(db: Database) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    // magic "BTSNAP2"
+    w.write_u8(0x42)
+    w.write_u8(0x54)
+    w.write_u8(0x53)
+    w.write_u8(0x4e)
+    w.write_u8(0x41)
+    w.write_u8(0x50)
+    w.write_u8(0x32)
+
+    // singleton properties
+    snap_w_global_property(mut w, db.global_property)
+    snap_w_dynamic_global(mut w, db.dynamic_global_property)
+    snap_w_chain_property(mut w, db.chain_property)
+    snap_w_witness_schedule(mut w, db.witness_schedule)
+    w.write_u32(db.node_properties.skip_flags)
+
+    // protocol/impl id counters
+    let pkeys = db.next_protocol.keys()
+    pkeys.sort_by { a, b => a.cmp(b) }
+    w.write_u32(pkeys.len().to_u32())
+    for k in pkeys {
+        w.write_u8(k)
+        w.write_u64(db.next_protocol.lookup(k) ?? 0)
+    }
+    let ikeys = db.next_impl.keys()
+    ikeys.sort_by { a, b => a.cmp(b) }
+    w.write_u32(ikeys.len().to_u32())
+    for k in ikeys {
+        w.write_u8(k)
+        w.write_u64(db.next_impl.lookup(k) ?? 0)
+    }
+
+    // scalar chain state
+    w.write_u32(db.current_block_num)
+    w.write_time_point_sec(db.current_block_time)
+    w.write_u32(db.undo_db_size)
+    w.write_u32(db.last_irreversible_block_num)
+    w.write_u32(db.virtual_op_count)
+
+    // checkpoints
+    let cpkeys = db.checkpoints.keys()
+    cpkeys.sort_by { a, b => a.cmp(b) }
+    w.write_u32(cpkeys.len().to_u32())
+    for num in cpkeys {
+        w.write_u32(num)
+        w.write_ripemd160(db.checkpoints.lookup(num) ?? bitshares.protocol.Ripemd160 {})
+    }
+
+    // custom storage
+    let cskeys = db.custom_storage.keys()
+    cskeys.sort_by { a, b => a.cmp(b) }
+    w.write_u32(cskeys.len().to_u32())
+    for k in cskeys {
+        w.write_str(k)
+        w.write_str(db.custom_storage.lookup(k) ?? "")
+    }
+
+    // accounts
+    let ids = db.accounts.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_account(mut w, db.accounts.lookup(id) ?? AccountObject {}) }
+
+    // account statistics
+    let ids = db.account_stats.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_stat(mut w, db.account_stats.lookup(id) ?? AccountStatisticsObject {}) }
+
+    // account balance mirrors
+    let ids = db.account_balances.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_account_balance(mut w, db.account_balances.lookup(id) ?? AccountBalanceObject {}) }
+
+    // balances keyed by (owner, asset)
+    let bkeys = db.balances.keys()
+    bkeys.sort_by { a, b => if a.owner.number == b.owner.number { a.asset.number.cmp(b.asset.number) } else { a.owner.number.cmp(b.owner.number) } }
+    w.write_u32(bkeys.len().to_u32())
+    for k in bkeys {
+        w.write_full_id(k.owner)
+        w.write_full_id(k.asset)
+        w.write_i64(db.balances.lookup(k) ?? 0)
+    }
+
+    // assets, dynamic data and bitasset data
+    let ids = db.assets.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_asset(mut w, db.assets.lookup(id) ?? AssetObject {}) }
+
+    let ids = db.asset_dynamic.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_asset_dyn(mut w, db.asset_dynamic.lookup(id) ?? AssetDynamicDataObject {}) }
+
+    let ids = db.asset_bitasset.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_bitasset(mut w, db.asset_bitasset.lookup(id) ?? AssetBitassetDataObject {}) }
+
+    // market objects
+    let ids = db.limit_orders.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_limit_order(mut w, db.limit_orders.lookup(id) ?? LimitOrderObject {}) }
+
+    let ids = db.call_orders.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_call_order(mut w, db.call_orders.lookup(id) ?? CallOrderObject {}) }
+
+    let ids = db.force_settlements.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_force_settlement(mut w, db.force_settlements.lookup(id) ?? ForceSettlementObject {}) }
+
+    let ids = db.collateral_bids.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_collateral_bid(mut w, db.collateral_bids.lookup(id) ?? CollateralBidObject {}) }
+
+    // governance objects
+    let ids = db.witnesses.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_witness(mut w, db.witnesses.lookup(id) ?? WitnessObject {}) }
+
+    let ids = db.committee_members.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_committee(mut w, db.committee_members.lookup(id) ?? CommitteeMemberObject {}) }
+
+    let ids = db.workers.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_worker(mut w, db.workers.lookup(id) ?? WorkerObject {}) }
+
+    let ids = db.proposals.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_proposal(mut w, db.proposals.lookup(id) ?? ProposalObject {}) }
+
+    // vesting / balances / permissions
+    let ids = db.vesting_balances.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_vesting_balance(mut w, db.vesting_balances.lookup(id) ?? VestingBalanceObject {}) }
+
+    let ids = db.balance_objects.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_balance_object(mut w, db.balance_objects.lookup(id) ?? BalanceObject {}) }
+
+    let ids = db.withdraw_permissions.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_withdraw_permission(mut w, db.withdraw_permissions.lookup(id) ?? WithdrawPermissionObject {}) }
+
+    // modern protocol objects
+    let ids = db.htlc_objects.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_htlc(mut w, db.htlc_objects.lookup(id) ?? HtlcObject {}) }
+
+    let ids = db.liquidity_pools.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_liquidity_pool(mut w, db.liquidity_pools.lookup(id) ?? LiquidityPoolObject {}) }
+
+    let ids = db.samet_funds.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_samet_fund(mut w, db.samet_funds.lookup(id) ?? SametFundObject {}) }
+
+    let ids = db.credit_offers.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_credit_offer(mut w, db.credit_offers.lookup(id) ?? CreditOfferObject {}) }
+
+    let ids = db.credit_deals.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_credit_deal(mut w, db.credit_deals.lookup(id) ?? CreditDealObject {}) }
+
+    let ids = db.credit_deal_summaries.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_credit_deal_summary(mut w, db.credit_deal_summaries.lookup(id) ?? CreditDealSummaryObject {}) }
+
+    let ids = db.tickets.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_ticket(mut w, db.tickets.lookup(id) ?? TicketObject {}) }
+
+    let ids = db.custom_authorities.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_custom_authority(mut w, db.custom_authorities.lookup(id) ?? CustomAuthorityObject {}) }
+
+    // history objects
+    let ids = db.operation_history.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_operation_history(mut w, db.operation_history.lookup(id) ?? OperationHistoryObject {}) }
+
+    let ids = db.account_history.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_account_history(mut w, db.account_history.lookup(id) ?? AccountHistoryObject {}) }
+
+    let ids = db.transaction_history.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_transaction_history(mut w, db.transaction_history.lookup(id) ?? TransactionHistoryObject {}) }
+
+    // misc objects
+    let ids = db.budgets.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_budget(mut w, db.budgets.lookup(id) ?? BudgetRecordObject {}) }
+
+    let ids = db.buybacks.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_buyback(mut w, db.buybacks.lookup(id) ?? BuybackObject {}) }
+
+    let ids = db.blinded_balances.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_blinded_balance(mut w, db.blinded_balances.lookup(id) ?? BlindedBalanceObject {}) }
+
+    let ids = db.special_authorities.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_special_authority(mut w, db.special_authorities.lookup(id) ?? SpecialAuthorityObject {}) }
+
+    let ids = db.fba_accumulators.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    w.write_u32(ids.len().to_u32())
+    for id in ids { snap_w_fba(mut w, db.fba_accumulators.lookup(id) ?? FbaAccumulatorObject {}) }
+
+    // block summaries
+    let bsnums = db.block_summaries.keys()
+    bsnums.sort_by { a, b => a.cmp(b) }
+    w.write_u32(bsnums.len().to_u32())
+    for num in bsnums {
+        w.write_u32(num)
+        snap_w_block_summary(mut w, db.block_summaries.lookup(num) ?? BlockSummaryObject {})
+    }
+
+    // block database
+    let bdbytes = db.block_database.save_to_bytes()
+    w.write_bytes(bdbytes.view_of())
+
+    // fork database
+    w.write_u32(db.fork_db.max_size)
+    match db.fork_db.head_id {
+        .Some(id) => { w.write_bool(true); w.write_ripemd160(id) },
+        .None => w.write_bool(false),
+    }
+    let fids = db.fork_db.items.keys()
+    fids.sort_by { a, b => bitshares.protocol.cmp_bytes(a.bytes, b.bytes) }
+    w.write_u32(fids.len().to_u32())
+    for fid in fids {
+        let item = db.fork_db.items.lookup(fid) ?? ForkItem {}
+        w.write_ripemd160(fid)
+        w.write_u32(item.num)
+        w.write_ripemd160(item.id)
+        let payload = bitshares.protocol.pack_signed_block_bytes(item.data)
+        w.write_bytes(payload.view_of())
+        w.write_u64(item.next_block_aslot)
+        w.write_time_point_sec(item.next_block_time)
+        w.write_bool(item.has_scheduled)
+        snap_w_ids(mut w, item.scheduled_witnesses)
+        snap_w_keys(mut w, item.scheduled_keys)
+    }
+
+    w.finish()
+}
+
+pub fn Database.snapshot_json(db: Database) -> str {
+    let bytes = snap_write_state(db.clone())
+    "{\"version\":1,\"state\":\"${snap_hex(bytes.view_of())}\"}"
+}
+
+// --- full database deserializer --------------------------------------------
+
+fn snap_extract_state(json: str) -> Vec<u8> fails { std.Malformed } {
+    let marker = "\"state\":\""
+    let b = std.bytes.of_str(json)
+    let needle = std.bytes.of_str(marker)
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    while i + needle.len() <= b.len() && start is .None {
+        let ok = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if b[i + j] != needle[j] { ok = false; break }
+            j += 1
+        }
+        if ok { start = .Some(i + needle.len()) } else { i += 1 }
+    }
+    let offset = match start { .Some(v) => v, .None => fail std.Malformed { at: 0 } }
+    let collected: Vec<u8> = []
+    let p = offset
+    while p < b.len() && b[p] != '"' { collected.push(b[p]); p += 1 }
+    if p >= b.len() { fail std.Malformed { at: p } }
+    let text = std.text.from_utf8(collected)?
+    snap_unhex(text)?
+}
+
+fn snap_read_state(data: [u8]) -> Database fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let m0 = r.read_u8()?
+    let m1 = r.read_u8()?
+    let m2 = r.read_u8()?
+    let m3 = r.read_u8()?
+    let m4 = r.read_u8()?
+    let m5 = r.read_u8()?
+    let m6 = r.read_u8()?
+    if m0 != 0x42 || m1 != 0x54 || m2 != 0x53 || m3 != 0x4e || m4 != 0x41 || m5 != 0x50 || m6 != 0x32 {
+        fail std.Malformed { at: r.pos }
+    }
+    let db = Database {}
+
+    // singletons
+    db.global_property = snap_r_global_property(mut r)?
+    db.dynamic_global_property = snap_r_dynamic_global(mut r)?
+    db.chain_property = snap_r_chain_property(mut r)?
+    db.witness_schedule = snap_r_witness_schedule(mut r)?
+    db.node_properties.skip_flags = r.read_u32()?
+
+    // id counters
+    let pcount = r.read_u32()?
+    let pi: u32 = 0
+    while pi < pcount {
+        let k = r.read_u8()?
+        let v = r.read_u64()?
+        db.next_protocol.insert(k, v)
+        pi += 1
+    }
+    let icount = r.read_u32()?
+    let ii: u32 = 0
+    while ii < icount {
+        let k = r.read_u8()?
+        let v = r.read_u64()?
+        db.next_impl.insert(k, v)
+        ii += 1
+    }
+
+    // scalars
+    db.current_block_num = r.read_u32()?
+    db.current_block_time = r.read_time_point_sec()?
+    db.undo_db_size = r.read_u32()?
+    db.last_irreversible_block_num = r.read_u32()?
+    db.virtual_op_count = r.read_u32()?
+
+    // checkpoints
+    let cpcount = r.read_u32()?
+    let ci: u32 = 0
+    while ci < cpcount {
+        let num = r.read_u32()?
+        let id = r.read_ripemd160()?
+        db.checkpoints.insert(num, id)
+        ci += 1
+    }
+
+    // custom storage
+    let cscount = r.read_u32()?
+    let csi: u32 = 0
+    while csi < cscount {
+        let k = r.read_str()?
+        let v = r.read_str()?
+        db.custom_storage.insert(k, v)
+        csi += 1
+    }
+
+    // accounts
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let a = snap_r_account(mut r)?
+        let id = a.id
+        db.accounts.insert(id, a)
+        i += 1
+    }
+
+    // account stats
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let s = snap_r_stat(mut r)?
+        let id = s.id
+        db.account_stats.insert(id, s)
+        i += 1
+    }
+
+    // account balances
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let b = snap_r_account_balance(mut r)?
+        let id = b.id
+        db.account_balances.insert(id, b)
+        i += 1
+    }
+
+    // balances
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let owner = r.read_full_id()?
+        let asset = r.read_full_id()?
+        let amount = r.read_i64()?
+        db.balances.insert(BalanceKey { owner: owner, asset: asset }, amount)
+        i += 1
+    }
+
+    // assets
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let a = snap_r_asset(mut r)?
+        let id = a.id
+        db.assets.insert(id, a)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let a = snap_r_asset_dyn(mut r)?
+        let id = a.id
+        db.asset_dynamic.insert(id, a)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let a = snap_r_bitasset(mut r)?
+        let id = a.id
+        db.asset_bitasset.insert(id, a)
+        i += 1
+    }
+
+    // market objects
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_limit_order(mut r)?
+        let id = o.id
+        db.limit_orders.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_call_order(mut r)?
+        let id = o.id
+        db.call_orders.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_force_settlement(mut r)?
+        let id = o.id
+        db.force_settlements.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_collateral_bid(mut r)?
+        let id = o.id
+        db.collateral_bids.insert(id, o)
+        i += 1
+    }
+
+    // governance objects
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_witness(mut r)?
+        let id = o.id
+        db.witnesses.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_committee(mut r)?
+        let id = o.id
+        db.committee_members.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_worker(mut r)?
+        let id = o.id
+        db.workers.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_proposal(mut r)?
+        let id = o.id
+        db.proposals.insert(id, o)
+        i += 1
+    }
+
+    // vesting / balances / permissions
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_vesting_balance(mut r)?
+        let id = o.id
+        db.vesting_balances.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_balance_object(mut r)?
+        let id = o.id
+        db.balance_objects.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_withdraw_permission(mut r)?
+        let id = o.id
+        db.withdraw_permissions.insert(id, o)
+        i += 1
+    }
+
+    // modern objects
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_htlc(mut r)?
+        let id = o.id
+        db.htlc_objects.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_liquidity_pool(mut r)?
+        let id = o.id
+        db.liquidity_pools.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_samet_fund(mut r)?
+        let id = o.id
+        db.samet_funds.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_credit_offer(mut r)?
+        let id = o.id
+        db.credit_offers.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_credit_deal(mut r)?
+        let id = o.id
+        db.credit_deals.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_credit_deal_summary(mut r)?
+        let id = o.id
+        db.credit_deal_summaries.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_ticket(mut r)?
+        let id = o.id
+        db.tickets.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_custom_authority(mut r)?
+        let id = o.id
+        db.custom_authorities.insert(id, o)
+        i += 1
+    }
+
+    // history
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_operation_history(mut r)?
+        let id = o.id
+        db.operation_history.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_account_history(mut r)?
+        let id = o.id
+        db.account_history.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_transaction_history(mut r)?
+        let id = o.id
+        db.transaction_history.insert(id, o)
+        i += 1
+    }
+
+    // misc
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_budget(mut r)?
+        let id = o.id
+        db.budgets.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_buyback(mut r)?
+        let id = o.id
+        db.buybacks.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_blinded_balance(mut r)?
+        let id = o.id
+        db.blinded_balances.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_special_authority(mut r)?
+        let id = o.id
+        db.special_authorities.insert(id, o)
+        i += 1
+    }
+
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let o = snap_r_fba(mut r)?
+        let id = o.id
+        db.fba_accumulators.insert(id, o)
+        i += 1
+    }
+
+    // block summaries
+    let count = r.read_u32()?
+    let i: u32 = 0
+    while i < count {
+        let num = r.read_u32()?
+        let o = snap_r_block_summary(mut r)?
+        db.block_summaries.insert(num, o)
+        i += 1
+    }
+
+    // block database
+    let bdbytes = r.read_bytes()?
+    db.block_database = BlockDatabase.load_from_bytes(bdbytes.view_of())?
+
+    // fork database
+    db.fork_db.max_size = r.read_u32()?
+    if r.read_bool()? { db.fork_db.head_id = .Some(r.read_ripemd160()?) } else { db.fork_db.head_id = .None }
+    let fcount = r.read_u32()?
+    let fi: u32 = 0
+    while fi < fcount {
+        let fkey = r.read_ripemd160()?
+        let item = ForkItem {}
+        item.num = r.read_u32()?
+        item.id = r.read_ripemd160()?
+        let payload = r.read_bytes()?
+        item.data = bitshares.protocol.unpack_signed_block_bytes(payload)?
+        item.next_block_aslot = r.read_u64()?
+        item.next_block_time = r.read_time_point_sec()?
+        item.has_scheduled = r.read_bool()?
+        item.scheduled_witnesses = snap_r_ids(mut r)?
+        item.scheduled_keys = snap_r_keys(mut r)?
+        db.fork_db.items.insert(fkey, item)
+        fi += 1
+    }
+
+    db
+}
+
+pub fn Database.restore_snapshot_json(json: str) -> Database {
+    let bytes = try { snap_extract_state(json)? } catch { std.Malformed { .. } => return Database {} }
+    try { snap_read_state(bytes.view_of())? } catch { std.Malformed { .. } => return Database {} }
+}

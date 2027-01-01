@@ -40,6 +40,57 @@ pub struct BlindReceipt {
     pub conf: bitshares.protocol.StealthConfirmation = bitshares.protocol.StealthConfirmation {}
 }
 
+fn stealth_cipher(conf: bitshares.protocol.StealthConfirmation) -> Option<(bitshares.protocol.AesCipher, [u8; 16])> {
+    let material = std.bytes.Bytes.new()
+    for b in conf.one_time_key.bytes { material.push_byte(b) }
+    let digest = std.crypto.sha512(material.view_of())
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..32u64 { key[i] = digest[i] }
+    for i in 0..16u64 { iv[i] = digest[32 + i] }
+    let cipher = try { bitshares.protocol.AesCipher.new(key)? } catch { _ => return .None }
+    .Some((cipher, iv))
+}
+
+fn encode_stealth_memo_data(data: bitshares.protocol.StealthConfirmationMemoData) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_asset(data.amount)
+    w.write_sha256(data.blinding_factor)
+    w.write_commitment(data.commitment)
+    match data.from {
+        .Some(k) => { w.write_bool(true); w.write_public_key(k) },
+        .None => w.write_bool(false),
+    }
+    w.finish()
+}
+
+pub fn make_stealth_confirmation(otk: bitshares.protocol.PublicKey, to_key: bitshares.protocol.PublicKey, data: bitshares.protocol.StealthConfirmationMemoData) -> bitshares.protocol.StealthConfirmation {
+    let conf = bitshares.protocol.StealthConfirmation {}
+    conf.one_time_key = otk
+    conf.to = .Some(to_key)
+    let plain = encode_stealth_memo_data(data)
+    match stealth_cipher(conf) {
+        .Some(pair) => conf.encrypted_memo = pair.0.cbc_encrypt_pkcs7(pair.1, plain.view_of()),
+        .None => conf.encrypted_memo = [],
+    }
+    conf
+}
+
+pub fn decrypt_stealth_memo_data(conf: bitshares.protocol.StealthConfirmation) -> Option<bitshares.protocol.StealthConfirmationMemoData> {
+    let pair = match stealth_cipher(conf.clone()) { .Some(p) => p, .None => return .None }
+    let plain = try { pair.0.cbc_decrypt_pkcs7(pair.1, conf.encrypted_memo.view_of())? } catch { _ => return .None }
+    let r = bitshares.protocol.Reader.new(plain.view_of())
+    let data = try {
+        let out = bitshares.protocol.StealthConfirmationMemoData {}
+        out.amount = r.read_asset()?
+        out.blinding_factor = r.read_sha256()?
+        out.commitment = r.read_commitment()?
+        out.from = match r.read_bool()? { true => .Some(r.read_public_key()?), false => .None }
+        out
+    } catch { _ => return .None }
+    .Some(data)
+}
+
 pub struct KeyLabel {
     pub label: str = ""
     pub key: bitshares.protocol.PublicKey = bitshares.protocol.PublicKey {}

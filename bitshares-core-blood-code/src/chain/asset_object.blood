@@ -61,6 +61,25 @@ pub fn AssetBitassetDataObject.is_globally_settled(b: AssetBitassetDataObject) -
     !bitshares.protocol.Price.is_null(b.settlement_price)
 }
 
+pub fn AssetBitassetDataObject.is_current_feed_price_capped(b: AssetBitassetDataObject) -> bool {
+    !bitshares.protocol.Price.eq_price(b.median_feed.feed.settlement_price, b.current_feed.feed.settlement_price)
+}
+
+pub fn AssetBitassetDataObject.get_individual_settlement_price(b: AssetBitassetDataObject) -> bitshares.protocol.Price {
+    bitshares.protocol.Price.from_assets(
+        bitshares.protocol.Asset.new(b.individual_settlement_debt, b.asset_id),
+        bitshares.protocol.Asset.new(b.individual_settlement_fund, b.options.short_backing_asset)
+    ) ?? bitshares.protocol.Price {}
+}
+
+pub fn AssetBitassetDataObject.get_margin_call_pays_price(b: AssetBitassetDataObject) -> bitshares.protocol.Price {
+    bitshares.protocol.PriceFeed.max_short_squeeze_price(b.current_feed.feed) ?? bitshares.protocol.Price {}
+}
+
+pub fn AssetBitassetDataObject.get_median_margin_call_order_price(b: AssetBitassetDataObject) -> bitshares.protocol.Price {
+    bitshares.protocol.PriceFeed.margin_call_order_price(b.median_feed.feed, b.options.extensions.margin_call_fee_ratio) ?? bitshares.protocol.Price {}
+}
+
 pub fn AssetBitassetDataObject.is_individually_settled_to_fund(b: AssetBitassetDataObject) -> bool {
     b.individual_settlement_debt != 0 && b.options.get_black_swan_response_method() == 2
 }
@@ -90,6 +109,10 @@ pub fn AssetBitassetDataObject.feed_is_expired(b: AssetBitassetDataObject, curre
     b.feed_expiration_time().sec_since_epoch <= current_time.sec_since_epoch
 }
 
+pub fn AssetBitassetDataObject.feed_is_expired_before_hf_615(b: AssetBitassetDataObject, current_time: bitshares.protocol.TimePointSec) -> bool {
+    b.feed_expiration_time().sec_since_epoch >= current_time.sec_since_epoch
+}
+
 pub fn AssetBitassetDataObject.refresh_cache(mut b: AssetBitassetDataObject) {
     b.current_maintenance_collateralization = bitshares.protocol.PriceFeed.maintenance_collateralization(b.median_feed.feed) ?? bitshares.protocol.Price {}
     let mcr = b.median_feed.feed.maintenance_collateral_ratio
@@ -100,50 +123,88 @@ pub fn AssetBitassetDataObject.refresh_cache(mut b: AssetBitassetDataObject) {
     }
 }
 
-pub fn AssetBitassetDataObject.update_median_feeds(mut b: AssetBitassetDataObject, current_time: bitshares.protocol.TimePointSec, _next_maintenance_time: bitshares.protocol.TimePointSec) {
+pub fn AssetBitassetDataObject.update_median_feeds(mut b: AssetBitassetDataObject, current_time: bitshares.protocol.TimePointSec, next_maintenance_time: bitshares.protocol.TimePointSec) {
+    let after_core_hardfork_1270 = next_maintenance_time.sec_since_epoch > HARDFORK_CORE_1270_TIME
     b.current_feed_publication_time = current_time
     let effective: Vec<PriceFeedWithIcr> = []
-    let oldest = current_time.sec_since_epoch
     for entry in b.feeds {
         let pub_time = entry.1.sec_since_epoch
         if pub_time != 0 && current_time.sec_since_epoch >= pub_time
             && (current_time.sec_since_epoch - pub_time) < b.options.feed_lifetime_sec {
             effective.push(entry.2.clone())
-            if pub_time < oldest { b.current_feed_publication_time = entry.1 }
+            if pub_time < b.current_feed_publication_time.sec_since_epoch { b.current_feed_publication_time = entry.1 }
         }
     }
     if effective.len() < b.options.minimum_feeds.to_u64() {
         b.feed_cer_updated = false
         b.current_feed_publication_time = current_time
         b.median_feed = PriceFeedWithIcr {}
-        b.refresh_cache()
+        if after_core_hardfork_1270 { b.refresh_cache() }
         return
     }
     if effective.len() == 1 {
         if !bitshares.protocol.Price.eq_price(b.median_feed.feed.core_exchange_rate, effective[0].feed.core_exchange_rate) {
             b.feed_cer_updated = true
         }
-        b.median_feed = effective[0]
-        b.refresh_cache()
+        b.median_feed = effective[0].clone()
+        if after_core_hardfork_1270 {
+            match b.options.extensions.maintenance_collateral_ratio {
+                .Some(r) => b.median_feed.feed.maintenance_collateral_ratio = r,
+                .None => (),
+            }
+            match b.options.extensions.maximum_short_squeeze_ratio {
+                .Some(r) => b.median_feed.feed.maximum_short_squeeze_ratio = r,
+                .None => (),
+            }
+            match b.options.extensions.initial_collateral_ratio {
+                .Some(r) => b.median_feed.initial_collateral_ratio = r,
+                .None => (),
+            }
+            b.refresh_cache()
+        }
         return
     }
-    // Sort copies by settlement price and pick the median.
+    // Compute medians of settlement price / CER and each risk parameter.
     let feeds = effective.clone()
-    feeds.sort_by { a, c => bitshares.protocol.Price.cmp_price(a.feed.settlement_price, c.feed.settlement_price) }
-    let mid = feeds.len() / 2
-    let chosen = feeds[mid]
-    if !bitshares.protocol.Price.eq_price(b.median_feed.feed.core_exchange_rate, chosen.feed.core_exchange_rate) {
+    feeds.sort_by { x, y => bitshares.protocol.Price.cmp_price(x.feed.settlement_price, y.feed.settlement_price) }
+    let median_settlement = feeds[feeds.len() / 2].feed.settlement_price
+    let feeds_cer = effective.clone()
+    feeds_cer.sort_by { x, y => bitshares.protocol.Price.cmp_price(x.feed.core_exchange_rate, y.feed.core_exchange_rate) }
+    let median_cer = feeds_cer[feeds_cer.len() / 2].feed.core_exchange_rate
+    let feeds_mcr = effective.clone()
+    feeds_mcr.sort_by { x, y => x.feed.maintenance_collateral_ratio.cmp(y.feed.maintenance_collateral_ratio) }
+    let median_mcr = feeds_mcr[feeds_mcr.len() / 2].feed.maintenance_collateral_ratio
+    let feeds_mssr = effective.clone()
+    feeds_mssr.sort_by { x, y => x.feed.maximum_short_squeeze_ratio.cmp(y.feed.maximum_short_squeeze_ratio) }
+    let median_mssr = feeds_mssr[feeds_mssr.len() / 2].feed.maximum_short_squeeze_ratio
+    let feeds_icr = effective.clone()
+    feeds_icr.sort_by { x, y => x.initial_collateral_ratio.cmp(y.initial_collateral_ratio) }
+    let median_icr = feeds_icr[feeds_icr.len() / 2].initial_collateral_ratio
+    let mut_tmp = effective[0].clone()
+    mut_tmp.feed.settlement_price = median_settlement
+    mut_tmp.feed.core_exchange_rate = median_cer
+    mut_tmp.feed.maintenance_collateral_ratio = median_mcr
+    mut_tmp.feed.maximum_short_squeeze_ratio = median_mssr
+    mut_tmp.initial_collateral_ratio = median_icr
+    if after_core_hardfork_1270 {
+        match b.options.extensions.maintenance_collateral_ratio {
+            .Some(r) => mut_tmp.feed.maintenance_collateral_ratio = r,
+            .None => (),
+        }
+        match b.options.extensions.maximum_short_squeeze_ratio {
+            .Some(r) => mut_tmp.feed.maximum_short_squeeze_ratio = r,
+            .None => (),
+        }
+        match b.options.extensions.initial_collateral_ratio {
+            .Some(r) => mut_tmp.initial_collateral_ratio = r,
+            .None => (),
+        }
+    }
+    if !bitshares.protocol.Price.eq_price(b.median_feed.feed.core_exchange_rate, mut_tmp.feed.core_exchange_rate) {
         b.feed_cer_updated = true
     }
-    let median_settlement = chosen.feed.settlement_price
-    let feeds2 = effective.clone()
-    feeds2.sort_by { a, c => bitshares.protocol.Price.cmp_price(a.feed.core_exchange_rate, c.feed.core_exchange_rate) }
-    let median_cer = feeds2[feeds2.len() / 2].feed.core_exchange_rate
-    let mut_feed = chosen.feed
-    mut_feed.settlement_price = median_settlement
-    mut_feed.core_exchange_rate = median_cer
-    b.median_feed = PriceFeedWithIcr { feed: mut_feed, initial_collateral_ratio: chosen.initial_collateral_ratio }
-    b.refresh_cache()
+    b.median_feed = mut_tmp
+    if after_core_hardfork_1270 { b.refresh_cache() }
 }
 
 pub struct AssetObject {

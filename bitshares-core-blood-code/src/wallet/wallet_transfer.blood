@@ -11,12 +11,7 @@ pub fn WalletApi.transfer(mut api: WalletApi, from: str, to: str, amount: str, a
     op.to = to_account.id
     op.amount = amount_asset
     if memo.len() > 0 {
-        let md = bitshares.protocol.MemoData {}
-        md.from = from_account.options.memo_key
-        md.to = to_account.options.memo_key
-        md.nonce = 0
-        md.message = std.bytes.of_str(memo)
-        op.memo = .Some(md)
+        op.memo = .Some(api.sign_memo(from, to, memo))
     }
     let tx = bitshares.protocol.Transaction {}
     tx.operations.push(.Transfer(op))
@@ -76,11 +71,7 @@ pub fn WalletApi.htlc_create(mut api: WalletApi, source: str, destination: str, 
     for i in 0..32 { algo.hash[i] = digest[i] }
     op.preimage_hash = .Sha256(algo)
     if memo.len() > 0 {
-        let md = bitshares.protocol.MemoData {}
-        md.from = from_account.options.memo_key
-        md.to = to_account.options.memo_key
-        md.message = std.bytes.of_str(memo)
-        op.memo = .Some(md)
+        op.memo = .Some(api.sign_memo(source, destination, memo))
     }
     let tx = bitshares.protocol.Transaction {}
     tx.operations.push(.HtlcCreate(op))

@@ -1,0 +1,505 @@
+// P0.2 evaluator audit tests: withdraw permissions, custom authorities /
+// restriction predicates, vesting balances, asset settle individual pool,
+// collateral bids and same-T fund accounting.
+namespace tests.p0_2
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+fn add_account(mut db: bitshares.chain.Database, id: u64, name: str) -> bitshares.protocol.ObjectId {
+    let acct_id = bitshares.protocol.account_id(id)
+    let obj = bitshares.chain.AccountObject { id: acct_id, name: name.clone() }
+    db.accounts.insert(acct_id, obj)
+    acct_id
+}
+
+fn add_core(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, amount: i64) -> () fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))?
+}
+
+fn add_uia_balance(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, asset: bitshares.protocol.ObjectId, amount: i64) -> () fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, asset))?
+}
+
+fn make_mia_for_settle(
+    mut db: bitshares.chain.Database,
+    now: u32,
+    bsrm: u8
+) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) fails { bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    let mia_id = bitshares.protocol.asset_id(1)
+    let core_id = bitshares.protocol.asset_id(0)
+    let dyn_id = oid((2u64 << 56) | (3u64 << 48) | 200)
+    let dyn = bitshares.chain.AssetDynamicDataObject {}
+    dyn.id = dyn_id
+    dyn.current_supply = 1000
+    db.asset_dynamic.insert(dyn_id, dyn.clone())
+    let asset = bitshares.chain.AssetObject {}
+    asset.id = mia_id
+    asset.symbol = "MIA"
+    asset.precision = 5
+    asset.issuer = bitshares.protocol.account_id(0)
+    asset.dynamic_asset_data_id = dyn_id
+    asset.options.max_supply = 1_000_000_000
+    asset.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core_id),
+        quote: bitshares.protocol.Asset.new(1, mia_id),
+    }
+    let bad_id = oid((2u64 << 56) | (4u64 << 48) | 200)
+    asset.bitasset_data_id = .Some(bad_id)
+    db.assets.insert(mia_id, asset.clone())
+    let bad = bitshares.chain.AssetBitassetDataObject {}
+    bad.id = bad_id
+    bad.asset_id = mia_id
+    bad.options.short_backing_asset = core_id
+    bad.options.force_settlement_delay_sec = 0
+    bad.options.maximum_force_settlement_volume = 10000
+    bad.options.extensions.black_swan_response_method = .Some(bsrm)
+    let feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1500,
+    }
+    bad.median_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1750 }
+    bad.current_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1750 }
+    bad.current_maintenance_collateralization = bitshares.protocol.PriceFeed.maintenance_collateralization(feed)?
+    bad.current_initial_collateralization = bad.current_maintenance_collateralization
+    db.asset_bitasset.insert(bad_id, bad)
+    (mia_id, bad_id)
+}
+
+fn add_call_order(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    borrower: bitshares.protocol.ObjectId,
+    mia_id: bitshares.protocol.ObjectId,
+    collateral: i64,
+    debt: i64
+) -> () fails { bitshares.protocol.AssertionFailed } {
+    let call = bitshares.chain.CallOrderObject {}
+    call.id = oid(idnum)
+    call.borrower = borrower
+    call.collateral = collateral
+    call.debt = debt
+    call.call_price = bitshares.protocol.Price.from_assets(
+        bitshares.protocol.Asset.new(collateral, bitshares.protocol.asset_id(0)),
+        bitshares.protocol.Asset.new(debt, mia_id)
+    )?
+    db.call_orders.insert(call.id, call)
+}
+
+test "withdraw permission claim period rollover and limits" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let from = bitshares.protocol.account_id(0)
+    let to = bitshares.protocol.account_id(1)
+    add_core(mut db, from, 1_000_000)?
+    let create = bitshares.protocol.WithdrawPermissionCreateOperation {}
+    create.withdraw_from_account = from
+    create.authorized_account = to
+    create.withdrawal_limit = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    create.withdrawal_period_sec = 100
+    create.periods_until_expiration = 10
+    create.period_start_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1050 }
+    let cres = db.apply_operation(.WithdrawPermissionCreate(create))?
+    let pid = match cres { .ObjectId(id) => id, _ => oid(0) }
+    assert pid.is_null() == false
+    // Before period start claim must fail.
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1040 }
+    let claim0 = bitshares.protocol.WithdrawPermissionClaimOperation {}
+    claim0.withdraw_permission = pid
+    claim0.withdraw_from_account = from
+    claim0.withdraw_to_account = to
+    claim0.amount_to_withdraw = bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0))
+    assert !try { let _ = db.apply_operation(.WithdrawPermissionClaim(claim0))?; true } catch { _ => false }
+    // Claim 600 at period start.
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1050 }
+    let claim1 = bitshares.protocol.WithdrawPermissionClaimOperation {}
+    claim1.withdraw_permission = pid
+    claim1.withdraw_from_account = from
+    claim1.withdraw_to_account = to
+    claim1.amount_to_withdraw = bitshares.protocol.Asset.new(600, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.WithdrawPermissionClaim(claim1))?
+    assert db.get_balance(to, bitshares.protocol.asset_id(0)).amount == 600
+    // Exceeding remaining 400 fails.
+    let claim2 = bitshares.protocol.WithdrawPermissionClaimOperation {}
+    claim2.withdraw_permission = pid
+    claim2.withdraw_from_account = from
+    claim2.withdraw_to_account = to
+    claim2.amount_to_withdraw = bitshares.protocol.Asset.new(500, bitshares.protocol.asset_id(0))
+    assert !try { let _ = db.apply_operation(.WithdrawPermissionClaim(claim2))?; true } catch { _ => false }
+    // New period at 1150 resets claimed amount; claim 800 then 200 okay.
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1150 }
+    let claim3 = bitshares.protocol.WithdrawPermissionClaimOperation {}
+    claim3.withdraw_permission = pid
+    claim3.withdraw_from_account = from
+    claim3.withdraw_to_account = to
+    claim3.amount_to_withdraw = bitshares.protocol.Asset.new(800, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.WithdrawPermissionClaim(claim3))?
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1180 }
+    let claim4 = bitshares.protocol.WithdrawPermissionClaimOperation {}
+    claim4.withdraw_permission = pid
+    claim4.withdraw_from_account = from
+    claim4.withdraw_to_account = to
+    claim4.amount_to_withdraw = bitshares.protocol.Asset.new(200, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.WithdrawPermissionClaim(claim4))?
+    let perm = db.withdraw_permissions.lookup(pid) ?? bitshares.chain.WithdrawPermissionObject {}
+    assert perm.claimed_this_period == 1000
+    assert perm.period_start_time.sec_since_epoch == 1150
+    // Wrong to-account fails.
+    let claim5 = bitshares.protocol.WithdrawPermissionClaimOperation {}
+    claim5.withdraw_permission = pid
+    claim5.withdraw_from_account = from
+    claim5.withdraw_to_account = from
+    claim5.amount_to_withdraw = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    assert !try { let _ = db.apply_operation(.WithdrawPermissionClaim(claim5))?; true } catch { _ => false }
+    // Expired at 2050 fails.
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 2050 }
+    let claim6 = bitshares.protocol.WithdrawPermissionClaimOperation {}
+    claim6.withdraw_permission = pid
+    claim6.withdraw_from_account = from
+    claim6.withdraw_to_account = to
+    claim6.amount_to_withdraw = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    assert !try { let _ = db.apply_operation(.WithdrawPermissionClaim(claim6))?; true } catch { _ => false }
+}
+
+test "restriction predicate type validation and evaluation parity" {
+    let to_idx: u32 = 2
+    // Valid transfer to restriction passes.
+    let ok_rs: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: to_idx, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AccountIdArg(bitshares.protocol.account_id(12)) }
+    ]
+    bitshares.protocol.validate_restrictions(ok_rs.clone(), 0)?
+    let tr = bitshares.protocol.TransferOperation { to: bitshares.protocol.account_id(12) }
+    assert bitshares.protocol.evaluate_restrictions(.Transfer(tr.clone()), ok_rs.clone()).success
+    // Invalid member index fails validation.
+    let bad_idx: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 6, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AccountIdArg(bitshares.protocol.account_id(12)) }
+    ]
+    assert !try { bitshares.protocol.validate_restrictions(bad_idx, 0)?; true } catch { _ => false }
+    // Account field compared to asset ID must fail validation.
+    let bad_type: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: to_idx, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AssetIdArg(bitshares.protocol.asset_id(12)) }
+    ]
+    assert !try { bitshares.protocol.validate_restrictions(bad_type, 0)?; true } catch { _ => false }
+    // Unsupported operation fails validation.
+    assert !try { bitshares.protocol.validate_restrictions([], 4)?; true } catch { _ => false }
+    // Fee attr: fee.asset_id == 0.
+    let fee_inner: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 1, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AssetIdArg(bitshares.protocol.asset_id(0)) }
+    ]
+    let fee_rule: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 0, restriction_type: bitshares.protocol.FUNC_ATTR, argument: .RestrictionList(fee_inner) }
+    ]
+    bitshares.protocol.validate_restrictions(fee_rule.clone(), 0)?
+    assert bitshares.protocol.restriction_count_all(fee_rule) == 2
+    assert bitshares.protocol.evaluate_restrictions(.Transfer(tr.clone()), fee_rule).success
+    // Logical OR has at least two branches and count includes branches.
+    let b1: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: to_idx, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AccountIdArg(bitshares.protocol.account_id(15)) }
+    ]
+    let b2: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: to_idx, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AccountIdArg(bitshares.protocol.account_id(12)) }
+    ]
+    let or_rule: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 999, restriction_type: bitshares.protocol.FUNC_LOGICAL_OR, argument: .RestrictionListList([b1.clone(), b2.clone()]) }
+    ]
+    bitshares.protocol.validate_restrictions(or_rule.clone(), 0)?
+    assert bitshares.protocol.restriction_count_all(or_rule.clone()) == 3
+    assert bitshares.protocol.evaluate_restrictions(.Transfer(tr.clone()), or_rule).success
+    let tr1 = bitshares.protocol.TransferOperation { to: bitshares.protocol.account_id(1) }
+    assert !bitshares.protocol.evaluate_restrictions(.Transfer(tr1), [
+        bitshares.protocol.Restriction { member_index: 999, restriction_type: bitshares.protocol.FUNC_LOGICAL_OR, argument: .RestrictionListList([b1, b2]) }
+    ]).success
+    // Container IN / NOT_IN / HAS_ALL / HAS_NONE.
+    let producers = bitshares.protocol.AssetUpdateFeedProducersOperation {}
+    producers.new_feed_producers = [bitshares.protocol.account_id(5), bitshares.protocol.account_id(6)]
+    let set5: Vec<bitshares.protocol.ObjectId> = [
+        bitshares.protocol.account_id(5), bitshares.protocol.account_id(6), bitshares.protocol.account_id(7)
+    ]
+    let in_rule: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 3, restriction_type: bitshares.protocol.FUNC_IN, argument: .AccountIdSet(set5.clone()) }
+    ]
+    bitshares.protocol.validate_restrictions(in_rule.clone(), 13)?
+    assert bitshares.protocol.evaluate_restrictions(.AssetUpdateFeedProducers(producers.clone()), in_rule).success
+    let not_in_rule: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 3, restriction_type: bitshares.protocol.FUNC_NOT_IN, argument: .AccountIdSet(set5.clone()) }
+    ]
+    assert !bitshares.protocol.evaluate_restrictions(.AssetUpdateFeedProducers(producers.clone()), not_in_rule.clone()).success
+    let empty_producers = bitshares.protocol.AssetUpdateFeedProducersOperation {}
+    assert bitshares.protocol.evaluate_restrictions(.AssetUpdateFeedProducers(empty_producers), not_in_rule).success
+    // Account update extensions attribute: owner_special_authority == void.
+    let au_rule: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 5, restriction_type: bitshares.protocol.FUNC_ATTR, argument: .RestrictionList([
+            bitshares.protocol.Restriction { member_index: 1, restriction_type: bitshares.protocol.FUNC_EQ, argument: .VoidArg }
+        ]) }
+    ]
+    bitshares.protocol.validate_restrictions(au_rule.clone(), 6)?
+    let au = bitshares.protocol.AccountUpdateOperation {}
+    assert bitshares.protocol.evaluate_restrictions(.AccountUpdate(au), au_rule).success
+    // Variant assertion on vesting policy: CDD tag 1, vesting_seconds == 800000.
+    let v_rule: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 4, restriction_type: bitshares.protocol.FUNC_VARIANT_ASSERT,
+            argument: .VariantAssert { tag: 1, restrictions: [
+                bitshares.protocol.Restriction { member_index: 1, restriction_type: bitshares.protocol.FUNC_EQ, argument: .IntArg(800000) }
+            ] } }
+    ]
+    bitshares.protocol.validate_restrictions(v_rule.clone(), 32)?
+    let vc = bitshares.protocol.VestingBalanceCreateOperation {}
+    vc.policy = .Cdd(bitshares.protocol.CddVestingPolicyInitializer { vesting_seconds: 800000 })
+    assert bitshares.protocol.evaluate_restrictions(.VestingBalanceCreate(vc), v_rule).success
+    // Optional authority field EQ Void valid; EQ account invalid.
+    let opt_void: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 2, restriction_type: bitshares.protocol.FUNC_EQ, argument: .VoidArg }
+    ]
+    bitshares.protocol.validate_restrictions(opt_void, 6)?
+    let opt_bad: Vec<bitshares.protocol.Restriction> = [
+        bitshares.protocol.Restriction { member_index: 2, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AccountIdArg(bitshares.protocol.account_id(1)) }
+    ]
+    assert !try { bitshares.protocol.validate_restrictions(opt_bad, 6)?; true } catch { _ => false }
+}
+
+test "vesting policies lazy vesting and cashback accounting" {
+    // Linear vesting with cliff and partial withdrawals.
+    let p = bitshares.chain.LinearVestingPolicy {
+        begin_timestamp: bitshares.protocol.TimePointSec { sec_since_epoch: 100 },
+        vesting_cliff_seconds: 100,
+        vesting_duration_seconds: 1000,
+        begin_balance: 1000,
+    }
+    let ctx = bitshares.chain.VestingPolicyContext {
+        balance: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0)),
+        now: bitshares.protocol.TimePointSec { sec_since_epoch: 150 },
+        amount: bitshares.protocol.Asset {},
+    }
+    assert p.get_allowed_withdraw(ctx).amount == 0
+    let ctx2 = bitshares.chain.VestingPolicyContext {
+        balance: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0)),
+        now: bitshares.protocol.TimePointSec { sec_since_epoch: 600 },
+        amount: bitshares.protocol.Asset.new(200, bitshares.protocol.asset_id(0)),
+    }
+    assert p.get_allowed_withdraw(ctx2).amount == 500
+    assert p.is_withdraw_allowed(ctx2)
+    let ctx3 = bitshares.chain.VestingPolicyContext {
+        balance: bitshares.protocol.Asset.new(800, bitshares.protocol.asset_id(0)),
+        now: bitshares.protocol.TimePointSec { sec_since_epoch: 600 },
+        amount: bitshares.protocol.Asset {},
+    }
+    assert p.get_allowed_withdraw(ctx3).amount == 300
+    // CDD policy: start_claim gate + coin-seconds accrual.
+    let cdd = bitshares.chain.CddVestingPolicy {
+        vesting_seconds: 100,
+        coin_seconds_earned_hi: 0,
+        coin_seconds_earned_lo: 0,
+        start_claim: bitshares.protocol.TimePointSec { sec_since_epoch: 1000 },
+        coin_seconds_earned_last_update: bitshares.protocol.TimePointSec { sec_since_epoch: 1000 },
+    }
+    let cctx = bitshares.chain.VestingPolicyContext {
+        balance: bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0)),
+        now: bitshares.protocol.TimePointSec { sec_since_epoch: 1000 },
+        amount: bitshares.protocol.Asset {},
+    }
+    assert cdd.get_allowed_withdraw(cctx).amount == 0
+    let cctx2 = bitshares.chain.VestingPolicyContext {
+        balance: bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0)),
+        now: bitshares.protocol.TimePointSec { sec_since_epoch: 1050 },
+        amount: bitshares.protocol.Asset {},
+    }
+    assert cdd.get_allowed_withdraw(cctx2).amount == 50
+    // asset mismatch is not withdrawable.
+    let cctx_bad = bitshares.chain.VestingPolicyContext {
+        balance: bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0)),
+        now: bitshares.protocol.TimePointSec { sec_since_epoch: 1050 },
+        amount: bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(1)),
+    }
+    assert !cdd.is_withdraw_allowed(cctx_bad)
+    // Instant policy allows full balance.
+    let inst = bitshares.chain.InstantVestingPolicy {}
+    assert inst.get_allowed_withdraw(cctx).amount == 100
+    // Lazy vesting vested immediately is withdrawable right away.
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }
+    let owner = bitshares.protocol.account_id(1)
+    let vested = db.deposit_lazy_vesting(.None, 500, 3600, bitshares.chain.VESTING_CASHBACK, owner, false)
+    assert vested is .Some(_)
+    match vested {
+        .Some(id) => {
+            let vbo = db.vesting_balances.lookup(id) ?? bitshares.chain.VestingBalanceObject {}
+            assert vbo.get_allowed_withdraw(bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }).amount == 500
+        },
+        .None => assert false,
+    }
+    // Lazy vesting requiring vesting accrues over time and caps at balance.
+    let locked = db.deposit_lazy_vesting(.None, 300, 100, bitshares.chain.VESTING_CASHBACK, owner, true)
+    match locked {
+        .Some(id) => {
+            let vbo = db.vesting_balances.lookup(id) ?? bitshares.chain.VestingBalanceObject {}
+            assert vbo.get_allowed_withdraw(bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }).amount == 0
+            assert vbo.get_allowed_withdraw(bitshares.protocol.TimePointSec { sec_since_epoch: 2050 }).amount == 150
+            assert vbo.get_allowed_withdraw(bitshares.protocol.TimePointSec { sec_since_epoch: 3000 }).amount == 300
+        },
+        .None => assert false,
+    }
+    // Reserved account cashback burns supply instead of creating a vesting balance.
+    let db2 = bitshares.chain.Database.new()
+    let reserve = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT)
+    let acct = db2.accounts.lookup(reserve) ?? bitshares.chain.AccountObject {}
+    let dyn_before = db2.get_core_dynamic_data().current_supply
+    db2.deposit_cashback(acct, 100, true)
+    assert db2.get_core_dynamic_data().current_supply == dyn_before - 100
+    assert db2.vesting_balances.len() == 0
+    // Normal account cashback creates a CDD VBO and links it to the account.
+    let normal_id = add_account(mut db2, 7, "normal.cashback")
+    let normal = db2.accounts.lookup(normal_id) ?? bitshares.chain.AccountObject {}
+    let stats = bitshares.chain.AccountStatisticsObject { id: oid(900), owner: normal_id }
+    let stats_id = stats.id
+    db2.account_stats.insert(stats_id, stats)
+    normal.statistics = stats_id
+    db2.accounts.insert(normal_id, normal.clone())
+    db2.deposit_cashback(normal, 250, true)
+    assert db2.vesting_balances.len() == 1
+    let updated = db2.accounts.lookup(normal_id) ?? bitshares.chain.AccountObject {}
+    assert updated.cashback_vb is .Some(_)
+    let st = db2.account_stats.lookup(oid(900)) ?? bitshares.chain.AccountStatisticsObject {}
+    assert st.has_cashback_vb
+}
+
+test "asset settle individual settlement pool updates pool supply and balance" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = make_mia_for_settle(mut db, 1_700_000_000, bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND)?
+    add_call_order(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    assert db.check_for_blackswan(mia_id)?
+    let holder = add_account(mut db, 2, "mia.holder")
+    add_uia_balance(mut db, holder, mia_id, 200)?
+    let settle = bitshares.protocol.AssetSettleOperation {}
+    settle.account = holder
+    settle.amount = bitshares.protocol.Asset.new(200, mia_id)
+    let _ = db.apply_operation(.AssetSettle(settle))?
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    // 200 MIA out of 1000 debt / 1400 collateral: pays round_up(200 * 1400/1000) = 280 CORE for 200 MIA.
+    assert bad.individual_settlement_debt == 800
+    assert bad.individual_settlement_fund == 1120
+    assert db.require_dynamic(mia_id)?.current_supply == 800
+    assert db.get_balance(holder, mia_id).amount == 0
+    assert db.get_balance(holder, bitshares.protocol.asset_id(0)).amount == 280
+    assert db.force_settlements.len() == 0
+    // Drain the remaining pool exactly: 800 MIA receives the remaining 1120 CORE.
+    add_uia_balance(mut db, holder, mia_id, 800)?
+    let drain = bitshares.protocol.AssetSettleOperation {}
+    drain.account = holder
+    drain.amount = bitshares.protocol.Asset.new(800, mia_id)
+    let _ = db.apply_operation(.AssetSettle(drain))?
+    let bad2 = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad2.individual_settlement_debt == 0
+    assert bad2.individual_settlement_fund == 0
+    assert db.require_dynamic(mia_id)?.current_supply == 0
+    assert db.get_balance(holder, mia_id).amount == 0
+    assert db.get_balance(holder, bitshares.protocol.asset_id(0)).amount == 1400
+    assert db.force_settlements.len() == 0
+}
+
+test "bid collateral update cancel and process bids revival" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = make_mia_for_settle(mut db, 1_700_000_000, bitshares.protocol.BSRM_GLOBAL_SETTLEMENT)?
+    add_call_order(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    assert db.check_for_blackswan(mia_id)?
+    let bidder = add_account(mut db, 3, "bidder")
+    add_core(mut db, bidder, 5000)?
+    let bid1 = bitshares.protocol.BidCollateralOperation {}
+    bid1.bidder = bidder
+    bid1.debt_covered = bitshares.protocol.Asset.new(1000, mia_id)
+    bid1.additional_collateral = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.BidCollateral(bid1))?
+    assert db.collateral_bids.len() == 1
+    assert db.get_balance(bidder, bitshares.protocol.asset_id(0)).amount == 4000
+    // Replace bid with lower collateral: old collateral is refunded then new collateral charged.
+    let bid2 = bitshares.protocol.BidCollateralOperation {}
+    bid2.bidder = bidder
+    bid2.debt_covered = bitshares.protocol.Asset.new(500, mia_id)
+    bid2.additional_collateral = bitshares.protocol.Asset.new(200, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.BidCollateral(bid2))?
+    assert db.collateral_bids.len() == 1
+    assert db.get_balance(bidder, bitshares.protocol.asset_id(0)).amount == 4800
+    // Update with debt_covered = 0 cancels and refunds.
+    let cancel = bitshares.protocol.BidCollateralOperation {}
+    cancel.bidder = bidder
+    cancel.debt_covered = bitshares.protocol.Asset.new(0, mia_id)
+    cancel.additional_collateral = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.BidCollateral(cancel.clone()))?
+    assert db.collateral_bids.len() == 0
+    assert db.get_balance(bidder, bitshares.protocol.asset_id(0)).amount == 5000
+    // Cancel with no existing bid and debt_covered zero fails.
+    assert !try { let _ = db.apply_operation(.BidCollateral(cancel))?; true } catch { _ => false }
+    // Recreate full-cover bid and process bids -> revive into call order.
+    let bid3 = bitshares.protocol.BidCollateralOperation {}
+    bid3.bidder = bidder
+    bid3.debt_covered = bitshares.protocol.Asset.new(1000, mia_id)
+    bid3.additional_collateral = bitshares.protocol.Asset.new(700, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.BidCollateral(bid3))?
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    db.process_bids(bad)?
+    let bad2 = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert !bad2.is_globally_settled()
+    assert bad2.settlement_fund == 0
+    assert db.collateral_bids.len() == 0
+    assert db.call_orders.len() == 1
+    let cid = db.call_orders.keys()[0]
+    let call = db.call_orders.lookup(cid) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 1000
+    // Bid offered 800 collateral, settlement fund 934 added -> 1734 collateral.
+    assert call.collateral == 1634
+    assert call.borrower == bidder
+}
+
+test "custom authority create rejects invalid restrictions and update wraps counter" {
+    let db = bitshares.chain.Database.new()
+    let now_sec = bitshares.chain.HARDFORK_BSIP_40_TIME + 100
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now_sec }
+    db.global_property.parameters.extensions.custom_authority_options = .Some(bitshares.protocol.CustomAuthorityOptionsType {})
+    let acct = add_account(mut db, 6, "cust.auth")
+    let auth = bitshares.protocol.Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(bitshares.protocol.PublicKey { bytes: [2; 33] }, 1)
+    let ca = bitshares.protocol.CustomAuthorityCreateOperation {}
+    ca.account = acct
+    ca.enabled = true
+    ca.valid_from = bitshares.protocol.TimePointSec { sec_since_epoch: 0 }
+    ca.valid_to = bitshares.protocol.TimePointSec { sec_since_epoch: now_sec + 1000 }
+    ca.operation_type = 0
+    ca.auth = auth.clone()
+    ca.restrictions = [bitshares.protocol.Restriction { member_index: 2, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AccountIdArg(bitshares.protocol.account_id(12)) }]
+    let cres = db.apply_operation(.CustomAuthorityCreate(ca.clone()))?
+    let cid = match cres { .ObjectId(id) => id, _ => oid(0) }
+    assert cid.is_null() == false
+    // Invalid operation type (unsupported fill_order) fails.
+    let bad_op = ca.clone()
+    bad_op.operation_type = 4
+    assert !try { let _ = db.apply_operation(.CustomAuthorityCreate(bad_op))?; true } catch { _ => false }
+    // Invalid restriction type fails.
+    let bad_rule = ca.clone()
+    bad_rule.restrictions = [bitshares.protocol.Restriction { member_index: 2, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AssetIdArg(bitshares.protocol.asset_id(1)) }]
+    assert !try { let _ = db.apply_operation(.CustomAuthorityCreate(bad_rule))?; true } catch { _ => false }
+    // Update adding invalid restriction fails.
+    let upd_bad = bitshares.protocol.CustomAuthorityUpdateOperation {}
+    upd_bad.account = acct
+    upd_bad.authority_to_update = cid
+    upd_bad.restrictions_to_add = [bitshares.protocol.Restriction { member_index: 2, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AssetIdArg(bitshares.protocol.asset_id(1)) }]
+    assert !try { let _ = db.apply_operation(.CustomAuthorityUpdate(upd_bad))?; true } catch { _ => false }
+    // Valid update adds restriction with next counter id.
+    let upd = bitshares.protocol.CustomAuthorityUpdateOperation {}
+    upd.account = acct
+    upd.authority_to_update = cid
+    upd.restrictions_to_add = [bitshares.protocol.Restriction { member_index: 1, restriction_type: bitshares.protocol.FUNC_EQ, argument: .AccountIdArg(bitshares.protocol.account_id(1)) }]
+    let _ = db.apply_operation(.CustomAuthorityUpdate(upd))?
+    let stored = db.custom_authorities.lookup(cid) ?? bitshares.chain.CustomAuthorityObject {}
+    assert stored.restrictions.len() == 2
+    assert stored.restriction_counter == 2
+    assert stored.restrictions[1].0 == 1
+}

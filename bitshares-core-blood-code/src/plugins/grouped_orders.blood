@@ -94,7 +94,7 @@ fn group_orders_side(
         g.key = "${group}"
         g.price = cur_min
         g.total_for_sale = cur_total
-        g.total_to_receive = 0
+        g.total_to_receive = try { bitshares.protocol.Price.mul_asset(cur_min, bitshares.protocol.Asset.new(cur_total, cur_min.base.asset_id))?.amount } catch { _ => 0 }
         out.push(g)
     }
     out

@@ -10,10 +10,23 @@ pub struct MarketTickerObject {
     pub highest_bid: bitshares.protocol.Price = bitshares.protocol.Price {}
     pub base_volume: i64 = 0
     pub quote_volume: i64 = 0
+    // C++ market_ticker_object fields (maintained by update_market_histories):
+    pub last_day_base: i64 = 0
+    pub last_day_quote: i64 = 0
+    pub latest_base: i64 = 0
+    pub latest_quote: i64 = 0
+}
+
+// C++ market_ticker_meta_object: tracks the rolling 24h window over order history.
+pub struct MarketTickerMetaObject {
+    pub rolling_min_order_his_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub skip_min_order_his_id: bool = false
 }
 
 pub struct BucketObject {
     pub id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub base: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub quote: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
     pub open: bitshares.protocol.Price = bitshares.protocol.Price {}
     pub high: bitshares.protocol.Price = bitshares.protocol.Price {}
     pub low: bitshares.protocol.Price = bitshares.protocol.Price {}

@@ -1,0 +1,294 @@
+// Tests for liquidity pool deposits, withdrawals, exchanges and fee routing.
+namespace tests.lp
+
+fn zero_fees(mut db: bitshares.chain.Database) {
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+}
+
+fn fund_core(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))?
+}
+
+fn create_asset(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, symbol: str, max_supply: i64, market_fee_percent: u16, taker_fee_percent: Option<u16>) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = max_supply
+    common.market_fee_percent = market_fee_percent
+    if taker_fee_percent is .Some(_) {
+        common.flags = bitshares.protocol.ASSET_FLAG_CHARGE_MARKET_FEE
+        common.extensions.taker_fee_percent = taker_fee_percent
+    }
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = issuer
+    op.symbol = symbol.clone()
+    op.precision = 5
+    op.common_options = common
+    let res = db.apply_operation(.AssetCreate(op))?
+    match res {
+        .ObjectId(id) => id,
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+fn issue(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, to: bitshares.protocol.ObjectId, asset: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.AssetIssueOperation {}
+    op.issuer = issuer
+    op.asset_to_issue = bitshares.protocol.Asset.new(amount, asset)
+    op.issue_to_account = to
+    let _ = db.apply_operation(.AssetIssue(op))?
+}
+
+test "liquidity pool initial and subsequent deposit and withdrawal math" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    let owner = bitshares.protocol.account_id(0)
+    let other = bitshares.protocol.account_id(1)
+    let usd = create_asset(mut db, owner, "USD", 2_000_000_000, 0, .None)?
+    let share = create_asset(mut db, owner, "LPSHARE", 10_000_000, 0, .None)?
+    fund_core(mut db, owner, 2_000_000)?
+    fund_core(mut db, other, 500_000)?
+    issue(mut db, owner, owner, usd, 5_000_000)?
+    issue(mut db, owner, other, usd, 5_000_000)?
+
+    let create = bitshares.protocol.LiquidityPoolCreateOperation {}
+    create.account = owner
+    create.asset_a = bitshares.protocol.asset_id(0)
+    create.asset_b = usd
+    create.share_asset = share
+    create.taker_fee_percent = 30
+    create.withdrawal_fee_percent = 50
+    let res = db.apply_operation(.LiquidityPoolCreate(create))?
+    let pid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    assert (db.assets.lookup(share) ?? bitshares.chain.AssetObject {}).for_liquidity_pool is .Some(_)
+
+    // Initial deposit mints max(amount_a, amount_b) shares.
+    let dep1 = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep1.account = owner
+    dep1.pool = pid
+    dep1.amount_a = bitshares.protocol.Asset.new(500_000, bitshares.protocol.asset_id(0))
+    dep1.amount_b = bitshares.protocol.Asset.new(1_000_000, usd)
+    let dep1_res = db.apply_operation(.LiquidityPoolDeposit(dep1))?
+    let shares1 = match dep1_res {
+        .ExchangeResult(r) => r.received[0].amount,
+        _ => 0,
+    }
+    assert shares1 == 1_000_000
+    assert db.get_balance(owner, share).amount == 1_000_000
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 1_500_000
+    assert db.get_balance(owner, usd).amount == 4_000_000
+
+    // Subsequent deposit: the limiting side determines shares and the pool takes
+    // rounded-up proportional amounts from the depositor.
+    let dep2 = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep2.account = other
+    dep2.pool = pid
+    dep2.amount_a = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    dep2.amount_b = bitshares.protocol.Asset.new(400_000, usd)
+    let dep2_res = db.apply_operation(.LiquidityPoolDeposit(dep2))?
+    let shares2 = match dep2_res {
+        .ExchangeResult(r) => r.received[0].amount,
+        _ => 0,
+    }
+    assert shares2 == 200_000
+    assert db.get_balance(other, share).amount == 200_000
+    assert db.get_balance(other, bitshares.protocol.asset_id(0)).amount == 400_000
+    // Only the proportional 200,000 USD was pulled in, not the full 400,000.
+    assert db.get_balance(other, usd).amount == 4_800_000
+    let pool = db.liquidity_pools.lookup(pid) ?? bitshares.chain.LiquidityPoolObject {}
+    assert pool.balance_a == 600_000
+    assert pool.balance_b == 1_200_000
+    assert db.require_dynamic(share)?.current_supply == 1_200_000
+
+    // Partial withdrawal pays out minus the withdrawal fee (which stays in pool).
+    let w1 = bitshares.protocol.LiquidityPoolWithdrawOperation {}
+    w1.account = other
+    w1.pool = pid
+    w1.share_amount = bitshares.protocol.Asset.new(200_000, share)
+    let w1_res = db.apply_operation(.LiquidityPoolWithdraw(w1))?
+    match w1_res {
+        .ExchangeResult(r) => {
+            assert r.received[0].amount == 99_500
+            assert r.received[1].amount == 199_000
+            assert r.fees[0].amount == 500
+            assert r.fees[1].amount == 1_000
+        },
+        _ => assert false,
+    }
+    assert db.get_balance(other, share).amount == 0
+    assert db.get_balance(other, bitshares.protocol.asset_id(0)).amount == 499_500
+    assert db.get_balance(other, usd).amount == 4_999_000
+    let pool2 = db.liquidity_pools.lookup(pid) ?? bitshares.chain.LiquidityPoolObject {}
+    assert pool2.balance_a == 500_500
+    assert pool2.balance_b == 1_001_000
+    assert db.require_dynamic(share)?.current_supply == 1_000_000
+
+    // Full withdrawal has no fee and takes the entire remaining pool.
+    let w2 = bitshares.protocol.LiquidityPoolWithdrawOperation {}
+    w2.account = owner
+    w2.pool = pid
+    w2.share_amount = bitshares.protocol.Asset.new(1_000_000, share)
+    let w2_res = db.apply_operation(.LiquidityPoolWithdraw(w2))?
+    match w2_res {
+        .ExchangeResult(r) => {
+            assert r.received[0].amount == 500_500
+            assert r.received[1].amount == 1_001_000
+            assert r.fees[0].amount == 0
+            assert r.fees[1].amount == 0
+        },
+        _ => assert false,
+    }
+    let pool3 = db.liquidity_pools.lookup(pid) ?? bitshares.chain.LiquidityPoolObject {}
+    assert pool3.balance_a == 0
+    assert pool3.balance_b == 0
+    assert db.require_dynamic(share)?.current_supply == 0
+
+    // Owner can only delete the pool once it is empty.
+    let del = bitshares.protocol.LiquidityPoolDeleteOperation {}
+    del.account = owner
+    del.pool = pid
+    let _ = db.apply_operation(.LiquidityPoolDelete(del))?
+    assert db.liquidity_pools.len() == 0
+    assert (db.assets.lookup(share) ?? bitshares.chain.AssetObject {}).for_liquidity_pool is .None
+}
+
+test "liquidity pool exchange applies pool taker fee and market fees" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    zero_fees(mut db)
+    let owner = bitshares.protocol.account_id(0)
+    let trader = bitshares.protocol.account_id(1)
+    let usd = create_asset(mut db, owner, "USD", 10_000_000_000, 100, .Some(200))?
+    let share = create_asset(mut db, owner, "LPSHARE", 10_000_000, 0, .None)?
+    fund_core(mut db, owner, 3_000_000)?
+    fund_core(mut db, trader, 500_000)?
+    issue(mut db, owner, owner, usd, 5_000_000)?
+
+    let create = bitshares.protocol.LiquidityPoolCreateOperation {}
+    create.account = owner
+    create.asset_a = bitshares.protocol.asset_id(0)
+    create.asset_b = usd
+    create.share_asset = share
+    create.taker_fee_percent = 30
+    let res = db.apply_operation(.LiquidityPoolCreate(create))?
+    let pid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let dep = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep.account = owner
+    dep.pool = pid
+    dep.amount_a = bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0))
+    dep.amount_b = bitshares.protocol.Asset.new(1_000_000, usd)
+    let _ = db.apply_operation(.LiquidityPoolDeposit(dep))?
+
+    // Sell 100,000 CORE. CORE has no market fee, USD has a 2% taker fee.
+    let exchange = bitshares.protocol.LiquidityPoolExchangeOperation {}
+    exchange.account = trader
+    exchange.pool = pid
+    exchange.amount_to_sell = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    exchange.min_to_receive = bitshares.protocol.Asset.new(1, usd)
+    let ex_res = db.apply_operation(.LiquidityPoolExchange(exchange))?
+    match ex_res {
+        .ExchangeResult(r) => {
+            assert r.paid[0].amount == 100_000
+            assert r.received[0].amount == 88_825
+            assert r.fees[0].amount == 0
+            assert r.fees[1].amount == 1_812
+            assert r.fees[2].amount == 272
+        },
+        _ => assert false,
+    }
+    assert db.get_balance(trader, bitshares.protocol.asset_id(0)).amount == 400_000
+    assert db.get_balance(trader, usd).amount == 88_825
+    let pool = db.liquidity_pools.lookup(pid) ?? bitshares.chain.LiquidityPoolObject {}
+    assert pool.balance_a == 1_100_000
+    assert pool.balance_b == 909_363
+    // Taker market fee is accumulated for the USD issuer.
+    assert db.require_dynamic(usd)?.accumulated_fees == 1_812
+
+    // Sell 100,000 USD: the maker market fee is 1% (1000 USD), taker fee is 2%
+    // on the amount the pool pays out, and the pool's own fee is 0.3%.
+    issue(mut db, owner, trader, usd, 200_000)?
+    let exchange2 = bitshares.protocol.LiquidityPoolExchangeOperation {}
+    exchange2.account = trader
+    exchange2.pool = pid
+    exchange2.amount_to_sell = bitshares.protocol.Asset.new(100_000, usd)
+    exchange2.min_to_receive = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    let ex2_res = db.apply_operation(.LiquidityPoolExchange(exchange2))?
+    match ex2_res {
+        .ExchangeResult(r) => {
+            assert r.fees[0].amount == 1_000
+            assert r.received[0].amount > 0
+        },
+        _ => assert false,
+    }
+    let pool2 = db.liquidity_pools.lookup(pid) ?? bitshares.chain.LiquidityPoolObject {}
+    // Pool reserves only receive amount_to_sell - maker_market_fee.
+    assert pool2.balance_b == 909_363 + 99_000
+    assert pool2.balance_a < 1_100_000
+}
+
+test "liquidity pool ownership and fee update restrictions" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    let owner = bitshares.protocol.account_id(0)
+    let other = bitshares.protocol.account_id(1)
+    let usd = create_asset(mut db, owner, "USD", 2_000_000_000, 0, .None)?
+    let share = create_asset(mut db, owner, "LPSHARE", 10_000_000, 0, .None)?
+    let bad_share = create_asset(mut db, other, "OTHER", 10_000_000, 0, .None)?
+
+    let bad_create = bitshares.protocol.LiquidityPoolCreateOperation {}
+    bad_create.account = owner
+    bad_create.asset_a = bitshares.protocol.asset_id(0)
+    bad_create.asset_b = usd
+    bad_create.share_asset = bad_share
+    let ok = try { let _ = db.apply_operation(.LiquidityPoolCreate(bad_create))?; true } catch { _ => false }
+    assert !ok
+
+    let create = bitshares.protocol.LiquidityPoolCreateOperation {}
+    create.account = owner
+    create.asset_a = bitshares.protocol.asset_id(0)
+    create.asset_b = usd
+    create.share_asset = share
+    create.withdrawal_fee_percent = 25
+    let res = db.apply_operation(.LiquidityPoolCreate(create))?
+    let pid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+
+    let bad_update_owner = bitshares.protocol.LiquidityPoolUpdateOperation {}
+    bad_update_owner.account = other
+    bad_update_owner.pool = pid
+    bad_update_owner.withdrawal_fee_percent = .Some(0)
+    let owner_ok = try { let _ = db.apply_operation(.LiquidityPoolUpdate(bad_update_owner))?; true } catch { _ => false }
+    assert !owner_ok
+
+    // Updating taker fee while a non-zero withdrawal fee remains is rejected.
+    let bad_update_fee = bitshares.protocol.LiquidityPoolUpdateOperation {}
+    bad_update_fee.account = owner
+    bad_update_fee.pool = pid
+    bad_update_fee.taker_fee_percent = .Some(50)
+    let fee_ok = try { let _ = db.apply_operation(.LiquidityPoolUpdate(bad_update_fee))?; true } catch { _ => false }
+    assert !fee_ok
+
+    // Clearing the withdrawal fee and updating taker fee together is allowed.
+    let good_update = bitshares.protocol.LiquidityPoolUpdateOperation {}
+    good_update.account = owner
+    good_update.pool = pid
+    good_update.taker_fee_percent = .Some(50)
+    good_update.withdrawal_fee_percent = .Some(0)
+    let _ = db.apply_operation(.LiquidityPoolUpdate(good_update))?
+    let pool = db.liquidity_pools.lookup(pid) ?? bitshares.chain.LiquidityPoolObject {}
+    assert pool.taker_fee_percent == 50
+    assert pool.withdrawal_fee_percent == 0
+
+    // Share asset already bound to a pool cannot be reused.
+    let usd2 = create_asset(mut db, owner, "USD2", 2_000_000_000, 0, .None)?
+    let reuse = bitshares.protocol.LiquidityPoolCreateOperation {}
+    reuse.account = owner
+    reuse.asset_a = bitshares.protocol.asset_id(0)
+    reuse.asset_b = usd2
+    reuse.share_asset = share
+    let reuse_ok = try { let _ = db.apply_operation(.LiquidityPoolCreate(reuse))?; true } catch { _ => false }
+    assert !reuse_ok
+}

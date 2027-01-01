@@ -116,11 +116,24 @@ pub fn apply_account_update(mut db: Database, op: bitshares.protocol.AccountUpda
     }
     match op.new_options {
         .Some(o) => {
+            let old_voting_account = acc.options.voting_account
+            let old_votes = acc.options.votes.clone()
             acc.options = o.clone()
             acc.num_committee_voted = acc.options.num_committee_voted()
-            let stat = db.account_stats.lookup(acc.statistics) ?? AccountStatisticsObject {}
-            stat.is_voting = acc.options.is_voting()
-            db.account_stats.insert(acc.statistics, stat)
+            let votes_changed = old_votes.len() != o.votes.len()
+            if !votes_changed {
+                let k: u64 = 0
+                while k < old_votes.len() {
+                    if old_votes[k].content != o.votes[k].content { votes_changed = true }
+                    k += 1
+                }
+            }
+            if o.voting_account != old_voting_account || votes_changed {
+                let stat = db.account_stats.lookup(acc.statistics) ?? AccountStatisticsObject {}
+                stat.is_voting = o.is_voting()
+                stat.last_vote_time = db.head_block_time()
+                db.account_stats.insert(acc.statistics, stat)
+            }
         },
         .None => (),
     }
@@ -358,7 +371,53 @@ pub fn verify_account_votes(db: Database, options: bitshares.protocol.AccountOpt
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Invalid proxy account specified.")
     }
     let max_vote_id = db.global_property.next_available_vote_id
+    let has_worker_votes = false
     for v in options.votes {
         if v.instance() >= max_vote_id { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not vote for vote id which does not exist.") }
+        if v.vote_type() == bitshares.protocol.VOTE_TYPE_WORKER { has_worker_votes = true }
+    }
+    let now = db.head_block_time()
+    if has_worker_votes && now.sec_since_epoch >= HARDFORK_607_TIME {
+        let wids = db.workers.keys()
+        for wid in wids {
+            let w = db.workers.lookup(wid) ?? WorkerObject {}
+            for v in options.votes {
+                if v.vote_type() == bitshares.protocol.VOTE_TYPE_WORKER && w.vote_against.content == v.content {
+                    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can no longer vote against a worker.")
+                }
+            }
+        }
+    }
+    if now.sec_since_epoch >= HARDFORK_CORE_143_TIME {
+        for v in options.votes {
+            let vt = v.vote_type()
+            if vt == bitshares.protocol.VOTE_TYPE_COMMITTEE {
+                let found = false
+                let ids = db.committee_members.keys()
+                for id in ids {
+                    let c = db.committee_members.lookup(id) ?? CommitteeMemberObject {}
+                    if c.vote_id.content == v.content { found = true }
+                }
+                if !found { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not vote for committee member which does not exist.") }
+            } else if vt == bitshares.protocol.VOTE_TYPE_WITNESS {
+                let found = false
+                let ids = db.witnesses.keys()
+                for id in ids {
+                    let w = db.witnesses.lookup(id) ?? WitnessObject {}
+                    if w.vote_id.content == v.content { found = true }
+                }
+                if !found { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not vote for witness which does not exist.") }
+            } else if vt == bitshares.protocol.VOTE_TYPE_WORKER {
+                let found = false
+                let ids = db.workers.keys()
+                for id in ids {
+                    let w = db.workers.lookup(id) ?? WorkerObject {}
+                    if w.vote_for.content == v.content { found = true }
+                }
+                if !found { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Can not vote for worker which does not exist.") }
+            } else {
+                fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Invalid Vote Type")
+            }
+        }
     }
 }

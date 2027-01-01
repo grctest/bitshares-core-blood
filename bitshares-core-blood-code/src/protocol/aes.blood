@@ -1,6 +1,5 @@
 // Pure Blood AES (FIPS-197) with CBC mode and PKCS#7 padding.
-// Ported from fc's use of OpenSSL EVP_aes_256_cbc (fc/crypto/aes.cpp) and the
-// equivalent Rust port in the rattle tree.
+// Ported from fc's use of OpenSSL EVP_aes_256_cbc (fc/crypto/aes.cpp).
 namespace bitshares.protocol
 
 const AES_SBOX: [u8; 256] = [

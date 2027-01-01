@@ -170,12 +170,10 @@ fn custom_authority_ok(
     let now = db.head_block_time()
     let viable = db.get_viable_custom_authorities(acct, op.tag().to_u32(), now)
     for ca in viable {
-        let ok = true
-        for pair in ca.restrictions {
-            let res = bitshares.protocol.evaluate_restriction(op, pair.1.clone())
-            if !res.success { ok = false }
-        }
-        if ok {
+        let rules: Vec<bitshares.protocol.Restriction> = []
+        for pair in ca.restrictions { rules.push(pair.1.clone()) }
+        let res = bitshares.protocol.evaluate_restrictions(op.clone(), rules)
+        if res.success {
             let auth = ca.auth.clone()
             if checker_check_auth(mut st, db, auth, 0) { return true }
         }

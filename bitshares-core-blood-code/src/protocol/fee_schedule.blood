@@ -125,8 +125,7 @@ pub fn FeeSchedule.zero_all_fees(mut s: FeeSchedule) {
     s.scale = 0
 }
 
-pub fn FeeSchedule.validate(s: FeeSchedule) -> () fails { AssertionFailed } {
-    if s.scale > GRAPHENE_100_PERCENT.to_u32() { fail AssertionFailed.new(ERR_FEE, "fee scale out of range") }
+pub fn FeeSchedule.validate(_s: FeeSchedule) -> () fails { AssertionFailed } {
 }
 
 pub fn FeeSchedule.parameter(s: FeeSchedule, tag: u8) -> FeeParameters {

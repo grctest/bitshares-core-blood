@@ -70,22 +70,14 @@ pub struct Restriction {
 
 pub fn Restriction.restriction_count(r: Restriction) -> u64 {
     match r.argument {
-        .IntSet(v) => v.len(),
-        .StrSet(v) => v.len(),
-        .AccountIdSet(v) => v.len(),
-        .AssetIdSet(v) => v.len(),
-        .BoolSet(v) => v.len(),
-        .TimeSet(v) => v.len(),
-        .KeySet(v) => v.len(),
-        .ShaSet(v) => v.len(),
-        .RestrictionList(v) => restriction_count_all(v),
+        .RestrictionList(v) => 1u64 + restriction_count_all(v),
         .RestrictionListList(vs) => {
-            let total: u64 = 0
+            let total: u64 = 1u64
             for v in vs { total += restriction_count_all(v) }
             total
         },
-        .VariantAssert { restrictions: rs, .. } => restriction_count_all(rs),
-        _ => 1,
+        .VariantAssert { restrictions: rs, .. } => 1u64 + restriction_count_all(rs),
+        _ => 1u64,
     }
 }
 

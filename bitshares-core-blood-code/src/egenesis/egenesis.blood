@@ -1,9 +1,17 @@
 // Ported from graphene/egenesis/egenesis.hpp and egenesis_none.cpp
 namespace bitshares.egenesis
 
-pub fn get_egenesis_chain_id() -> bitshares.protocol.Sha256 { bitshares.protocol.Sha256 {} }
-pub fn compute_egenesis_json() -> str { "" }
+pub fn compute_egenesis_json() -> str {
+    let g = bitshares.chain.GenesisStateType {}
+    let p = g.initial_parameters
+    "{\"initial_timestamp\":\"1970-01-01T00:00:00\",\"max_core_supply\":\"${g.max_core_supply}\",\"initial_parameters\":{\"block_interval\":${p.block_interval},\"maintenance_interval\":${p.maintenance_interval}},\"immutable_parameters\":{\"min_committee_member_count\":${g.immutable_parameters.min_committee_member_count},\"min_witness_count\":${g.immutable_parameters.min_witness_count}},\"initial_active_witnesses\":${g.initial_active_witnesses}}"
+}
+
 pub fn get_egenesis_json_hash() -> bitshares.protocol.Sha256 {
-    let empty: [u8; 0] = []
-    bitshares.protocol.Sha256 { bytes: std.crypto.sha256(empty) }
+    let json = compute_egenesis_json()
+    bitshares.protocol.Sha256 { bytes: std.crypto.sha256(std.bytes.of_str(json).view_of()) }
+}
+
+pub fn get_egenesis_chain_id() -> bitshares.protocol.Sha256 {
+    get_egenesis_json_hash()
 }

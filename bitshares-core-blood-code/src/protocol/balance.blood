@@ -10,3 +10,12 @@ pub struct BalanceClaimOperation {
 }
 
 pub fn BalanceClaimOperation.fee_payer(op: BalanceClaimOperation) -> ObjectId { op.deposit_to_account }
+pub fn BalanceClaimOperation.validate(op: BalanceClaimOperation) -> () fails { AssertionFailed } {
+    if op.fee.amount != 0 || op.fee.asset_id.instance() != 0 {
+        fail AssertionFailed.new(ERR_FEE, "balance claim fee must be zero")
+    }
+    let null_key = PublicKey {}
+    if op.balance_owner_key == null_key {
+        fail AssertionFailed.new(ERR_VALIDATION, "balance owner key must not be null")
+    }
+}

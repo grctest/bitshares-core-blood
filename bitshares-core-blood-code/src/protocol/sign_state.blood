@@ -3,6 +3,31 @@
 // get_required_signatures / minimize_required_signatures / verify_authority.
 namespace bitshares.protocol
 
+pub struct CustomAuthorityData {
+    pub id: ObjectId = ObjectId {}
+    pub account: ObjectId = ObjectId {}
+    pub enabled: bool = false
+    pub valid_from: TimePointSec = TimePointSec {}
+    pub valid_to: TimePointSec = TimePointSec {}
+    pub operation_type: u32 = 0
+    pub auth: Authority = Authority {}
+    pub restrictions: Vec<Restriction> = []
+}
+
+pub struct RejectedPredicateMap {
+    pub entries: Vec<(ObjectId, str)> = []
+}
+
+pub fn RejectedPredicateMap.contains(m: RejectedPredicateMap, id: ObjectId) -> bool {
+    for pair in m.entries { if pair.0 == id { return true } }
+    false
+}
+
+pub fn RejectedPredicateMap.add(mut m: RejectedPredicateMap, id: ObjectId, message: str) {
+    if m.contains(id) { return }
+    m.entries.push((id, message.clone()))
+}
+
 pub struct SignState {
     pub provided: Map<PublicKey, bool> = Map.new()
     pub approved_by: Vec<ObjectId> = []
@@ -185,20 +210,58 @@ pub fn verify_authority_ops(
     ignore_custom_operation_required_auths: bool,
     max_recursion_depth: u32,
     active_approvals: Vec<ObjectId>,
-    owner_approvals: Vec<ObjectId>
-) -> () fails { AssertionFailed } {
+    owner_approvals: Vec<ObjectId>,
+    custom_lookup: Vec<CustomAuthorityData>
+) -> RejectedPredicateMap fails { AssertionFailed } {
+    verify_authority_ops_with_committee(ops, sigs, active_map, owner_map, allow_non_immediate_owner,
+        ignore_custom_operation_required_auths, max_recursion_depth, active_approvals, owner_approvals,
+        custom_lookup, false)?
+}
+
+pub fn verify_authority_ops_with_committee(
+    ops: Vec<Operation>,
+    sigs: Vec<PublicKey>,
+    active_map: Map<u64, Authority>,
+    owner_map: Map<u64, Authority>,
+    allow_non_immediate_owner: bool,
+    ignore_custom_operation_required_auths: bool,
+    max_recursion_depth: u32,
+    active_approvals: Vec<ObjectId>,
+    owner_approvals: Vec<ObjectId>,
+    custom_lookup: Vec<CustomAuthorityData>,
+    allow_committee: bool
+) -> RejectedPredicateMap fails { AssertionFailed } {
     let required_active: Vec<ObjectId> = []
     let required_owner: Vec<ObjectId> = []
     let other: Vec<Authority> = []
+    let rejected = RejectedPredicateMap {}
     let s = sign_state_new(sigs, active_map, owner_map, allow_non_immediate_owner, max_recursion_depth, [])
     for id in active_approvals { s.approved_by.push(id) }
     for id in owner_approvals { s.approved_by.push(id) }
 
     for op in ops {
-        let r = operation_get_required_authorities(op, ignore_custom_operation_required_auths)
-        for a in r.active { push_unique_id(mut required_active, a) }
+        let r = operation_get_required_authorities(op.clone(), ignore_custom_operation_required_auths)
+        let op_type = op.tag().to_u32()
+        for acct in r.active {
+            let satisfied = false
+            for ca in custom_lookup {
+                if !satisfied && ca.account == acct && ca.enabled && ca.operation_type == op_type {
+                    let res = evaluate_restrictions(op.clone(), ca.restrictions.clone())
+                    if res.success {
+                        let auth = ca.auth.clone()
+                        if sign_state_check_authority(mut s, auth, 0) { satisfied = true }
+                    } else {
+                        rejected.add(ca.id, res.message)
+                    }
+                }
+            }
+            if !satisfied { push_unique_id(mut required_active, acct) }
+        }
         for o in r.owner { push_unique_id(mut required_owner, o) }
         for o in r.other { other.push(o.clone()) }
+    }
+    if !allow_committee && ss_has_account(required_active, account_id(GRAPHENE_COMMITTEE_ACCOUNT)) {
+        fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Committee account may only propose transactions")
     }
     for a in other {
         if !sign_state_check_authority(mut s, a, 0) {
@@ -228,6 +291,7 @@ pub fn verify_authority_ops(
     if sign_state_remove_unused_signatures(mut s) {
         fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Unnecessary signature(s) detected")
     }
+    rejected
 }
 
 fn push_unique_id(mut xs: Vec<ObjectId>, id: ObjectId) {
@@ -280,7 +344,9 @@ pub fn SignedTransaction.get_required_signatures(
     let out: Vec<PublicKey> = []
     for k in st.provided.keys() {
         let used = st.provided.lookup(k) ?? false
-        if used { out.push(k) }
+        if used && ss_has_key(available_keys.clone(), k) && !ss_has_key(signature_keys.clone(), k) {
+            out.push(k)
+        }
     }
     out
 }
@@ -295,6 +361,21 @@ pub fn SignedTransaction.minimize_required_signatures(
     allow_non_immediate_owner: bool,
     ignore_custom_operation_required_auths: bool,
     max_recursion: u32
+) -> Vec<PublicKey> {
+    s.minimize_required_signatures_with_custom(chain_id, available_keys, active_map, owner_map,
+        allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion, [])
+}
+
+pub fn SignedTransaction.minimize_required_signatures_with_custom(
+    s: SignedTransaction,
+    chain_id: Sha256,
+    available_keys: Vec<PublicKey>,
+    active_map: Map<u64, Authority>,
+    owner_map: Map<u64, Authority>,
+    allow_non_immediate_owner: bool,
+    ignore_custom_operation_required_auths: bool,
+    max_recursion: u32,
+    custom_lookup: Vec<CustomAuthorityData>
 ) -> Vec<PublicKey> {
     let candidates = s.get_required_signatures(chain_id, available_keys, active_map.clone(), owner_map.clone(),
         allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion)
@@ -315,8 +396,8 @@ pub fn SignedTransaction.minimize_required_signatures(
             }
         }
         let ok = try {
-            verify_authority_ops(s.transaction.operations, trial, active_map.clone(), owner_map.clone(),
-                allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion, [], [])?
+            let _ = verify_authority_ops(s.transaction.operations, trial, active_map.clone(), owner_map.clone(),
+                allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion, [], [], custom_lookup.clone())?
             true
         } catch {
             AssertionFailed { .. } => false
@@ -334,11 +415,12 @@ pub fn SignedTransaction.verify_authority(
     owner_map: Map<u64, Authority>,
     allow_non_immediate_owner: bool,
     ignore_custom_operation_required_auths: bool,
-    max_recursion: u32
-) -> () fails { AssertionFailed } {
+    max_recursion: u32,
+    custom_lookup: Vec<CustomAuthorityData>
+) -> RejectedPredicateMap fails { AssertionFailed } {
     let sigs = s.get_signature_keys(chain_id)
     verify_authority_ops(s.transaction.operations, sigs, active_map, owner_map,
-        allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion, [], [])?
+        allow_non_immediate_owner, ignore_custom_operation_required_auths, max_recursion, [], [], custom_lookup)?
 }
 
 test "sign state satisfies a weighted key authority" {
@@ -364,18 +446,71 @@ test "verify_authority_ops accepts and rejects a signed transfer" {
     auth.add_authority(k, 1)
     let amap: Map<u64, Authority> = Map.new()
     let omap: Map<u64, Authority> = Map.new()
-    amap.insert(account_id(0).number, auth.clone())
-    omap.insert(account_id(0).number, auth.clone())
-    let op = TransferOperation { from: account_id(0), to: account_id(1) }
-    verify_authority_ops([.Transfer(op.clone())], [k], amap.clone(), omap.clone(), false, false, 6, [], [])?
+    amap.insert(account_id(7).number, auth.clone())
+    omap.insert(account_id(7).number, auth.clone())
+    let op = TransferOperation { from: account_id(7), to: account_id(1) }
+    let _ = verify_authority_ops([.Transfer(op.clone())], [k], amap.clone(), omap.clone(), false, false, 6, [], [], [])?
     // no signature: must fail
     let bad = try {
-        verify_authority_ops([.Transfer(op.clone())], [], amap.clone(), omap.clone(), false, false, 6, [], [])?
+        let _ = verify_authority_ops([.Transfer(op.clone())], [], amap.clone(), omap.clone(), false, false, 6, [], [], [])?
         false
     } catch {
         AssertionFailed { .. } => true,
     }
     assert bad
     // approved account bypasses signature needs
-    verify_authority_ops([.Transfer(op.clone())], [], amap, omap, false, false, 6, [account_id(0)], [])?
+    let _ = verify_authority_ops([.Transfer(op.clone())], [], amap, omap, false, false, 6, [account_id(7)], [], [])?
+}
+
+test "custom authority predicate accepts and reports rejections" {
+    let k = PublicKey {}
+    let auth = Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(k, 1)
+    let acct = account_id(7)
+    let other = account_id(9)
+    let ca = CustomAuthorityData {}
+    ca.id = bitshares.protocol.ObjectId { number: 55 }
+    ca.account = acct
+    ca.enabled = true
+    ca.operation_type = 0
+    ca.auth = auth.clone()
+    let r = Restriction { member_index: 2, restriction_type: FUNC_EQ, argument: .IdArg(other) }
+    ca.restrictions.push(r.clone())
+    let op = TransferOperation { from: acct, to: other }
+    let active: Map<u64, Authority> = Map.new()
+    let owner: Map<u64, Authority> = Map.new()
+    let rejected = verify_authority_ops([.Transfer(op.clone())], [k], active.clone(), owner.clone(), false, false, 6, [], [], [ca.clone()])?
+    assert rejected.entries.len() == 0
+    // Same authority does not satisfy a transfer whose restriction fails, and records rejection.
+    let op2 = TransferOperation { from: acct, to: account_id(10) }
+    let bad = try {
+        let _ = verify_authority_ops([.Transfer(op2.clone())], [k], active.clone(), owner.clone(), false, false, 6, [], [], [ca.clone()])?
+        false
+    } catch {
+        AssertionFailed { .. } => true,
+    }
+    assert bad
+    let active2: Map<u64, Authority> = Map.new()
+    active2.insert(acct.number, auth.clone())
+    let rejected2 = verify_authority_ops([.Transfer(op2)], [k], active2, owner, false, false, 6, [], [], [ca])?
+    assert rejected2.contains(bitshares.protocol.ObjectId { number: 55 })
+}
+
+test "committee account requires allow_committee to authorize" {
+    let k = PublicKey {}
+    let auth = Authority {}
+    auth.weight_threshold = 1
+    auth.add_authority(k, 1)
+    let amap: Map<u64, Authority> = Map.new()
+    let omap: Map<u64, Authority> = Map.new()
+    amap.insert(account_id(GRAPHENE_COMMITTEE_ACCOUNT).number, auth.clone())
+    omap.insert(account_id(GRAPHENE_COMMITTEE_ACCOUNT).number, auth)
+    let op = TransferOperation { from: account_id(GRAPHENE_COMMITTEE_ACCOUNT), to: account_id(1) }
+    let rejected = try {
+        let _ = verify_authority_ops([.Transfer(op.clone())], [k], amap.clone(), omap.clone(), false, false, 6, [], [], [])?
+        false
+    } catch { AssertionFailed { .. } => true }
+    assert rejected
+    let _ = verify_authority_ops_with_committee([.Transfer(op)], [k], amap, omap, false, false, 6, [], [], [], true)?
 }

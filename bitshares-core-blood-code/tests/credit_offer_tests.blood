@@ -1,0 +1,666 @@
+// Tests for credit offer / credit deal evaluator parity with C++ BitShares Core.
+namespace tests.credit_offer
+
+fn fund(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))?
+}
+
+fn create_asset(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, symbol: str, max_supply: i64) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = max_supply
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = issuer
+    op.symbol = symbol.clone()
+    op.precision = 5
+    op.common_options = common
+    let res = db.apply_operation(.AssetCreate(op))?
+    match res {
+        .ObjectId(id) => id,
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+fn issue(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, to: bitshares.protocol.ObjectId, asset: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.AssetIssueOperation {}
+    op.issuer = issuer
+    op.asset_to_issue = bitshares.protocol.Asset.new(amount, asset)
+    op.issue_to_account = to
+    let _ = db.apply_operation(.AssetIssue(op))?
+}
+
+fn price_between(debt_asset: bitshares.protocol.ObjectId, collateral_asset: bitshares.protocol.ObjectId, base_amount: i64, quote_amount: i64) -> bitshares.protocol.Price {
+    bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(base_amount, debt_asset),
+        quote: bitshares.protocol.Asset.new(quote_amount, collateral_asset),
+    }
+}
+
+fn create_offer(
+    mut db: bitshares.chain.Database,
+    owner: bitshares.protocol.ObjectId,
+    balance: i64,
+    fee_rate: u32,
+    max_duration_seconds: u32,
+    min_deal_amount: i64,
+    enabled: bool,
+    auto_disable_time: bitshares.protocol.TimePointSec,
+    collateral_asset: bitshares.protocol.ObjectId
+) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.CreditOfferCreateOperation {}
+    op.owner_account = owner
+    op.asset_type = bitshares.protocol.asset_id(0)
+    op.balance = balance
+    op.fee_rate = fee_rate
+    op.max_duration_seconds = max_duration_seconds
+    op.min_deal_amount = min_deal_amount
+    op.enabled = enabled
+    op.auto_disable_time = auto_disable_time
+    op.acceptable_collateral.push((collateral_asset, price_between(bitshares.protocol.asset_id(0), collateral_asset, 1, 1)))
+    let res = db.apply_operation(.CreditOfferCreate(op))?
+    match res {
+        .ObjectId(id) => id,
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+fn accept_offer(
+    mut db: bitshares.chain.Database,
+    borrower: bitshares.protocol.ObjectId,
+    offer_id: bitshares.protocol.ObjectId,
+    borrow_amount: i64,
+    collateral_amount: i64,
+    collateral_asset: bitshares.protocol.ObjectId,
+    max_fee_rate: u32,
+    min_duration_seconds: u32,
+    auto_repay: Option<u8>
+) -> bitshares.protocol.OperationResult fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.CreditOfferAcceptOperation {}
+    op.borrower = borrower
+    op.offer_id = offer_id
+    op.borrow_amount = bitshares.protocol.Asset.new(borrow_amount, bitshares.protocol.asset_id(0))
+    op.collateral = bitshares.protocol.Asset.new(collateral_amount, collateral_asset)
+    op.max_fee_rate = max_fee_rate
+    op.min_duration_seconds = min_duration_seconds
+    op.auto_repay = auto_repay
+    db.apply_operation(.CreditOfferAccept(op))?
+}
+
+fn deal_id_from_result(res: bitshares.protocol.OperationResult) -> bitshares.protocol.ObjectId {
+    match res {
+        .ExtendableResult(r) => match r.new_objects {
+            .Some(ids) => if ids.len() > 0 { ids[0] } else { bitshares.protocol.ObjectId { number: 0 } },
+            .None => bitshares.protocol.ObjectId { number: 0 },
+        },
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+test "credit offer validation and update lifecycle" {
+    let db = bitshares.chain.Database.new()
+    let owner = bitshares.protocol.account_id(0)
+    let other = bitshares.protocol.account_id(1)
+    let usd = create_asset(mut db, owner, "USD", 1_000_000_000)?
+    let eur = create_asset(mut db, owner, "EUR", 1_000_000_000)?
+    fund(mut db, owner, 1_000_000)?
+    fund(mut db, other, 100_000)?
+
+    // Empty collateral list is rejected.
+    let empty = bitshares.protocol.CreditOfferCreateOperation {}
+    empty.owner_account = owner
+    empty.asset_type = bitshares.protocol.asset_id(0)
+    empty.balance = 1000
+    empty.max_duration_seconds = 100
+    empty.enabled = true
+    empty.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let rejected = try { let _ = db.apply_operation(.CreditOfferCreate(empty))?; false } catch { _ => true }
+    assert rejected
+
+    // Base/quote asset mismatch is rejected.
+    let bad_price = bitshares.protocol.CreditOfferCreateOperation {}
+    bad_price.owner_account = owner
+    bad_price.asset_type = bitshares.protocol.asset_id(0)
+    bad_price.balance = 1000
+    bad_price.max_duration_seconds = 100
+    bad_price.enabled = true
+    bad_price.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    bad_price.acceptable_collateral.push((usd, price_between(usd, usd, 1, 1)))
+    let rejected2 = try { let _ = db.apply_operation(.CreditOfferCreate(bad_price))?; false } catch { _ => true }
+    assert rejected2
+
+    // Min deal amount above max supply and acceptable borrower amounts outside range are rejected.
+    let bad_min = bitshares.protocol.CreditOfferCreateOperation {}
+    bad_min.owner_account = owner
+    bad_min.asset_type = bitshares.protocol.asset_id(0)
+    bad_min.balance = 1000
+    bad_min.min_deal_amount = bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY + 1
+    bad_min.max_duration_seconds = 100
+    bad_min.acceptable_collateral.push((usd, price_between(bitshares.protocol.asset_id(0), usd, 1, 1)))
+    let rejected3 = try { let _ = db.apply_operation(.CreditOfferCreate(bad_min))?; false } catch { _ => true }
+    assert rejected3
+
+    let bad_borrower = bitshares.protocol.CreditOfferCreateOperation {}
+    bad_borrower.owner_account = owner
+    bad_borrower.asset_type = bitshares.protocol.asset_id(0)
+    bad_borrower.balance = 1000
+    bad_borrower.max_duration_seconds = 100
+    bad_borrower.acceptable_collateral.push((usd, price_between(bitshares.protocol.asset_id(0), usd, 1, 1)))
+    bad_borrower.acceptable_borrowers.push((other, -1))
+    let rejected4 = try { let _ = db.apply_operation(.CreditOfferCreate(bad_borrower))?; false } catch { _ => true }
+    assert rejected4
+
+    // Enabled offer with auto-disable time outside (0, 380 days] is rejected.
+    let bad_time = bitshares.protocol.CreditOfferCreateOperation {}
+    bad_time.owner_account = owner
+    bad_time.asset_type = bitshares.protocol.asset_id(0)
+    bad_time.balance = 1000
+    bad_time.max_duration_seconds = 100
+    bad_time.enabled = true
+    bad_time.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 40_000_000 }
+    bad_time.acceptable_collateral.push((usd, price_between(bitshares.protocol.asset_id(0), usd, 1, 1)))
+    let rejected5 = try { let _ = db.apply_operation(.CreditOfferCreate(bad_time))?; false } catch { _ => true }
+    assert rejected5
+
+    // A high fee rate is legal (no protocol upper-bound check).
+    let offer_op = bitshares.protocol.CreditOfferCreateOperation {}
+    offer_op.owner_account = owner
+    offer_op.asset_type = bitshares.protocol.asset_id(0)
+    offer_op.balance = 100_000
+    offer_op.fee_rate = 2_000_000
+    offer_op.max_duration_seconds = 100_000
+    offer_op.min_deal_amount = 0
+    offer_op.enabled = true
+    offer_op.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 50_000 }
+    offer_op.acceptable_collateral.push((usd, price_between(bitshares.protocol.asset_id(0), usd, 1, 2)))
+    offer_op.acceptable_borrowers.push((other, 5000))
+    let ores = db.apply_operation(.CreditOfferCreate(offer_op))?
+    let offer_id = match ores {
+        .ObjectId(id) => id,
+        _ => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "expected object id"),
+    }
+    let offer = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert offer.owner_account == owner
+    assert offer.asset_type == bitshares.protocol.asset_id(0)
+    assert offer.total_balance == 100_000
+    assert offer.current_balance == 100_000
+    assert offer.fee_rate == 2_000_000
+    assert offer.max_duration_seconds == 100_000
+    assert offer.enabled
+    assert offer.acceptable_collateral.len() == 1
+    assert offer.acceptable_borrowers.len() == 1
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 900_000
+
+    // Only owner may update/delete.
+    let wrong_update = bitshares.protocol.CreditOfferUpdateOperation {}
+    wrong_update.owner_account = other
+    wrong_update.offer_id = offer_id
+    wrong_update.fee_rate = .Some(1)
+    let rejected6 = try { let _ = db.apply_operation(.CreditOfferUpdate(wrong_update))?; false } catch { _ => true }
+    assert rejected6
+
+    // Positive delta pulls funds from owner; negative delta returns funds and must leave the offer positive.
+    let add_funds = bitshares.protocol.CreditOfferUpdateOperation {}
+    add_funds.owner_account = owner
+    add_funds.offer_id = offer_id
+    add_funds.delta_amount = .Some(bitshares.protocol.Asset.new(5_000, bitshares.protocol.asset_id(0)))
+    let _ = db.apply_operation(.CreditOfferUpdate(add_funds))?
+    let offer2 = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert offer2.total_balance == 105_000
+    assert offer2.current_balance == 105_000
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 895_000
+
+    let withdraw_funds = bitshares.protocol.CreditOfferUpdateOperation {}
+    withdraw_funds.owner_account = owner
+    withdraw_funds.offer_id = offer_id
+    withdraw_funds.delta_amount = .Some(bitshares.protocol.Asset.new(-2_000, bitshares.protocol.asset_id(0)))
+    let _ = db.apply_operation(.CreditOfferUpdate(withdraw_funds))?
+    assert (db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}).total_balance == 103_000
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 897_000
+
+    let too_much = bitshares.protocol.CreditOfferUpdateOperation {}
+    too_much.owner_account = owner
+    too_much.offer_id = offer_id
+    too_much.delta_amount = .Some(bitshares.protocol.Asset.new(-103_000, bitshares.protocol.asset_id(0)))
+    let rejected7 = try { let _ = db.apply_operation(.CreditOfferUpdate(too_much))?; false } catch { _ => true }
+    assert rejected7
+
+    // Wrong delta asset, wrong collateral base asset, past auto-disable time.
+    let wrong_asset = bitshares.protocol.CreditOfferUpdateOperation {}
+    wrong_asset.owner_account = owner
+    wrong_asset.offer_id = offer_id
+    wrong_asset.delta_amount = .Some(bitshares.protocol.Asset.new(10, usd))
+    let rejected8 = try { let _ = db.apply_operation(.CreditOfferUpdate(wrong_asset))?; false } catch { _ => true }
+    assert rejected8
+
+    let bad_update_collateral = bitshares.protocol.CreditOfferUpdateOperation {}
+    bad_update_collateral.owner_account = owner
+    bad_update_collateral.offer_id = offer_id
+    bad_update_collateral.acceptable_collateral = .Some([(eur, price_between(usd, eur, 1, 1))])
+    let rejected9 = try { let _ = db.apply_operation(.CreditOfferUpdate(bad_update_collateral))?; false } catch { _ => true }
+    assert rejected9
+
+    let empty_update_collateral = bitshares.protocol.CreditOfferUpdateOperation {}
+    empty_update_collateral.owner_account = owner
+    empty_update_collateral.offer_id = offer_id
+    empty_update_collateral.acceptable_collateral = .Some([])
+    let rejected10 = try { let _ = db.apply_operation(.CreditOfferUpdate(empty_update_collateral))?; false } catch { _ => true }
+    assert rejected10
+
+    let past_time = bitshares.protocol.CreditOfferUpdateOperation {}
+    past_time.owner_account = owner
+    past_time.offer_id = offer_id
+    past_time.auto_disable_time = .Some(bitshares.protocol.TimePointSec { sec_since_epoch: 0 })
+    let rejected11 = try { let _ = db.apply_operation(.CreditOfferUpdate(past_time))?; false } catch { _ => true }
+    assert rejected11
+
+    let bad_update_borrower = bitshares.protocol.CreditOfferUpdateOperation {}
+    bad_update_borrower.owner_account = owner
+    bad_update_borrower.offer_id = offer_id
+    bad_update_borrower.acceptable_borrowers = .Some([(other, bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY + 1)])
+    let rejected12 = try { let _ = db.apply_operation(.CreditOfferUpdate(bad_update_borrower))?; false } catch { _ => true }
+    assert rejected12
+
+    // Disabling and setting a past auto-disable time together is allowed.
+    let disable = bitshares.protocol.CreditOfferUpdateOperation {}
+    disable.owner_account = owner
+    disable.offer_id = offer_id
+    disable.enabled = .Some(false)
+    disable.auto_disable_time = .Some(bitshares.protocol.TimePointSec { sec_since_epoch: 0 })
+    let _ = db.apply_operation(.CreditOfferUpdate(disable))?
+    let offer3 = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert !offer3.enabled
+    assert offer3.auto_disable_time.sec_since_epoch == 0
+
+    // Delete returns the released asset and refunds the owner.
+    let wrong_delete = bitshares.protocol.CreditOfferDeleteOperation {}
+    wrong_delete.owner_account = other
+    wrong_delete.offer_id = offer_id
+    let rejected13 = try { let _ = db.apply_operation(.CreditOfferDelete(wrong_delete))?; false } catch { _ => true }
+    assert rejected13
+
+    let del = bitshares.protocol.CreditOfferDeleteOperation {}
+    del.owner_account = owner
+    del.offer_id = offer_id
+    let del_res = db.apply_operation(.CreditOfferDelete(del))?
+    match del_res {
+        .AssetResult(a) => {
+            assert a.amount == 103_000
+            assert a.asset_id == bitshares.protocol.asset_id(0)
+        },
+        _ => assert false,
+    }
+    assert db.credit_offers.len() == 0
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 1_000_000
+}
+
+test "credit offer borrow repay collateral rounding and summaries" {
+    let db = bitshares.chain.Database.new()
+    let owner = bitshares.protocol.account_id(0)
+    let borrower = bitshares.protocol.account_id(1)
+    let usd = create_asset(mut db, owner, "USD", 1_000_000_000)?
+    let other_asset = create_asset(mut db, owner, "OTHER", 1_000_000_000)?
+    fund(mut db, owner, 1_000_000)?
+    fund(mut db, borrower, 100)?
+    issue(mut db, owner, borrower, usd, 1_000_000)?
+
+    // 3 CORE debt requires 5 USD collateral: collateral is rounded up.
+    let offer_op = bitshares.protocol.CreditOfferCreateOperation {}
+    offer_op.owner_account = owner
+    offer_op.asset_type = bitshares.protocol.asset_id(0)
+    offer_op.balance = 100_000
+    offer_op.fee_rate = 30000
+    offer_op.max_duration_seconds = 3600
+    offer_op.enabled = true
+    offer_op.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 10_000 }
+    offer_op.acceptable_collateral.push((usd, price_between(bitshares.protocol.asset_id(0), usd, 3, 5)))
+    let ores = db.apply_operation(.CreditOfferCreate(offer_op))?
+    let offer_id = match ores {
+        .ObjectId(id) => id,
+        _ => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "expected object id"),
+    }
+
+    // Validation and evaluator preconditions.
+    let zero_borrow = try { let _ = accept_offer(mut db, borrower, offer_id, 0, 100, usd, 30000, 0, .None)?; false } catch { _ => true }
+    assert zero_borrow
+    let low_fee = try { let _ = accept_offer(mut db, borrower, offer_id, 101, 169, usd, 29999, 0, .None)?; false } catch { _ => true }
+    assert low_fee
+    let long_duration = try { let _ = accept_offer(mut db, borrower, offer_id, 101, 169, usd, 30000, 3601, .None)?; false } catch { _ => true }
+    assert long_duration
+    let bad_collateral_asset = try { let _ = accept_offer(mut db, borrower, offer_id, 101, 169, other_asset, 30000, 0, .None)?; false } catch { _ => true }
+    assert bad_collateral_asset
+    // ceil(101 * 5 / 3) = 169, so 168 is insufficient.
+    let low_collateral = try { let _ = accept_offer(mut db, borrower, offer_id, 101, 168, usd, 30000, 0, .None)?; false } catch { _ => true }
+    assert low_collateral
+
+    let res1 = accept_offer(mut db, borrower, offer_id, 101, 169, usd, 30000, 3600, .None)?
+    let deal1_id = deal_id_from_result(res1)
+    match res1 {
+        .ExtendableResult(r) => {
+            assert r.new_objects is .Some(_)
+            assert r.impacted_accounts is .Some(_)
+            match r.new_objects {
+                .Some(ids) => assert ids.len() == 1 && ids[0] == deal1_id,
+                .None => assert false,
+            }
+            match r.impacted_accounts {
+                .Some(ids) => assert ids.len() == 1 && ids[0] == owner,
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert deal1_id.is_null() == false
+    let deal1 = db.credit_deals.lookup(deal1_id) ?? bitshares.chain.CreditDealObject {}
+    assert deal1.borrower == borrower
+    assert deal1.offer_id == offer_id
+    assert deal1.offer_owner == owner
+    assert deal1.debt_asset == bitshares.protocol.asset_id(0)
+    assert deal1.debt_amount == 101
+    assert deal1.collateral_asset == usd
+    assert deal1.collateral_amount == 169
+    assert deal1.fee_rate == 30000
+    assert deal1.latest_repay_time.sec_since_epoch == 3600
+    assert deal1.auto_repay == 0
+    assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 201
+    assert db.get_balance(borrower, usd).amount == 1_000_000 - 169
+    let offer_after1 = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert offer_after1.total_balance == 100_000
+    assert offer_after1.current_balance == 100_000 - 101
+    assert db.credit_deal_summaries.len() == 1
+    let summary_id = db.credit_deal_summaries.keys()[0]
+    assert (db.credit_deal_summaries.lookup(summary_id) ?? bitshares.chain.CreditDealSummaryObject {}).total_debt_amount == 101
+
+    // Acceptable borrower limit counts existing debt in the summary.
+    let limit_op = bitshares.protocol.CreditOfferUpdateOperation {}
+    limit_op.owner_account = owner
+    limit_op.offer_id = offer_id
+    limit_op.acceptable_borrowers = .Some([(borrower, 101)])
+    let _ = db.apply_operation(.CreditOfferUpdate(limit_op))?
+    let over_limit = try { let _ = accept_offer(mut db, borrower, offer_id, 1, 2, usd, 30000, 0, .None)?; false } catch { _ => true }
+    assert over_limit
+    let excluded_limit = bitshares.protocol.CreditOfferUpdateOperation {}
+    excluded_limit.owner_account = owner
+    excluded_limit.offer_id = offer_id
+    excluded_limit.acceptable_borrowers = .Some([(owner, 101)])
+    let _ = db.apply_operation(.CreditOfferUpdate(excluded_limit))?
+    let excluded = try { let _ = accept_offer(mut db, borrower, offer_id, 1, 2, usd, 30000, 0, .None)?; false } catch { _ => true }
+    assert excluded
+    let raise_limit = bitshares.protocol.CreditOfferUpdateOperation {}
+    raise_limit.owner_account = owner
+    raise_limit.offer_id = offer_id
+    raise_limit.acceptable_borrowers = .Some([(borrower, 151)])
+    let _ = db.apply_operation(.CreditOfferUpdate(raise_limit))?
+
+    // Second deal, ceil(50 * 5 / 3) = 84 collateral.
+    let res2 = accept_offer(mut db, borrower, offer_id, 50, 84, usd, 30000, 0, .None)?
+    let deal2_id = deal_id_from_result(res2)
+    assert db.credit_deal_summaries.len() == 1
+    let summary2 = db.credit_deal_summaries.lookup(summary_id) ?? bitshares.chain.CreditDealSummaryObject {}
+    assert summary2.total_debt_amount == 151
+    assert (db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}).current_balance == 99_849
+    assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 251
+
+    // Partial repay: fee ceil(1 * 3%) = 1, collateral release floor(1 * 169 / 101) = 1.
+    let bad_fee = bitshares.protocol.CreditDealRepayOperation {}
+    bad_fee.account = borrower
+    bad_fee.deal_id = deal1_id
+    bad_fee.repay_amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    bad_fee.credit_fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    let rejected_fee = try { let _ = db.apply_operation(.CreditDealRepay(bad_fee))?; false } catch { _ => true }
+    assert rejected_fee
+
+    let wrong_repayer = bitshares.protocol.CreditDealRepayOperation {}
+    wrong_repayer.account = owner
+    wrong_repayer.deal_id = deal1_id
+    wrong_repayer.repay_amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    wrong_repayer.credit_fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    let rejected_repayer = try { let _ = db.apply_operation(.CreditDealRepay(wrong_repayer))?; false } catch { _ => true }
+    assert rejected_repayer
+
+    let mismatch_repay = bitshares.protocol.CreditDealRepayOperation {}
+    mismatch_repay.account = borrower
+    mismatch_repay.deal_id = deal1_id
+    mismatch_repay.repay_amount = bitshares.protocol.Asset.new(1, usd)
+    mismatch_repay.credit_fee = bitshares.protocol.Asset.new(1, usd)
+    let rejected_mismatch = try { let _ = db.apply_operation(.CreditDealRepay(mismatch_repay))?; false } catch { _ => true }
+    assert rejected_mismatch
+
+    let partial = bitshares.protocol.CreditDealRepayOperation {}
+    partial.account = borrower
+    partial.deal_id = deal1_id
+    partial.repay_amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    partial.credit_fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    let partial_res = db.apply_operation(.CreditDealRepay(partial))?
+    match partial_res {
+        .ExtendableResult(r) => {
+            match r.received {
+                .Some(xs) => {
+                    assert xs.len() == 1
+                    assert xs[0].amount == 1
+                    assert xs[0].asset_id == usd
+                },
+                .None => assert false,
+            }
+            match r.updated_objects {
+                .Some(ids) => assert ids.len() == 2,
+                .None => assert false,
+            }
+            assert r.removed_objects is .None
+            match r.impacted_accounts {
+                .Some(ids) => assert ids.len() == 1 && ids[0] == owner,
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let deal1b = db.credit_deals.lookup(deal1_id) ?? bitshares.chain.CreditDealObject {}
+    assert deal1b.debt_amount == 100
+    assert deal1b.collateral_amount == 168
+    assert (db.credit_deal_summaries.lookup(summary_id) ?? bitshares.chain.CreditDealSummaryObject {}).total_debt_amount == 150
+    assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 249
+    assert db.get_balance(borrower, usd).amount == 1_000_000 - 169 - 84 + 1
+    let offer_after_partial = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert offer_after_partial.total_balance == 100_001
+    assert offer_after_partial.current_balance == 99_851
+
+    // Full repay of second deal: fee ceil(50 * 3%) = 2, all 84 collateral returned.
+    let full2 = bitshares.protocol.CreditDealRepayOperation {}
+    full2.account = borrower
+    full2.deal_id = deal2_id
+    full2.repay_amount = bitshares.protocol.Asset.new(50, bitshares.protocol.asset_id(0))
+    full2.credit_fee = bitshares.protocol.Asset.new(2, bitshares.protocol.asset_id(0))
+    let full2_res = db.apply_operation(.CreditDealRepay(full2))?
+    match full2_res {
+        .ExtendableResult(r) => {
+            match r.received {
+                .Some(xs) => assert xs.len() == 1 && xs[0].amount == 84 && xs[0].asset_id == usd,
+                .None => assert false,
+            }
+            match r.updated_objects {
+                .Some(ids) => assert ids.len() == 1 && ids[0] == offer_id,
+                .None => assert false,
+            }
+            match r.removed_objects {
+                .Some(ids) => assert ids.len() == 1 && ids[0] == deal2_id,
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert db.credit_deals.lookup(deal2_id) is .None
+    assert (db.credit_deal_summaries.lookup(summary_id) ?? bitshares.chain.CreditDealSummaryObject {}).total_debt_amount == 100
+    let offer_after_full2 = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert offer_after_full2.total_balance == 100_003
+    assert offer_after_full2.current_balance == 99_903
+
+    // Full repay of first deal removes the deal and its summary.
+    let full1 = bitshares.protocol.CreditDealRepayOperation {}
+    full1.account = borrower
+    full1.deal_id = deal1_id
+    full1.repay_amount = bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0))
+    full1.credit_fee = bitshares.protocol.Asset.new(3, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.CreditDealRepay(full1))?
+    assert db.credit_deals.len() == 0
+    assert db.credit_deal_summaries.len() == 0
+    let offer_final = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert offer_final.total_balance == 100_006
+    assert offer_final.current_balance == 100_006
+    assert db.get_balance(borrower, usd).amount == 1_000_000
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 900_000
+
+    // With all debt repaid, delete releases the full offer balance.
+    let del = bitshares.protocol.CreditOfferDeleteOperation {}
+    del.owner_account = owner
+    del.offer_id = offer_id
+    let del_res = db.apply_operation(.CreditOfferDelete(del))?
+    match del_res {
+        .AssetResult(a) => assert a.amount == 100_006 && a.asset_id == bitshares.protocol.asset_id(0),
+        _ => assert false,
+    }
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 1_000_006
+}
+
+test "credit offer auto repay partial full failure and expiry" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: bitshares.chain.HARDFORK_CORE_2595_TIME
+    }
+    let base_time: u32 = bitshares.chain.HARDFORK_CORE_2595_TIME
+    let owner = bitshares.protocol.account_id(0)
+    let borrower_full = bitshares.protocol.account_id(1)
+    let borrower_partial = bitshares.protocol.account_id(2)
+    let borrower_none = bitshares.protocol.account_id(3)
+    let borrower_fail = bitshares.protocol.account_id(4)
+    let usd = create_asset(mut db, owner, "USD", 1_000_000_000)?
+    fund(mut db, owner, 1_000_000)?
+    issue(mut db, owner, borrower_full, usd, 1_000_000)?
+    issue(mut db, owner, borrower_partial, usd, 1_000_000)?
+    issue(mut db, owner, borrower_none, usd, 1_000_000)?
+    issue(mut db, owner, borrower_fail, usd, 1_000_000)?
+    // Extra CORE enables full repayment for borrower_full.
+    fund(mut db, borrower_full, 100)?
+
+    let offer_id = create_offer(
+        mut db, owner, 1000, 30000, 3600, 0, true,
+        bitshares.protocol.TimePointSec { sec_since_epoch: base_time + 3600 }, usd)?
+
+    let deal_full_id = deal_id_from_result(accept_offer(
+        mut db, borrower_full, offer_id, 190, 190, usd, 30000, 0, .Some(1))?)
+    let deal_partial_id = deal_id_from_result(accept_offer(
+        mut db, borrower_partial, offer_id, 190, 190, usd, 30000, 0, .Some(2))?)
+    let deal_none_id = deal_id_from_result(accept_offer(
+        mut db, borrower_none, offer_id, 100, 100, usd, 30000, 0, .None)?)
+    let deal_fail_id = deal_id_from_result(accept_offer(
+        mut db, borrower_fail, offer_id, 50, 50, usd, 30000, 0, .Some(1))?)
+
+    assert db.credit_deals.len() == 4
+    assert db.credit_deal_summaries.len() == 4
+    let offer0 = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert offer0.total_balance == 1000
+    assert offer0.current_balance == 470
+
+    // Move to the auto-disable / repayment time and run the update hook.
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: base_time + 3600 }
+    db.update_credit_offers_and_deals()
+
+    assert db.credit_offers.lookup(offer_id) is .Some(_)
+    let offer1 = db.credit_offers.lookup(offer_id) ?? bitshares.chain.CreditOfferObject {}
+    assert !offer1.enabled
+    assert offer1.total_balance == 856
+    assert offer1.current_balance == 856
+    assert db.credit_deals.len() == 0
+    assert db.credit_deal_summaries.len() == 0
+
+    // borrower_full: 290 CORE, pays 190 + ceil(190 * 3%) = 196, keeps 94 CORE and all collateral.
+    assert db.get_balance(borrower_full, bitshares.protocol.asset_id(0)).amount == 94
+    assert db.get_balance(borrower_full, usd).amount == 1_000_000
+    // borrower_partial: 190 CORE, repays 184 + fee 6 = 190, receives floor(184*170/190) = 164 USD.
+    assert db.get_balance(borrower_partial, bitshares.protocol.asset_id(0)).amount == 0
+    assert db.get_balance(borrower_partial, usd).amount == 1_000_000 - 190 + 184
+    // borrower_none expires: keeps borrowed CORE, loses collateral.
+    assert db.get_balance(borrower_none, bitshares.protocol.asset_id(0)).amount == 100
+    assert db.get_balance(borrower_none, usd).amount == 1_000_000 - 100
+    // borrower_fail cannot cover 50 + fee 2 with 50 balance, so expires.
+    assert db.get_balance(borrower_fail, bitshares.protocol.asset_id(0)).amount == 50
+    assert db.get_balance(borrower_fail, usd).amount == 1_000_000 - 50
+    // Offer owner receives remaining collateral: 6 + 100 + 50.
+    assert db.get_balance(owner, usd).amount == 156
+    let _ = deal_full_id
+    let _ = deal_partial_id
+    let _ = deal_none_id
+    let _ = deal_fail_id
+}
+
+test "credit deal auto repay hardfork gating and update" {
+    let db = bitshares.chain.Database.new()
+    let owner = bitshares.protocol.account_id(0)
+    let borrower = bitshares.protocol.account_id(1)
+    let usd = create_asset(mut db, owner, "USD", 1_000_000_000)?
+    fund(mut db, owner, 1_000_000)?
+    issue(mut db, owner, borrower, usd, 100_000)?
+
+    let offer_id = create_offer(
+        mut db, owner, 10_000, 100, 3600, 0, true,
+        bitshares.protocol.TimePointSec { sec_since_epoch: 10_000 }, usd)?
+
+    // auto_repay is unavailable before core-2595; auto_repay=Some(0) is still an extension.
+    let early = try {
+        let _ = accept_offer(mut db, borrower, offer_id, 100, 100, usd, 100, 0, .Some(0))?; false
+    } catch { _ => true }
+    assert early
+
+    let res = accept_offer(mut db, borrower, offer_id, 100, 100, usd, 100, 0, .None)?
+    let deal_id = deal_id_from_result(res)
+    assert deal_id.is_null() == false
+
+    // Before the hard fork credit_deal_update is rejected.
+    let update_early = bitshares.protocol.CreditDealUpdateOperation {}
+    update_early.account = borrower
+    update_early.deal_id = deal_id
+    update_early.auto_repay = 2
+    let rejected_early = try { let _ = db.apply_operation(.CreditDealUpdate(update_early))?; false } catch { _ => true }
+    assert rejected_early
+
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: bitshares.chain.HARDFORK_CORE_2595_TIME
+    }
+
+    // Invalid auto_repay values and no-op/wrong-account updates are rejected.
+    let invalid = bitshares.protocol.CreditDealUpdateOperation {}
+    invalid.account = borrower
+    invalid.deal_id = deal_id
+    invalid.auto_repay = 3
+    let rejected_invalid = try { let _ = db.apply_operation(.CreditDealUpdate(invalid))?; false } catch { _ => true }
+    assert rejected_invalid
+
+    let same = bitshares.protocol.CreditDealUpdateOperation {}
+    same.account = borrower
+    same.deal_id = deal_id
+    same.auto_repay = 0
+    let rejected_same = try { let _ = db.apply_operation(.CreditDealUpdate(same))?; false } catch { _ => true }
+    assert rejected_same
+
+    let wrong_owner = bitshares.protocol.CreditDealUpdateOperation {}
+    wrong_owner.account = owner
+    wrong_owner.deal_id = deal_id
+    wrong_owner.auto_repay = 1
+    let rejected_owner = try { let _ = db.apply_operation(.CreditDealUpdate(wrong_owner))?; false } catch { _ => true }
+    assert rejected_owner
+
+    let missing = bitshares.protocol.CreditDealUpdateOperation {}
+    missing.account = borrower
+    missing.deal_id = bitshares.protocol.ObjectId { number: deal_id.number + 100 }
+    missing.auto_repay = 1
+    let rejected_missing = try { let _ = db.apply_operation(.CreditDealUpdate(missing))?; false } catch { _ => true }
+    assert rejected_missing
+
+    let valid_update = bitshares.protocol.CreditDealUpdateOperation {}
+    valid_update.account = borrower
+    valid_update.deal_id = deal_id
+    valid_update.auto_repay = 2
+    let _ = db.apply_operation(.CreditDealUpdate(valid_update))?
+    assert (db.credit_deals.lookup(deal_id) ?? bitshares.chain.CreditDealObject {}).auto_repay == 2
+}

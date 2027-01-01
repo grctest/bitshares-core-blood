@@ -155,7 +155,8 @@ test "liquidity pool create deposit exchange withdraw" {
     deposit.amount_a = bitshares.protocol.Asset.new(500_000, bitshares.protocol.asset_id(0))
     deposit.amount_b = bitshares.protocol.Asset.new(1_000_000, usd)
     let _ = db.apply_operation(.LiquidityPoolDeposit(deposit))?
-    assert db.get_balance(acct, share).amount == 500_000
+    // Initial deposit mints max(amount_a, amount_b) shares.
+    assert db.get_balance(acct, share).amount == 1_000_000
     let exchange = bitshares.protocol.LiquidityPoolExchangeOperation {}
     exchange.account = acct
     exchange.pool = pid
@@ -166,13 +167,16 @@ test "liquidity pool create deposit exchange withdraw" {
     let withdraw = bitshares.protocol.LiquidityPoolWithdrawOperation {}
     withdraw.account = acct
     withdraw.pool = pid
-    withdraw.share_amount = bitshares.protocol.Asset.new(500_000, share)
+    withdraw.share_amount = bitshares.protocol.Asset.new(1_000_000, share)
     let _ = db.apply_operation(.LiquidityPoolWithdraw(withdraw))?
     assert db.get_balance(acct, share).amount == 0
 }
 
 test "samet fund create borrow repay delete" {
     let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: bitshares.chain.HARDFORK_CORE_2351_TIME
+    }
     let owner = bitshares.protocol.account_id(0)
     let borrower = bitshares.protocol.account_id(1)
     fund(mut db, owner, 1_000_000)?
@@ -227,6 +231,9 @@ test "ticket create and update" {
 
 test "custom authority create update delete" {
     let db = bitshares.chain.Database.new()
+    let now_sec = bitshares.chain.HARDFORK_BSIP_40_TIME + 100
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now_sec }
+    db.global_property.parameters.extensions.custom_authority_options = .Some(bitshares.protocol.CustomAuthorityOptionsType {})
     let acct = bitshares.protocol.account_id(6)
     let acc_obj = bitshares.chain.AccountObject { id: acct, name: "custom.authority".clone() }
     db.accounts.insert(acct, acc_obj)
@@ -234,7 +241,7 @@ test "custom authority create update delete" {
     ca.account = acct
     ca.enabled = true
     ca.valid_from = bitshares.protocol.TimePointSec { sec_since_epoch: 0 }
-    ca.valid_to = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    ca.valid_to = bitshares.protocol.TimePointSec { sec_since_epoch: now_sec + 1000 }
     ca.operation_type = 0
     let res = db.apply_operation(.CustomAuthorityCreate(ca))?
     let cid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
@@ -271,8 +278,13 @@ test "credit offer accept and repay" {
     create.balance = 500_000
     create.min_deal_amount = 1000
     create.fee_rate = 100
+    create.max_duration_seconds = 100000
     create.enabled = true
     create.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 100000 }
+    create.acceptable_collateral.push((collateral, bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, collateral),
+    }))
     let res = db.apply_operation(.CreditOfferCreate(create))?
     let oid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
     let accept = bitshares.protocol.CreditOfferAcceptOperation {}
@@ -282,7 +294,13 @@ test "credit offer accept and repay" {
     accept.collateral = bitshares.protocol.Asset.new(200_000, collateral)
     accept.max_fee_rate = 1000
     let ares = db.apply_operation(.CreditOfferAccept(accept))?
-    let did = match ares { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
+    let did = match ares {
+        .ExtendableResult(r) => match r.new_objects {
+            .Some(ids) => ids[0],
+            .None => bitshares.protocol.ObjectId { number: 0 },
+        },
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
     assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 600_000
     let repay = bitshares.protocol.CreditDealRepayOperation {}
     repay.account = borrower
@@ -490,12 +508,12 @@ test "margin call matches limit order and refunds leftover collateral" {
     let _ = db.apply_operation(.LimitOrderCreate(lim))?
     assert db.limit_orders.len() == 0
     assert db.call_orders.len() == 1
-    // Borrower1's call order was closed; 10 CORE leftover refunded (100-90 paid out).
-    assert db.get_balance(borrower1, bitshares.protocol.asset_id(0)).amount == 910_000
+    // Borrower1's call order was closed; 40 CORE leftover refunded (100-60 paid out).
+    assert db.get_balance(borrower1, bitshares.protocol.asset_id(0)).amount == 940_000
     // Borrower2 sold 100 MIA and received 60 CORE.
     assert db.get_balance(borrower2, bitshares.protocol.asset_id(0)).amount == 960_000
     assert db.require_dynamic(mia)?.current_supply == 100_000
-    assert db.require_dynamic(mia)?.accumulated_collateral_fees > 0
+    assert db.require_dynamic(mia)?.accumulated_collateral_fees == 0
     let calls = db.call_orders.keys()
     for cid in calls {
         let call = db.call_orders.lookup(cid) ?? bitshares.chain.CallOrderObject {}

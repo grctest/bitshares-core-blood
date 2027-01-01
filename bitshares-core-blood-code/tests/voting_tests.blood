@@ -1,0 +1,489 @@
+// P0.4 voting / maintenance tests: vote tally buffers, delegation and voting
+// power decay, witness/committee ordering, worker votes and budget payouts.
+namespace tests.voting
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+fn account_id(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.account_id(n) }
+
+fn add_stats(
+    mut db: bitshares.chain.Database,
+    acct_id: bitshares.protocol.ObjectId,
+    name: str,
+    is_voting: bool,
+    last_vote: u32
+) -> bitshares.protocol.ObjectId {
+    let stat = bitshares.chain.AccountStatisticsObject {}
+    stat.id = db.next_id(2, bitshares.chain.IMPL_ACCOUNT_STATISTICS_TYPE)
+    stat.owner = acct_id
+    stat.name = name.clone()
+    stat.is_voting = is_voting
+    stat.last_vote_time = bitshares.protocol.TimePointSec { sec_since_epoch: last_vote }
+    let sid = stat.id
+    db.account_stats.insert(sid, stat)
+    sid
+}
+
+fn add_account(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    name: str,
+    core_balance: i64,
+    votes: Vec<bitshares.protocol.VoteId>,
+    is_voting: bool,
+    last_vote: u32
+) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, std.Overflow } {
+    let aid = account_id(idnum)
+    let opt = bitshares.protocol.AccountOptions {}
+    opt.votes = votes.clone()
+    let acct = bitshares.chain.AccountObject {}
+    acct.id = aid
+    acct.name = name.clone()
+    acct.options = opt
+    let sid = add_stats(mut db, aid, name, is_voting, last_vote)
+    acct.statistics = sid
+    db.accounts.insert(aid, acct)
+    if core_balance > 0 {
+        db.adjust_balance(aid, bitshares.protocol.Asset.new(core_balance, bitshares.protocol.asset_id(0)))?
+    }
+    aid
+}
+
+fn add_witness(
+    mut db: bitshares.chain.Database,
+    acct: bitshares.protocol.ObjectId,
+    vote_instance: u32
+) -> bitshares.protocol.ObjectId {
+    let w = bitshares.chain.WitnessObject {}
+    w.id = db.next_id(1, bitshares.protocol.WITNESS_OBJECT_TYPE)
+    w.witness_account = acct
+    w.vote_id = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WITNESS, vote_instance)
+    let wid = w.id
+    db.witnesses.insert(wid, w)
+    wid
+}
+
+fn add_committee(
+    mut db: bitshares.chain.Database,
+    acct: bitshares.protocol.ObjectId,
+    vote_instance: u32
+) -> bitshares.protocol.ObjectId {
+    let c = bitshares.chain.CommitteeMemberObject {}
+    c.id = db.next_id(1, bitshares.protocol.COMMITTEE_MEMBER_OBJECT_TYPE)
+    c.committee_member_account = acct
+    c.vote_id = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_COMMITTEE, vote_instance)
+    let cid = c.id
+    db.committee_members.insert(cid, c)
+    cid
+}
+
+fn add_worker(
+    mut db: bitshares.chain.Database,
+    acct: bitshares.protocol.ObjectId,
+    vote_for_instance: u32,
+    vote_against_instance: u32,
+    daily_pay: i64,
+    worker_type: u32
+) -> bitshares.protocol.ObjectId {
+    let w = bitshares.chain.WorkerObject {}
+    w.id = db.next_id(1, bitshares.protocol.WORKER_OBJECT_TYPE)
+    w.worker_account = acct
+    w.work_begin_date = bitshares.protocol.TimePointSec {}
+    w.work_end_date = bitshares.protocol.TimePointSec.maximum()
+    w.daily_pay = daily_pay
+    w.vote_for = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WORKER, vote_for_instance)
+    w.vote_against = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WORKER, vote_against_instance)
+    if worker_type == 1 {
+        w.worker = .Burn(bitshares.chain.BurnWorkerType {})
+    } else if worker_type == 2 {
+        w.worker = .VestingBalance(bitshares.chain.VestingBalanceWorkerType {})
+    } else {
+        w.worker = .Refund(bitshares.chain.RefundWorkerType {})
+    }
+    let wid = w.id
+    db.workers.insert(wid, w)
+    wid
+}
+
+test "vote tallies count balances orders delegation and witness tie-break" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_000_000 }
+    db.global_property.next_available_vote_id = 20
+
+    let w_acct = account_id(0)
+    // wA has lower object id but higher vote_id instance than wB: equal votes
+    // must sort by vote_id content, not object id.
+    let wA = add_witness(mut db, w_acct, 5)
+    let wB = add_witness(mut db, w_acct, 1)
+    let c1 = add_committee(mut db, w_acct, 2)
+    let wk = add_worker(mut db, w_acct, 3, 9, 1000, 0)
+
+    let wA_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WITNESS, 5)
+    let wB_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WITNESS, 1)
+    let c1_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_COMMITTEE, 2)
+    let wk_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WORKER, 3)
+
+    // Voter V has 1000 CORE and votes for wA, c1 and worker for.
+    let V = add_account(mut db, 10, "voter.v", 1000, [wA_vote.clone(), c1_vote.clone(), wk_vote.clone()], true, 0)?
+    // Voter O has 600 CORE balance + 400 CORE in orders and votes for wB.
+    let O = add_account(mut db, 11, "voter.o", 600, [wB_vote.clone()], true, 0)?
+    let o_stats = db.account_stats.lookup((db.accounts.lookup(O) ?? bitshares.chain.AccountObject {}).statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    o_stats.total_core_in_orders = 400
+    db.account_stats.insert(o_stats.id, o_stats)
+
+    db.update_vote_tallies()
+    db.update_active_witnesses()
+    db.update_active_committee_members()
+    db.update_worker_votes()
+
+    // Maintenance flags updated core_in_balance and cleared the flags.
+    let v_after = db.account_stats.lookup((db.accounts.lookup(V) ?? bitshares.chain.AccountObject {}).statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert v_after.core_in_balance == 1000
+    assert v_after.vp_all == 1000
+    assert v_after.vp_witness == 1000
+    assert v_after.vp_committee == 1000
+    assert v_after.vp_worker == 1000
+    assert v_after.vote_tally_time.sec_since_epoch == 1_000_000
+    let o_after = db.account_stats.lookup((db.accounts.lookup(O) ?? bitshares.chain.AccountObject {}).statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert o_after.core_in_balance == 600
+    // Maintenance flags on account_balances are cleared after being consumed.
+    let bal_ids = db.account_balances.keys()
+    for bid in bal_ids {
+        let abo = db.account_balances.lookup(bid) ?? bitshares.chain.AccountBalanceObject {}
+        assert !abo.maintenance_flag
+    }
+
+    // Tallies: wA and wB tie at 1000; wB has lower vote_id so ranks first.
+    let wA_obj = db.witnesses.lookup(wA) ?? bitshares.chain.WitnessObject {}
+    let wB_obj = db.witnesses.lookup(wB) ?? bitshares.chain.WitnessObject {}
+    assert wA_obj.total_votes == 1000
+    assert wB_obj.total_votes == 1000
+    let active_w = db.global_property.active_witnesses
+    assert active_w.len() == 2
+    assert active_w[0] == wB
+    assert active_w[1] == wA
+    assert db.vote_stake_for(wA_vote).to_i64() == 1000
+
+    let c_obj = db.committee_members.lookup(c1) ?? bitshares.chain.CommitteeMemberObject {}
+    assert c_obj.total_votes == 1000
+    let active_c = db.global_property.active_committee_members
+    assert active_c.len() == 1
+    assert active_c[0] == c1
+
+    let wk_obj = db.workers.lookup(wk) ?? bitshares.chain.WorkerObject {}
+    assert wk_obj.total_votes_for == 1000
+    assert wk_obj.total_votes_against == 0
+    assert db.vote_stake_for(wk_vote).to_i64() == 1000
+
+    // Witness account authority is rebuilt via the vote counter.
+    let witness_acct = db.accounts.lookup(account_id(bitshares.protocol.GRAPHENE_WITNESS_ACCOUNT)) ?? bitshares.chain.AccountObject {}
+    assert witness_acct.active.account_auths.len() == 1
+    let c_acct = db.accounts.lookup(account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT)) ?? bitshares.chain.AccountObject {}
+    let relaxed_acct = db.accounts.lookup(account_id(bitshares.protocol.GRAPHENE_RELAXED_COMMITTEE_ACCOUNT)) ?? bitshares.chain.AccountObject {}
+    assert bitshares.protocol.Authority.eq(c_acct.active, relaxed_acct.active)
+}
+
+test "delegated voting applies hf2103 vote decay to opinion account" {
+    let db = bitshares.chain.Database.new()
+    let now = bitshares.chain.HARDFORK_CORE_2103_TIME + 100_000
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.global_property.next_available_vote_id = 10
+    let w_id = add_witness(mut db, account_id(0), 1)
+    let w_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WITNESS, 1)
+
+    // Proxy account P last voted 360 days + 45 days ago -> one recalc step
+    // (25% voting power removed, 75% remains).
+    let last_p: u32 = now - 360 * 86400 - 45 * 86400
+    let P = add_account(mut db, 20, "proxy.p", 0, [w_vote.clone()], true, last_p)?
+    // Delegator D holds 1000 CORE and delegates to P, voting time is current.
+    let D = add_account(mut db, 21, "delegator.d", 1000, [], true, now)?
+    let d_acct = db.accounts.lookup(D) ?? bitshares.chain.AccountObject {}
+    let upd_d = d_acct.clone()
+    upd_d.options.voting_account = P
+    db.accounts.insert(D, upd_d)
+
+    db.update_vote_tallies()
+    db.update_active_witnesses()
+    // Witness gets 750 (1000 * 75%).
+    let w_obj = db.witnesses.lookup(w_id) ?? bitshares.chain.WitnessObject {}
+    assert w_obj.total_votes == 750
+    let d_stat = db.account_stats.lookup((db.accounts.lookup(D) ?? bitshares.chain.AccountObject {}).statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    // Voting power stats are attributed to the opinion account P, not D.
+    assert d_stat.vp_all == 0
+    let p_stat = db.account_stats.lookup((db.accounts.lookup(P) ?? bitshares.chain.AccountObject {}).statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert p_stat.vp_all == 1000
+    assert p_stat.vp_active == 1000
+    assert p_stat.vp_witness == 750
+    assert p_stat.vp_committee == 750
+    assert p_stat.vp_worker == 750
+    assert p_stat.vote_tally_time.sec_since_epoch == now
+    assert bitshares.chain.Database.vote_stake_for(db, w_vote) == 750
+
+    // Older than full power + total recalc window -> zero voting power.
+    let old_p = now - 360 * 86400 - 7 * 45 * 86400 - 10
+    let p_stat2 = db.account_stats.lookup((db.accounts.lookup(P) ?? bitshares.chain.AccountObject {}).statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    p_stat2.last_vote_time = bitshares.protocol.TimePointSec { sec_since_epoch: old_p }
+    db.account_stats.insert(p_stat2.id, p_stat2)
+    // Reset D voting stats so delegation runs again.
+    let d_stat2 = db.account_stats.lookup(d_stat.id) ?? bitshares.chain.AccountStatisticsObject {}
+    d_stat2.vote_tally_time = bitshares.protocol.TimePointSec {}
+    db.account_stats.insert(d_stat2.id, d_stat2)
+    db.update_vote_tallies()
+    db.update_active_witnesses()
+    let w_obj2 = db.witnesses.lookup(w_id) ?? bitshares.chain.WitnessObject {}
+    assert w_obj2.total_votes == 0
+}
+
+test "worker payouts and budget accounting across worker types" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_000_000
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.last_budget_time = bitshares.protocol.TimePointSec { sec_since_epoch: now - 86400 }
+    let core_supply_before = db.get_core_dynamic_data().current_supply
+    // Two refund workers with equal votes; lower id gets paid first.
+    let w1 = add_worker(mut db, account_id(0), 1, 2, 1000, 0)
+    let w2 = add_worker(mut db, account_id(0), 3, 4, 1000, 0)
+    let w1_obj = db.workers.lookup(w1) ?? bitshares.chain.WorkerObject {}
+    w1_obj.total_votes_for = 100
+    db.workers.insert(w1, w1_obj)
+    let w2_obj = db.workers.lookup(w2) ?? bitshares.chain.WorkerObject {}
+    w2_obj.total_votes_for = 100
+    db.workers.insert(w2, w2_obj)
+    let leftover = db.pay_workers(1500)
+    assert leftover == 0
+    let w1_after = db.workers.lookup(w1) ?? bitshares.chain.WorkerObject {}
+    let w2_after = db.workers.lookup(w2) ?? bitshares.chain.WorkerObject {}
+    match w1_after.worker {
+        .Refund(r) => assert r.total_burned == 1000,
+        _ => assert false,
+    }
+    match w2_after.worker {
+        .Refund(r) => assert r.total_burned == 500,
+        _ => assert false,
+    }
+    assert db.get_core_dynamic_data().current_supply == core_supply_before - 1500
+
+    // Burn worker pays to the null account and increments total_burned.
+    let db2 = bitshares.chain.Database.new()
+    db2.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db2.dynamic_global_property.last_budget_time = bitshares.protocol.TimePointSec { sec_since_epoch: now - 86400 }
+    let null_id = account_id(bitshares.protocol.GRAPHENE_NULL_ACCOUNT)
+    let null_before = db2.get_balance(null_id, bitshares.protocol.asset_id(0)).amount
+    let burn_w = add_worker(mut db2, account_id(0), 5, 6, 1000, 1)
+    let burn_obj = db2.workers.lookup(burn_w) ?? bitshares.chain.WorkerObject {}
+    burn_obj.total_votes_for = 10
+    db2.workers.insert(burn_w, burn_obj)
+    let leftover2 = db2.pay_workers(1000)
+    assert leftover2 == 0
+    assert db2.get_balance(null_id, bitshares.protocol.asset_id(0)).amount == null_before + 1000
+    let burn_after = db2.workers.lookup(burn_w) ?? bitshares.chain.WorkerObject {}
+    match burn_after.worker {
+        .Burn(b) => assert b.total_burned == 1000,
+        _ => assert false,
+    }
+
+    // Vesting worker deposits into its CDD vesting balance without directly
+    // changing supply.
+    let db3 = bitshares.chain.Database.new()
+    db3.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db3.dynamic_global_property.last_budget_time = bitshares.protocol.TimePointSec { sec_since_epoch: now - 86400 }
+    let vbo = bitshares.chain.VestingBalanceObject {}
+    vbo.id = db3.next_id(1, bitshares.protocol.VESTING_BALANCE_OBJECT_TYPE)
+    vbo.owner = account_id(0)
+    vbo.balance = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    vbo.policy = .Cdd(bitshares.chain.CddVestingPolicy {
+        vesting_seconds: 3600,
+        start_claim: bitshares.protocol.TimePointSec {},
+        coin_seconds_earned_last_update: bitshares.protocol.TimePointSec { sec_since_epoch: now },
+    })
+    let vbo_id = vbo.id
+    db3.vesting_balances.insert(vbo_id, vbo)
+    let vw = bitshares.chain.WorkerObject {}
+    vw.id = db3.next_id(1, bitshares.protocol.WORKER_OBJECT_TYPE)
+    vw.worker_account = account_id(0)
+    vw.work_begin_date = bitshares.protocol.TimePointSec {}
+    vw.work_end_date = bitshares.protocol.TimePointSec.maximum()
+    vw.daily_pay = 1000
+    vw.worker = .VestingBalance(bitshares.chain.VestingBalanceWorkerType { balance: vbo_id })
+    vw.vote_for = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WORKER, 7)
+    vw.vote_against = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WORKER, 8)
+    vw.total_votes_for = 10
+    let vw_id = vw.id
+    db3.workers.insert(vw_id, vw)
+    let supply3_before = db3.get_core_dynamic_data().current_supply
+    let _ = db3.pay_workers(1000)
+    let vbo_after = db3.vesting_balances.lookup(vbo_id) ?? bitshares.chain.VestingBalanceObject {}
+    assert vbo_after.balance.amount == 1000
+    assert db3.get_core_dynamic_data().current_supply == supply3_before
+}
+
+test "process budget mints worker pay burns null balance and records leftover" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_000_000
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now + 86400 }
+    db.dynamic_global_property.last_budget_time = bitshares.protocol.TimePointSec { sec_since_epoch: now - 86400 }
+    db.global_property.parameters.witness_pay_per_block = 0
+    db.global_property.parameters.worker_budget_per_day = 1000
+    let null_id = account_id(bitshares.protocol.GRAPHENE_NULL_ACCOUNT)
+    let null_before = db.get_balance(null_id, bitshares.protocol.asset_id(0)).amount
+    let supply_before = db.get_core_dynamic_data().current_supply
+    let burn_w = add_worker(mut db, account_id(0), 1, 2, 1000, 1)
+    let burn_obj = db.workers.lookup(burn_w) ?? bitshares.chain.WorkerObject {}
+    burn_obj.total_votes_for = 100
+    db.workers.insert(burn_w, burn_obj)
+    db.process_budget()
+    let budget_ids = db.budgets.keys()
+    let rec_obj = db.budgets.lookup(budget_ids[budget_ids.len() - 1]) ?? bitshares.chain.BudgetRecordObject {}
+    assert rec_obj.record.worker_budget == 1000
+    assert rec_obj.record.witness_budget == 0
+    assert rec_obj.record.leftover_worker_funds == 0
+    assert rec_obj.record.supply_delta == 1000
+    assert db.get_core_dynamic_data().current_supply == supply_before + 1000
+    assert db.get_balance(null_id, bitshares.protocol.asset_id(0)).amount == null_before + 1000
+
+    // No workers: worker budget is recorded as leftover and supply is unchanged.
+    let db2 = bitshares.chain.Database.new()
+    db2.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db2.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now + 86400 }
+    db2.dynamic_global_property.last_budget_time = bitshares.protocol.TimePointSec { sec_since_epoch: now - 86400 }
+    db2.global_property.parameters.witness_pay_per_block = 0
+    db2.global_property.parameters.worker_budget_per_day = 1000
+    let supply2_before = db2.get_core_dynamic_data().current_supply
+    db2.process_budget()
+    let b2_ids = db2.budgets.keys()
+    let rec2 = db2.budgets.lookup(b2_ids[b2_ids.len() - 1]) ?? bitshares.chain.BudgetRecordObject {}
+    assert rec2.record.worker_budget == 1000
+    assert rec2.record.leftover_worker_funds == 1000
+    assert rec2.record.supply_delta == 0
+    assert db2.get_core_dynamic_data().current_supply == supply2_before
+}
+
+test "worker vote against cutoff and account vote validation" {
+    let db = bitshares.chain.Database.new()
+    let before_607: u32 = bitshares.chain.HARDFORK_607_TIME - 100
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: before_607 }
+    db.global_property.next_available_vote_id = 10
+    let wk = add_worker(mut db, account_id(0), 1, 2, 1000, 0)
+    let for_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WORKER, 1)
+    let against_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WORKER, 2)
+    let _ = add_account(mut db, 30, "worker.opponent", 1000, [against_vote.clone()], true, 0)?
+    db.update_vote_tallies()
+    db.update_worker_votes()
+    let wk_before = db.workers.lookup(wk) ?? bitshares.chain.WorkerObject {}
+    assert wk_before.total_votes_for == 0
+    assert wk_before.total_votes_against == 1000
+    assert wk_before.approving_stake() == -1000
+
+    // After HARDFORK_607 the against tally is ignored.
+    let after_607: u32 = bitshares.chain.HARDFORK_CORE_143_TIME + 100
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: after_607 }
+    db.update_vote_tallies()
+    db.update_worker_votes()
+    let wk_after = db.workers.lookup(wk) ?? bitshares.chain.WorkerObject {}
+    assert wk_after.total_votes_for == 0
+    assert wk_after.total_votes_against == 0
+    assert wk_after.approving_stake() == 0
+
+    // Vote validation: voting against a worker is forbidden after 607;
+    // voting for a non-existent witness fails after CORE-143.
+    let opts_bad_against = bitshares.protocol.AccountOptions {}
+    opts_bad_against.votes = [against_vote.clone()]
+    opts_bad_against.num_witness = 0
+    let rejected_against = !try { bitshares.chain.verify_account_votes(db, opts_bad_against.clone())?; true } catch { _ => false }
+    assert rejected_against
+    let opts_bad_for = bitshares.protocol.AccountOptions {}
+    opts_bad_for.votes = [for_vote.clone()]
+    bitshares.chain.verify_account_votes(db, opts_bad_for)?
+    let missing_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WITNESS, 9)
+    let opts_missing = bitshares.protocol.AccountOptions {}
+    opts_missing.votes = [missing_vote]
+    let rejected_missing = !try { bitshares.chain.verify_account_votes(db, opts_missing)?; true } catch { _ => false }
+    assert rejected_missing
+}
+
+test "account update records last vote time and toggles voting flag" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = bitshares.chain.HARDFORK_CORE_143_TIME + 1000
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.global_property.next_available_vote_id = 10
+    let w = add_witness(mut db, account_id(0), 1)
+    let w_vote = (db.witnesses.lookup(w) ?? bitshares.chain.WitnessObject {}).vote_id
+    let V = add_account(mut db, 40, "voting.updater", 1000, [], false, 0)?
+
+    let opt = bitshares.protocol.AccountOptions {}
+    opt.votes = [w_vote.clone()]
+    let upd = bitshares.protocol.AccountUpdateOperation {}
+    upd.account = V
+    upd.new_options = .Some(opt)
+    let _ = db.apply_operation(.AccountUpdate(upd))?
+    let v_acct = db.accounts.lookup(V) ?? bitshares.chain.AccountObject {}
+    let v_stat = db.account_stats.lookup(v_acct.statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert v_stat.is_voting
+    assert v_stat.last_vote_time.sec_since_epoch == now
+
+    // Changing the voting proxy updates the timestamp and voting flag as well.
+    let later: u32 = now + 500
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: later }
+    let opt2 = bitshares.protocol.AccountOptions {}
+    opt2.voting_account = account_id(bitshares.protocol.GRAPHENE_PROXY_TO_SELF_ACCOUNT)
+    opt2.votes = []
+    let upd2 = bitshares.protocol.AccountUpdateOperation {}
+    upd2.account = V
+    upd2.new_options = .Some(opt2)
+    let _ = db.apply_operation(.AccountUpdate(upd2))?
+    let v_stat2 = db.account_stats.lookup(v_acct.statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert !v_stat2.is_voting
+    assert v_stat2.last_vote_time.sec_since_epoch == later
+}
+
+test "pob activated vote tally skips accounts without pob or inactive tickets" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_000_000 }
+    db.dynamic_global_property.total_pob = 1
+    db.global_property.next_available_vote_id = 10
+    let _ = add_witness(mut db, account_id(0), 1)
+    let wk = add_worker(mut db, account_id(0), 2, 3, 1000, 0)
+    let w_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WITNESS, 1)
+    let wk_vote = bitshares.protocol.VoteId.new(bitshares.protocol.VOTE_TYPE_WORKER, 2)
+    // Account A has a PoB ticket and votes for both witness and worker.
+    let A = add_account(mut db, 50, "pob.holder", 1000, [w_vote.clone(), wk_vote.clone()], true, 0)?
+    let a_acct = db.accounts.lookup(A) ?? bitshares.chain.AccountObject {}
+    let a_stat = db.account_stats.lookup(a_acct.statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    a_stat.total_core_pob = 100
+    a_stat.total_pob_value = 200
+    db.account_stats.insert(a_stat.id, a_stat)
+    // Account B has no PoB/inactive tickets and must be ignored while PoB is active.
+    let _ = add_account(mut db, 51, "no.pob", 500, [w_vote.clone(), wk_vote.clone()], true, 0)?
+    db.update_vote_tallies()
+    db.update_active_witnesses()
+    db.update_worker_votes()
+    // A: worker stake = 0 (PoB) + 1000 core balance + (200 - 100) = 1100.
+    let wk_obj = db.workers.lookup(wk) ?? bitshares.chain.WorkerObject {}
+    assert wk_obj.total_votes_for == 1100
+    let w_ids = db.witnesses.keys()
+    let w_obj = db.witnesses.lookup(w_ids[0]) ?? bitshares.chain.WitnessObject {}
+    assert w_obj.total_votes == 1100
+}
+
+test "process budget applies witness pay and rolls unused witness budget" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_000_000
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now + 86400 }
+    db.dynamic_global_property.last_budget_time = bitshares.protocol.TimePointSec { sec_since_epoch: now - 86400 }
+    db.dynamic_global_property.witness_budget = 500
+    db.global_property.parameters.witness_pay_per_block = 1
+    db.global_property.parameters.worker_budget_per_day = 0
+    let supply_before = db.get_core_dynamic_data().current_supply
+    db.process_budget()
+    // interval 86400 / block_interval 5 = 17280 blocks.
+    let budget_ids = db.budgets.keys()
+    let rec = db.budgets.lookup(budget_ids[budget_ids.len() - 1]) ?? bitshares.chain.BudgetRecordObject {}
+    assert rec.record.witness_budget == 17280
+    assert rec.record.requested_witness_budget == 17280
+    assert rec.record.from_unused_witness_budget == 500
+    assert rec.record.supply_delta == 17280 - 500
+    assert db.get_core_dynamic_data().current_supply == supply_before + 16780
+    assert db.dynamic_global_property.witness_budget == 17280
+}

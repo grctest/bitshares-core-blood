@@ -369,4 +369,371 @@ pub fn compute_liquidity_pool_ticker(
 
 pub fn MarketHistoryPlugin.plugin_set_program_options(p: MarketHistoryPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("market-history", "".clone()); m.insert("bucket-size", "".clone()); m }
 pub fn MarketHistoryPlugin.cleanup(p: MarketHistoryPlugin) -> () { let _ = p }
-pub fn MarketHistoryPlugin.on_applied_block(p: MarketHistoryPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }
+
+// ---------------------------------------------------------------------------
+// P3: incremental market-history state (C++ update_market_histories).
+//
+// C++ `market_history_plugin_impl::update_market_histories(const signed_block&)`
+// walks the block's applied operations, runs `operation_process_fill_order` on
+// every fill_order_operation (order-history object creation + rolling deletion,
+// ticker update, bucket update) and then rolls the 24h ticker window forward.
+// ---------------------------------------------------------------------------
+
+// C++ volume fields are `share_type` / `uint128_t` updated with a comment
+// "ignore overflow" / "ignore underflow"; Blood arithmetic traps, so clamp.
+fn mh_sat_add(a: i64, b: i64) -> i64 {
+    if b > 0i64 {
+        let head = 9223372036854775807i64
+        if a > head - b { return head }
+    } else if b < 0i64 {
+        let low = 0i64 - 9223372036854775807i64 - 1i64
+        if a < low - b { return low }
+    }
+    a + b
+}
+
+fn mh_sat_sub(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a < 0i64 - 9223372036854775807i64 - 1i64 + b { return 0i64 }
+    a - b
+}
+
+fn mh_pair(
+    a: bitshares.protocol.ObjectId,
+    b: bitshares.protocol.ObjectId
+) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) {
+    if b < a { (b, a) } else { (a, b) }
+}
+
+fn mh_find_ticker_id(
+    db: bitshares.chain.Database,
+    base: bitshares.protocol.ObjectId,
+    quote: bitshares.protocol.ObjectId
+) -> Option<bitshares.protocol.ObjectId> {
+    let ids = db.market_tickers.keys()
+    for id in ids {
+        let t = db.market_tickers.lookup(id) ?? bitshares.market_history.MarketTickerObject {}
+        if t.base == base && t.quote == quote { return .Some(id) }
+    }
+    .None
+}
+
+fn mh_bucket_eq(
+    b: bitshares.market_history.BucketObject,
+    base: bitshares.protocol.ObjectId,
+    quote: bitshares.protocol.ObjectId,
+    seconds: u32,
+    open_sec: u64
+) -> bool {
+    b.base == base && b.quote == quote && b.seconds == seconds
+        && b.key.sec_since_epoch.to_u64() == open_sec
+}
+
+// C++ `operation_process_fill_order::operator()(const fill_order_operation&)`.
+fn mh_process_fill_order(
+    mut db: bitshares.chain.Database,
+    p: MarketHistoryPlugin,
+    now: bitshares.protocol.TimePointSec,
+    o: bitshares.protocol.FillOrderOperation
+) -> () {
+    let (kb, kq) = mh_pair(o.pays.asset_id, o.receives.asset_id)
+
+    // To save new filled order data: history_key ordered by (base, quote, sequence)
+    // and lower_bound() on sequence = INT64_MIN yields the smallest sequence that
+    // exists for the market, so the new record gets one less (or 0 when empty).
+    let have_seq = false
+    let min_seq: i64 = 0
+    let all_ids = db.order_history_objects.keys()
+    for id in all_ids {
+        let hi = db.order_history_objects.lookup(id) ?? bitshares.market_history.OrderHistoryObject {}
+        if hi.key_base == kb && hi.key_quote == kq {
+            if !have_seq || hi.sequence < min_seq { min_seq = hi.sequence; have_seq = true }
+        }
+    }
+    let sequence: i64 = if have_seq { min_seq - 1i64 } else { 0i64 }
+
+    let ho = bitshares.market_history.OrderHistoryObject {}
+    ho.id = db.next_id(5, 0)
+    ho.key_base = kb
+    ho.key_quote = kq
+    ho.order_id = o.order_id
+    ho.sequence = sequence
+    ho.time = now
+    ho.op = o.clone()
+    let new_id = ho.id
+    let new_obj = ho
+    db.order_history_objects.insert(new_obj.id, new_obj)
+
+    // save a reference to market ticker meta object
+    if !db.have_market_ticker_meta {
+        db.have_market_ticker_meta = true
+        db.market_ticker_meta = bitshares.market_history.MarketTickerMetaObject {
+            rolling_min_order_his_id: new_id,
+            skip_min_order_his_id: false,
+        }
+    }
+
+    // To remove old filled order data
+    let max_records = p.max_order_his_records_per_market
+    let cut_seq = mh_sat_add(sequence, max_records.to_i64())
+    let have_itr = false
+    let itr_seq: i64 = 0
+    let id_keys = db.order_history_objects.keys()
+    for id in id_keys {
+        let hi = db.order_history_objects.lookup(id) ?? bitshares.market_history.OrderHistoryObject {}
+        if hi.key_base == kb && hi.key_quote == kq && hi.sequence >= cut_seq {
+            if !have_itr || hi.sequence < itr_seq { itr_seq = hi.sequence; have_itr = true }
+        }
+    }
+    if have_itr {
+        let max_seconds = p.max_order_his_seconds_per_market
+        // fc::time_point_sec min_time; if (min_time + max_seconds < now) min_time = now - max_seconds;
+        let now_u = now.sec_since_epoch.to_u64()
+        let min_time: u64 = if now_u > max_seconds { now_u - max_seconds } else { 0u64 }
+        // by_market_time composite key: base asc, quote asc, time DESC, sequence asc.
+        // lower_bound((base, quote, min_time)) is the entry with the largest time
+        // not above min_time, and for equal times the smallest sequence.
+        let have_time_itr = false
+        let time_itr_time: u64 = 0
+        let time_itr_seq: i64 = 0
+        let time_keys = db.order_history_objects.keys()
+        for id in time_keys {
+            let hi = db.order_history_objects.lookup(id) ?? bitshares.market_history.OrderHistoryObject {}
+            if hi.key_base == kb && hi.key_quote == kq {
+                let t = hi.time.sec_since_epoch.to_u64()
+                if t <= min_time {
+                    if !have_time_itr || t > time_itr_time
+                        || (t == time_itr_time && hi.sequence < time_itr_seq) {
+                        have_time_itr = true
+                        time_itr_time = t
+                        time_itr_seq = hi.sequence
+                    }
+                }
+            }
+        }
+        if have_time_itr {
+            let to_remove: Vec<bitshares.protocol.ObjectId> = []
+            let scan_keys = db.order_history_objects.keys()
+            for id in scan_keys {
+                let hi = db.order_history_objects.lookup(id) ?? bitshares.market_history.OrderHistoryObject {}
+                if hi.key_base == kb && hi.key_quote == kq {
+                    if itr_seq >= time_itr_seq {
+                        // remove everything from `itr` on (sequence order)
+                        if hi.sequence >= itr_seq { to_remove.push(id) }
+                    } else {
+                        // remove everything from `time_itr` on in by_market_time order
+                        let t = hi.time.sec_since_epoch.to_u64()
+                        if t < time_itr_time
+                            || (t == time_itr_time && hi.sequence >= time_itr_seq) {
+                            to_remove.push(id)
+                        }
+                    }
+                }
+            }
+            for rid in to_remove { let _ = db.order_history_objects.remove(rid) }
+        }
+    }
+
+    // To update ticker data and buckets data, only update for maker orders
+    if !o.is_maker { return }
+
+    // price trade_price = o.pays / o.receives;
+    let trade_price = bitshares.protocol.Price { base: o.pays, quote: o.receives }
+    let tp = if kb == o.pays.asset_id && kq == o.receives.asset_id {
+        trade_price
+    } else {
+        bitshares.protocol.Price.invert(trade_price)
+    }
+    let fill_price = o.fill_price
+    let fp = if fill_price.base.asset_id > fill_price.quote.asset_id {
+        bitshares.protocol.Price.invert(fill_price)
+    } else { fill_price }
+
+    // To update ticker data
+    match mh_find_ticker_id(db, kb, kq) {
+        .None => {
+            let mt = bitshares.market_history.MarketTickerObject {}
+            mt.id = db.next_id(5, 2)
+            mt.base = kb
+            mt.quote = kq
+            mt.last_day_base = 0
+            mt.last_day_quote = 0
+            mt.latest_base = fp.base.amount
+            mt.latest_quote = fp.quote.amount
+            mt.base_volume = tp.base.amount
+            mt.quote_volume = tp.quote.amount
+            mt.latest = fp
+            db.market_tickers.insert(mt.id, mt)
+        },
+        .Some(id) => {
+            let mt = db.market_tickers.lookup(id) ?? bitshares.market_history.MarketTickerObject {}
+            mt.latest_base = fp.base.amount
+            mt.latest_quote = fp.quote.amount
+            mt.base_volume = mh_sat_add(mt.base_volume, tp.base.amount)
+            mt.quote_volume = mh_sat_add(mt.quote_volume, tp.quote.amount)
+            mt.latest = fp
+            db.market_tickers.insert(id, mt)
+        },
+    }
+
+    // To update buckets data
+    if p.max_history == 0 { return }
+    if p.buckets.len() == 0 { return }
+    for bucket in p.buckets {
+        let bucket_num = now.sec_since_epoch.to_u64() / bucket.to_u64()
+        let cutoff: u64 = if bucket_num > p.max_history {
+            bucket.to_u64() * (bucket_num - p.max_history)
+        } else { 0u64 }
+        let open_sec = bucket_num * bucket.to_u64()
+
+        let found_idx: u64 = 0
+        let have = false
+        let bi: u64 = 0
+        while bi < db.market_buckets.len() {
+            if mh_bucket_eq(db.market_buckets[bi], kb, kq, bucket, open_sec) {
+                found_idx = bi
+                have = true
+                break
+            }
+            bi += 1
+        }
+        if !have {
+            // create new bucket
+            let b = bitshares.market_history.BucketObject {}
+            b.id = db.next_id(5, 1)
+            b.base = kb
+            b.quote = kq
+            b.seconds = bucket
+            b.key = bitshares.protocol.TimePointSec { sec_since_epoch: open_sec.to_u32() }
+            b.base_volume = tp.base.amount
+            b.quote_volume = tp.quote.amount
+            b.open = fp
+            b.close = fp
+            b.high = fp
+            b.low = fp
+            db.market_buckets.push(b)
+        } else {
+            // update existing bucket
+            let b = db.market_buckets[found_idx].clone()
+            b.base_volume = mh_sat_add(b.base_volume, tp.base.amount)
+            b.quote_volume = mh_sat_add(b.quote_volume, tp.quote.amount)
+            b.close = fp
+            if bitshares.protocol.Price.lt_price(b.high, fp) { b.high = fp }
+            if bitshares.protocol.Price.gt_price(b.low, fp) { b.low = fp }
+            db.market_buckets[found_idx] = b
+        }
+
+        // remove old buckets for this (market, bucket size)
+        let kept: Vec<bitshares.market_history.BucketObject> = []
+        let ri: u64 = 0
+        while ri < db.market_buckets.len() {
+            let b = db.market_buckets[ri].clone()
+            let old = b.base == kb && b.quote == kq && b.seconds == bucket
+                && b.key.sec_since_epoch.to_u64() < cutoff
+            if !old { kept.push(b) }
+            ri += 1
+        }
+        db.market_buckets = kept
+    }
+}
+
+// C++ market_history_plugin_impl::update_market_histories tail: roll the 24h
+// ticker window forward over the order-history records that just aged out.
+pub fn MarketHistoryPlugin.rollout_ticker_window(mut p: MarketHistoryPlugin, mut db: bitshares.chain.Database) -> () {
+    if !db.have_market_ticker_meta { return }
+    let now_u = db.current_block_time.sec_since_epoch.to_u64()
+    let last_day: u64 = if now_u > 86400 { now_u - 86400 } else { 0u64 }
+    let mut_meta = db.market_ticker_meta.clone()
+    let mut_skip = mut_meta.skip_min_order_his_id
+    let mut_last_id = mut_meta.rolling_min_order_his_id
+
+    // by_id order
+    let ids = db.order_history_objects.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    let start_idx: u64 = 0
+    let found_start = false
+    let si: u64 = 0
+    while si < ids.len() {
+        if ids[si] == mut_meta.rolling_min_order_his_id { start_idx = si; found_start = true; break }
+        si += 1
+    }
+    if !found_start { return }
+
+    let idx = start_idx
+    while idx < ids.len() {
+        let ho = db.order_history_objects.lookup(ids[idx]) ?? bitshares.market_history.OrderHistoryObject {}
+        if ho.time.sec_since_epoch.to_u64() >= last_day { break }
+        let o = ho.op.clone()
+        if mut_skip && ho.id == mut_meta.rolling_min_order_his_id {
+            mut_skip = false
+        } else if o.is_maker {
+            let (kb, kq) = mh_pair(o.pays.asset_id, o.receives.asset_id)
+            let trade_price = bitshares.protocol.Price { base: o.pays, quote: o.receives }
+            let tp = if kb == o.pays.asset_id && kq == o.receives.asset_id {
+                trade_price
+            } else {
+                bitshares.protocol.Price.invert(trade_price)
+            }
+            let fill_price = o.fill_price
+            let fp = if fill_price.base.asset_id > fill_price.quote.asset_id {
+                bitshares.protocol.Price.invert(fill_price)
+            } else { fill_price }
+            match mh_find_ticker_id(db, kb, kq) {
+                .Some(tid) => {
+                    let mt = db.market_tickers.lookup(tid) ?? bitshares.market_history.MarketTickerObject {}
+                    mt.last_day_base = fp.base.amount
+                    mt.last_day_quote = fp.quote.amount
+                    mt.base_volume = mh_sat_sub(mt.base_volume, tp.base.amount)
+                    mt.quote_volume = mh_sat_sub(mt.quote_volume, tp.quote.amount)
+                    db.market_tickers.insert(tid, mt)
+                },
+                .None => (),
+            }
+        }
+        mut_last_id = ho.id
+        idx += 1
+    }
+
+    // update meta
+    if idx < ids.len() {
+        if ids[idx] != db.market_ticker_meta.rolling_min_order_his_id {
+            mut_meta.rolling_min_order_his_id = ids[idx]
+            mut_meta.skip_min_order_his_id = false
+            db.market_ticker_meta = mut_meta
+        }
+    } else {
+        if !db.market_ticker_meta.skip_min_order_his_id
+            || mut_last_id != db.market_ticker_meta.rolling_min_order_his_id {
+            mut_meta.rolling_min_order_his_id = mut_last_id
+            mut_meta.skip_min_order_his_id = true
+            db.market_ticker_meta = mut_meta
+        }
+    }
+}
+
+// C++ market_history_plugin_impl::update_market_histories(const signed_block&).
+pub fn MarketHistoryPlugin.update_market_histories(mut p: MarketHistoryPlugin, mut db: bitshares.chain.Database) -> () {
+    let now = if db.current_block_time.sec_since_epoch != 0 {
+        db.current_block_time
+    } else { db.head_block_time() }
+
+    // The plugin reacts to the operations applied for this block; Blood keeps
+    // them in the operation_history map keyed by object id.
+    let ids = db.operation_history.keys()
+    ids.sort_by { a, b => a.number.cmp(b.number) }
+    for id in ids {
+        if id.number <= db.market_history_last_op_id { continue }
+        let oh = db.operation_history.lookup(id) ?? bitshares.chain.OperationHistoryObject {}
+        if oh.block_num != db.current_block_num { continue }
+        db.market_history_last_op_id = id.number
+        match oh.op {
+            .FillOrder(o) => mh_process_fill_order(mut db, p, now, o),
+            _ => (),
+        }
+    }
+    p.rollout_ticker_window(mut db)
+}
+
+pub fn MarketHistoryPlugin.on_applied_block(mut p: MarketHistoryPlugin, mut db: bitshares.chain.Database) {
+    p.update_market_histories(mut db)
+}
+

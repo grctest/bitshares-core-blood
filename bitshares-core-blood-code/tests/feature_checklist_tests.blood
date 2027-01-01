@@ -128,7 +128,7 @@ test "global settlement and settlement fund payout" {
     feed.asset_id = mia
     feed.feed = bitshares.protocol.PriceFeed {
         settlement_price: bitshares.protocol.Price {
-            base: bitshares.protocol.Asset.new(1, mia),
+            base: bitshares.protocol.Asset.new(2, mia),
             quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
         },
         core_exchange_rate: bitshares.protocol.Price {
@@ -210,23 +210,25 @@ test "withdraw permissions vesting balances workers and governance accounts" {
     let from = bitshares.protocol.account_id(0)
     let to = bitshares.protocol.account_id(1)
     fund_core(mut db, from, 1_000_000)?
+    fund_core(mut db, to, 1_000_000)?
     let wp = bitshares.protocol.WithdrawPermissionCreateOperation {}
     wp.withdraw_from_account = from
     wp.authorized_account = to
     wp.withdrawal_limit = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
     wp.withdrawal_period_sec = 100
     wp.periods_until_expiration = 10
-    wp.period_start_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    wp.period_start_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1050 }
     let wres = db.apply_operation(.WithdrawPermissionCreate(wp))?
     let wpid = match wres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
     assert db.withdraw_permissions.len() == 1
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1050 }
     let claim = bitshares.protocol.WithdrawPermissionClaimOperation {}
     claim.withdraw_permission = wpid
     claim.withdraw_from_account = from
     claim.withdraw_to_account = to
     claim.amount_to_withdraw = bitshares.protocol.Asset.new(10_000, bitshares.protocol.asset_id(0))
     let _ = db.apply_operation(.WithdrawPermissionClaim(claim))?
-    assert db.get_balance(to, bitshares.protocol.asset_id(0)).amount == 10_000
+    assert db.get_balance(to, bitshares.protocol.asset_id(0)).amount == 1_010_000
     let del = bitshares.protocol.WithdrawPermissionDeleteOperation {}
     del.withdraw_from_account = from
     del.authorized_account = to
@@ -249,7 +251,7 @@ test "withdraw permissions vesting balances workers and governance accounts" {
     assert vbo.balance.amount == 0
     let worker = bitshares.protocol.WorkerCreateOperation {}
     worker.owner = from
-    worker.work_begin_date = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    worker.work_begin_date = bitshares.protocol.TimePointSec { sec_since_epoch: 1050 }
     worker.work_end_date = bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }
     worker.daily_pay = 1000
     worker.name = "worker".clone()
@@ -272,6 +274,9 @@ test "withdraw permissions vesting balances workers and governance accounts" {
 
 test "custom authorities restrictions tickets and modern objects" {
     let db = bitshares.chain.Database.new()
+    let now_sec = bitshares.chain.HARDFORK_BSIP_40_TIME + 100
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now_sec }
+    db.global_property.parameters.extensions.custom_authority_options = .Some(bitshares.protocol.CustomAuthorityOptionsType {})
     let acct = bitshares.protocol.account_id(6)
     db.accounts.insert(acct, bitshares.chain.AccountObject { id: acct, name: "custom.authority".clone() })
     let other = bitshares.protocol.account_id(1)
@@ -280,7 +285,7 @@ test "custom authorities restrictions tickets and modern objects" {
     ca.account = acct
     ca.enabled = true
     ca.valid_from = bitshares.protocol.TimePointSec { sec_since_epoch: 0 }
-    ca.valid_to = bitshares.protocol.TimePointSec { sec_since_epoch: 2_000_000_000 }
+    ca.valid_to = bitshares.protocol.TimePointSec { sec_since_epoch: now_sec + 86400 }
     ca.operation_type = 0
     let auth = bitshares.protocol.Authority {}
     auth.weight_threshold = 1
@@ -301,7 +306,7 @@ test "custom authorities restrictions tickets and modern objects" {
     let _ = db.apply_operation(.CustomAuthorityDelete(cd))?
     assert db.custom_authorities.len() == 0
     let restr = bitshares.protocol.Restriction {}
-    restr.member_index = 0
+    restr.member_index = 1
     restr.restriction_type = bitshares.protocol.FUNC_EQ
     restr.argument = .IdArg(other)
     let tr = bitshares.protocol.TransferOperation {}
@@ -341,7 +346,11 @@ test "custom authorities restrictions tickets and modern objects" {
     offer.min_deal_amount = 1000
     offer.fee_rate = 100
     offer.enabled = true
-    offer.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 2_000_000_000 }
+    offer.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: now_sec + 100000 }
+    offer.acceptable_collateral.push((usd, bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, usd),
+    }))
     let ores = db.apply_operation(.CreditOfferCreate(offer))?
     let oid = match ores { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
     let ou = bitshares.protocol.CreditOfferUpdateOperation {}
@@ -355,6 +364,9 @@ test "custom authorities restrictions tickets and modern objects" {
     od.offer_id = oid
     let _ = db.apply_operation(.CreditOfferDelete(od))?
     assert db.credit_offers.len() == 0
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: bitshares.chain.HARDFORK_CORE_2351_TIME
+    }
     let sf = bitshares.protocol.SametFundCreateOperation {}
     sf.owner_account = acct
     sf.asset_type = bitshares.protocol.asset_id(0)
@@ -397,7 +409,7 @@ test "htlc extend then maintenance refund" {
     let obj = db.htlc_objects.lookup(hid) ?? bitshares.chain.HtlcObject {}
     assert obj.conditions.expiration.sec_since_epoch == 1110
     db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1200 }
-    db.clear_expired_htlcs()
+    db.clear_expired_htlcs()?
     assert db.htlc_objects.len() == 0
     assert db.get_balance(from, bitshares.protocol.asset_id(0)).amount == 100_000
 }
@@ -409,18 +421,27 @@ test "confidential blind transfer bookkeeping" {
     let op = bitshares.protocol.TransferToBlindOperation {}
     op.amount = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
     op.from = acct
+    let bf = bitshares.protocol.BlindFactor {}
+    bf.value[0] = 1
+    let comm = match bitshares.protocol.blind(bf.value, 50_000) {
+        .Some(c) => c,
+        .None => fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "blind"),
+    }
+    op.blinding_factor = bf.clone()
     let out = bitshares.protocol.BlindOutput {}
-    out.commitment = bitshares.protocol.Commitment { value: [7; 33] }
+    out.commitment = bitshares.protocol.Commitment { value: comm }
     op.outputs = [out]
     let _ = db.apply_operation(.TransferToBlind(op))?
     assert db.blinded_balances.len() == 1
     assert db.get_balance(acct, bitshares.protocol.asset_id(0)).amount == 950_000
     assert db.require_dynamic(bitshares.protocol.asset_id(0))?.confidential_supply == 50_000
     let back = bitshares.protocol.TransferFromBlindOperation {}
+    back.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
     back.amount = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
     back.to = acct
+    back.blinding_factor = bf
     let inp = bitshares.protocol.BlindInput {}
-    inp.commitment = bitshares.protocol.Commitment { value: [7; 33] }
+    inp.commitment = bitshares.protocol.Commitment { value: comm }
     back.inputs = [inp]
     let _ = db.apply_operation(.TransferFromBlind(back))?
     assert db.blinded_balances.len() == 0

@@ -1,0 +1,856 @@
+// P1.1 persistence tests: block database round-trip serialization.
+namespace tests.persistence
+
+fn block_at(n: u32) -> bitshares.protocol.SignedBlock {
+    let b = bitshares.protocol.SignedBlock {}
+    b.header.header.previous.bytes[0] = ((n - 1) >> 24 & 0xff).to_u8()
+    b.header.header.previous.bytes[1] = ((n - 1) >> 16 & 0xff).to_u8()
+    b.header.header.previous.bytes[2] = ((n - 1) >> 8 & 0xff).to_u8()
+    b.header.header.previous.bytes[3] = ((n - 1) & 0xff).to_u8()
+    b.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 + n }
+    b.header.header.witness = bitshares.protocol.account_id(1)
+    b
+}
+
+test "block database saves and loads index and block payloads" {
+    let db = bitshares.chain.BlockDatabase {}
+    db.open("/tmp/blocks")
+    let b1 = block_at(1)
+    let b2 = block_at(2)
+    let b3 = block_at(3)
+    let id1 = bitshares.protocol.SignedBlockHeader.id(b1.header)
+    let id2 = bitshares.protocol.SignedBlockHeader.id(b2.header)
+    let id3 = bitshares.protocol.SignedBlockHeader.id(b3.header)
+    db.store(bitshares.protocol.Ripemd160 {}, b1.clone())
+    db.store(bitshares.protocol.Ripemd160 {}, b2.clone())
+    db.store(bitshares.protocol.Ripemd160 {}, b3.clone())
+    db.remove(id2)
+    let bytes = db.save_to_bytes()
+    let db2 = bitshares.chain.BlockDatabase.load_from_bytes(bytes)?
+    assert db2.is_open
+    match db2.index.lookup(1) {
+        .Some(e) => assert e.block_size.to_u64() == bitshares.protocol.pack_signed_block_bytes(b1).len(),
+        .None => assert false,
+    }
+    assert db2.blocks_written == db.blocks_written
+    assert db2.total_block_size() == db.total_block_size()
+    assert db2.contains(id1)
+    assert !db2.contains(id2)
+    assert db2.contains(id3)
+    assert db2.fetch_block_id(1)? == id1
+    assert db2.fetch_block_id(3)? == id3
+    assert db2.fetch_by_number(2) is .None
+    match db2.fetch_by_number(1) {
+        .Some(blk) => assert bitshares.protocol.pack_signed_block_bytes(blk) == bitshares.protocol.pack_signed_block_bytes(b1),
+        .None => assert false,
+    }
+    match db2.fetch_by_id(id3) {
+        .Some(blk) => assert bitshares.protocol.pack_signed_block_bytes(blk) == bitshares.protocol.pack_signed_block_bytes(b3),
+        .None => assert false,
+    }
+    match db2.last_id() {
+        .Some(id) => assert id == id3,
+        .None => assert false,
+    }
+    assert db2.id_to_num.lookup(id1) is .Some(_)
+    assert db2.id_to_num.lookup(id2) is .None
+}
+
+test "block database load rejects bad magic and truncation" {
+    let bad: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    assert !try { let _ = bitshares.chain.BlockDatabase.load_from_bytes(bad)?; true } catch { _ => false }
+    let db = bitshares.chain.BlockDatabase {}
+    db.store(bitshares.protocol.Ripemd160 {}, block_at(1))
+    let good = db.save_to_bytes()
+    let truncated = good.slice(0, good.len() - 3)
+    assert !try { let _ = bitshares.chain.BlockDatabase.load_from_bytes(truncated)?; true } catch { _ => false }
+}
+
+test "peer database saves and loads known and banned peers" {
+    let pdb = bitshares.net.PeerDatabase.new()
+    let a = bitshares.net.PeerInfo { address: "10.0.0.1:1776".clone(), user_agent: "BitShares/5".clone(), last_seen: 12345, version: 3, latency: 42, direction: "outbound".clone() }
+    let b = bitshares.net.PeerInfo { address: "10.0.0.2:1776".clone(), user_agent: "".clone(), last_seen: 0, version: 2, latency: 0, direction: "inbound".clone() }
+    pdb.add(a.clone())
+    pdb.add(b.clone())
+    pdb.ban("10.0.0.9:1776".clone())
+    let bytes = pdb.save_to_bytes()
+    let loaded = bitshares.net.PeerDatabase.load_from_bytes(bytes)?
+    assert loaded.size() == 2
+    match loaded.find("10.0.0.1:1776") {
+        .Some(p) => {
+            assert p.user_agent == "BitShares/5"
+            assert p.last_seen == 12345
+            assert p.version == 3
+            assert p.latency == 42
+            assert p.direction == "outbound"
+        },
+        .None => assert false,
+    }
+    assert loaded.is_banned("10.0.0.9:1776")
+    assert !loaded.is_banned("10.0.0.1:1776")
+    assert loaded.get_known_peers().len() == 2
+    let bad: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert !try { let _ = bitshares.net.PeerDatabase.load_from_bytes(bad)?; true } catch { _ => false }
+}
+
+fn snap_test_price() -> bitshares.protocol.Price {
+    bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(3, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(7, bitshares.protocol.asset_id(1)),
+    }
+}
+
+test "full database snapshot roundtrips every object map" {
+    let db = bitshares.chain.Database.new()
+
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(777, bitshares.protocol.asset_id(0)))?
+
+    // singleton properties and scalar state
+    db.dynamic_global_property.head_block_number = 77
+    db.dynamic_global_property.head_block_id.bytes[0] = 9
+    db.dynamic_global_property.current_witness = bitshares.protocol.account_id(1)
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: 555 }
+    db.dynamic_global_property.last_vote_tally_time = bitshares.protocol.TimePointSec { sec_since_epoch: 556 }
+    db.dynamic_global_property.last_budget_time = bitshares.protocol.TimePointSec { sec_since_epoch: 557 }
+    db.dynamic_global_property.witness_budget = 1111
+    db.dynamic_global_property.total_pob = 12
+    db.dynamic_global_property.total_inactive = 13
+    db.dynamic_global_property.accounts_registered_this_interval = 14
+    db.dynamic_global_property.recently_missed_count = 15
+    db.dynamic_global_property.current_aslot = 16
+    db.dynamic_global_property.recent_slots_filled_hi = 17
+    db.dynamic_global_property.recent_slots_filled_lo = 18
+    db.dynamic_global_property.dynamic_flags = 19
+    db.dynamic_global_property.last_irreversible_block_num = 20
+    db.global_property.next_available_vote_id = 123
+    db.global_property.parameters.block_interval = 7
+    let pending = db.global_property.parameters.clone()
+    pending.block_interval = 9
+    db.global_property.pending_parameters = .Some(pending)
+    db.global_property.active_committee_members = [bitshares.protocol.account_id(1)]
+    db.global_property.active_witnesses = [bitshares.protocol.account_id(2)]
+    db.chain_property.immutable_parameters.num_special_accounts = 5
+    db.chain_property.immutable_parameters.num_special_assets = 6
+    db.witness_schedule.current_shuffled_witnesses = [bitshares.protocol.account_id(1), bitshares.protocol.account_id(2)]
+    db.node_properties.skip_flags = 0x44
+    db.next_protocol.insert(41u8, 100)
+    db.next_impl.insert(42u8, 200)
+    db.current_block_num = 9
+    db.current_block_time = bitshares.protocol.TimePointSec { sec_since_epoch: 900 }
+    db.undo_db_size = 5
+    db.last_irreversible_block_num = 4
+    db.virtual_op_count = 3
+    db.checkpoints.insert(3, bitshares.protocol.Ripemd160 { bytes: [1; 20] })
+    db.custom_storage.insert("k".clone(), "v".clone())
+
+    // accounts and stats
+    let acc = db.accounts.lookup(bitshares.protocol.account_id(0)) ?? bitshares.chain.AccountObject {}
+    acc.registrar = bitshares.protocol.account_id(1)
+    acc.referrer = bitshares.protocol.account_id(2)
+    acc.lifetime_referrer = bitshares.protocol.account_id(3)
+    acc.network_fee_percentage = 1234
+    acc.lifetime_referrer_fee_percentage = 2345
+    acc.referrer_rewards_percentage = 3456
+    acc.owner.weight_threshold = 2
+    acc.owner.add_authority(bitshares.protocol.PublicKey { bytes: [7; 33] }, 1)
+    acc.active.weight_threshold = 3
+    acc.active.add_authority(bitshares.protocol.PublicKey { bytes: [8; 33] }, 2)
+    acc.options.memo_key.bytes[1] = 42
+    acc.options.votes.push(bitshares.protocol.VoteId.new(1, 9))
+    acc.num_committee_voted = 4
+    acc.whitelisting_accounts = [bitshares.protocol.account_id(4)]
+    acc.whitelisted_accounts = [bitshares.protocol.account_id(5)]
+    acc.blacklisted_accounts = [bitshares.protocol.account_id(1)]
+    acc.blacklisting_accounts = [bitshares.protocol.account_id(2)]
+    acc.cashback_vb = .Some(bitshares.chain.impl_id(bitshares.chain.IMPL_BUYBACK_TYPE, 5))
+    acc.owner_special_authority = .TopHolders(bitshares.protocol.TopHoldersSpecialAuthority {
+        asset: bitshares.protocol.asset_id(0), num_top_holders: 3
+    })
+    acc.active_special_authority = .NoSpecial(bitshares.protocol.NoSpecialAuthority {})
+    acc.top_n_control_flags = 3
+    acc.allowed_assets = .Some([bitshares.protocol.asset_id(0), bitshares.protocol.asset_id(1)])
+    acc.creation_block_num = 8
+    acc.creation_time = bitshares.protocol.TimePointSec { sec_since_epoch: 800 }
+    db.accounts.insert(bitshares.protocol.account_id(0), acc.clone())
+
+    let stat_id = acc.statistics
+    let stat = db.account_stats.lookup(stat_id) ?? bitshares.chain.AccountStatisticsObject {}
+    stat.most_recent_op = bitshares.protocol.ObjectId { number: 55 }
+    stat.total_ops = 66
+    stat.removed_ops = 77
+    stat.total_core_in_orders = 88
+    stat.total_core_inactive = 89
+    stat.total_core_pob = 90
+    stat.total_core_pol = 91
+    stat.total_pob_value = 92
+    stat.total_pol_value = 93
+    stat.core_in_balance = 94
+    stat.has_cashback_vb = true
+    stat.is_voting = true
+    stat.last_vote_time = bitshares.protocol.TimePointSec { sec_since_epoch: 101 }
+    stat.vp_all = 1
+    stat.vp_active = 2
+    stat.vp_committee = 3
+    stat.vp_witness = 4
+    stat.vp_worker = 5
+    stat.vote_tally_time = bitshares.protocol.TimePointSec { sec_since_epoch: 102 }
+    stat.lifetime_fees_paid = 103
+    stat.pending_fees = 104
+    stat.pending_vested_fees = 105
+    db.account_stats.insert(stat_id, stat)
+
+    // assets, dynamic data and bitasset data
+    let core = db.assets.lookup(bitshares.protocol.asset_id(0)) ?? bitshares.chain.AssetObject {}
+    core.symbol = "BTS2".clone()
+    core.precision = 6
+    core.options.description = "core asset".clone()
+    core.options.max_market_fee = 999
+    core.options.whitelist_authorities = [bitshares.protocol.account_id(1)]
+    core.options.blacklist_authorities = [bitshares.protocol.account_id(2)]
+    core.options.whitelist_markets = [bitshares.protocol.asset_id(1)]
+    core.options.blacklist_markets = [bitshares.protocol.asset_id(0)]
+    core.options.extensions.reward_percent = .Some(11)
+    core.options.extensions.whitelist_market_fee_sharing = .Some([bitshares.protocol.account_id(3)])
+    core.options.extensions.taker_fee_percent = .Some(22)
+    core.bitasset_data_id = .Some(bitshares.chain.impl_id(bitshares.chain.IMPL_ASSET_BITASSET_DATA_TYPE, 1))
+    core.buyback_account = .Some(bitshares.protocol.account_id(4))
+    core.for_liquidity_pool = .Some(bitshares.protocol.ObjectId { number: 99 })
+    core.creation_block_num = 3
+    core.creation_time = bitshares.protocol.TimePointSec { sec_since_epoch: 300 }
+    db.assets.insert(core.id, core.clone())
+
+    let dyn_id = core.dynamic_asset_data_id
+    let dyn = db.asset_dynamic.lookup(dyn_id) ?? bitshares.chain.AssetDynamicDataObject {}
+    dyn.current_supply = 1000
+    dyn.confidential_supply = 50
+    dyn.accumulated_fees = 25
+    dyn.accumulated_collateral_fees = 12
+    dyn.fee_pool = 9
+    db.asset_dynamic.insert(dyn_id, dyn)
+
+    let bit = bitshares.chain.AssetBitassetDataObject {}
+    bit.id = bitshares.chain.impl_id(bitshares.chain.IMPL_ASSET_BITASSET_DATA_TYPE, 1)
+    bit.asset_id = bitshares.protocol.asset_id(1)
+    bit.options.feed_lifetime_sec = 3600
+    bit.options.minimum_feeds = 2
+    bit.options.force_settlement_delay_sec = 60
+    bit.options.force_settlement_offset_percent = 100
+    bit.options.maximum_force_settlement_volume = 200
+    bit.options.short_backing_asset = bitshares.protocol.asset_id(0)
+    bit.options.extensions.initial_collateral_ratio = .Some(1900)
+    bit.options.extensions.maintenance_collateral_ratio = .Some(1800)
+    bit.options.extensions.maximum_short_squeeze_ratio = .Some(1400)
+    bit.options.extensions.margin_call_fee_ratio = .Some(100)
+    bit.options.extensions.force_settle_fee_percent = .Some(50)
+    bit.options.extensions.black_swan_response_method = .Some(2)
+    let feed = bitshares.protocol.PriceFeed {
+        settlement_price: snap_test_price(),
+        core_exchange_rate: snap_test_price(),
+        maintenance_collateral_ratio: 1700,
+        maximum_short_squeeze_ratio: 1300,
+    }
+    bit.feeds.push((bitshares.protocol.account_id(1), bitshares.protocol.TimePointSec { sec_since_epoch: 400 }, bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1850 }))
+    bit.median_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1860 }
+    bit.current_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1870 }
+    bit.current_feed_publication_time = bitshares.protocol.TimePointSec { sec_since_epoch: 401 }
+    bit.current_maintenance_collateralization = snap_test_price()
+    bit.current_initial_collateralization = snap_test_price()
+    bit.is_prediction_market = true
+    bit.force_settled_volume = 123
+    bit.settlement_price = snap_test_price()
+    bit.settlement_fund = 456
+    bit.individual_settlement_debt = 789
+    bit.individual_settlement_fund = 321
+    bit.asset_cer_updated = true
+    bit.feed_cer_updated = true
+    db.asset_bitasset.insert(bit.id, bit.clone())
+
+    // market objects
+    let lo = bitshares.chain.LimitOrderObject {}
+    lo.id = bitshares.protocol.ObjectId { number: 700 }
+    lo.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 450 }
+    lo.seller = bitshares.protocol.account_id(1)
+    lo.for_sale = 500
+    lo.sell_price = snap_test_price()
+    lo.filled_amount_hi = 1
+    lo.filled_amount_lo = 2
+    lo.deferred_fee = 3
+    lo.deferred_paid_fee = bitshares.protocol.Asset.new(4, bitshares.protocol.asset_id(1))
+    lo.is_settled_debt = true
+    lo.on_fill.push(.CreateTakeProfit(bitshares.protocol.CreateTakeProfitOrderAction {
+        fee_asset_id: bitshares.protocol.asset_id(0),
+        spread_percent: 500,
+        size_percent: 5000,
+        expiration_seconds: 3600,
+        repeat: true,
+    }))
+    lo.take_profit_order_id = .Some(bitshares.protocol.ObjectId { number: 701 })
+    db.limit_orders.insert(lo.id, lo.clone())
+
+    let co = bitshares.chain.CallOrderObject {}
+    co.id = bitshares.protocol.ObjectId { number: 710 }
+    co.borrower = bitshares.protocol.account_id(1)
+    co.collateral = 1000
+    co.debt = 500
+    co.call_price = snap_test_price()
+    co.target_collateral_ratio = .Some(1750)
+    db.call_orders.insert(co.id, co.clone())
+
+    let fs = bitshares.chain.ForceSettlementObject {}
+    fs.id = bitshares.protocol.ObjectId { number: 720 }
+    fs.owner = bitshares.protocol.account_id(2)
+    fs.balance = bitshares.protocol.Asset.new(33, bitshares.protocol.asset_id(1))
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: 500 }
+    db.force_settlements.insert(fs.id, fs.clone())
+
+    let cb = bitshares.chain.CollateralBidObject {}
+    cb.id = bitshares.chain.impl_id(bitshares.chain.IMPL_COLLATERAL_BID_TYPE, 1)
+    cb.bidder = bitshares.protocol.account_id(2)
+    cb.inv_swan_price = snap_test_price()
+    db.collateral_bids.insert(cb.id, cb.clone())
+
+    // governance objects
+    let wit = bitshares.chain.WitnessObject {}
+    wit.id = bitshares.chain.protocol_id(bitshares.protocol.WITNESS_OBJECT_TYPE, 1)
+    wit.witness_account = bitshares.protocol.account_id(2)
+    wit.last_aslot = 12345
+    wit.signing_key = bitshares.protocol.PublicKey { bytes: [5; 33] }
+    wit.pay_vb = .Some(bitshares.protocol.ObjectId { number: 730 })
+    wit.vote_id = bitshares.protocol.VoteId.new(1, 7)
+    wit.total_votes = 999
+    wit.url = "https://witness".clone()
+    wit.total_missed = 4
+    wit.last_confirmed_block_num = 60
+    db.witnesses.insert(wit.id, wit.clone())
+
+    let cm = bitshares.chain.CommitteeMemberObject {}
+    cm.id = bitshares.chain.protocol_id(bitshares.protocol.COMMITTEE_MEMBER_OBJECT_TYPE, 1)
+    cm.committee_member_account = bitshares.protocol.account_id(3)
+    cm.vote_id = bitshares.protocol.VoteId.new(0, 8)
+    cm.total_votes = 888
+    cm.url = "https://committee".clone()
+    db.committee_members.insert(cm.id, cm.clone())
+
+    let wk = bitshares.chain.WorkerObject {}
+    wk.id = bitshares.chain.protocol_id(bitshares.protocol.WORKER_OBJECT_TYPE, 1)
+    wk.worker_account = bitshares.protocol.account_id(4)
+    wk.work_begin_date = bitshares.protocol.TimePointSec { sec_since_epoch: 600 }
+    wk.work_end_date = bitshares.protocol.TimePointSec { sec_since_epoch: 700 }
+    wk.daily_pay = 1000
+    wk.worker = .VestingBalance(bitshares.chain.VestingBalanceWorkerType { balance: bitshares.protocol.ObjectId { number: 740 } })
+    wk.name = "worker".clone()
+    wk.url = "https://worker".clone()
+    wk.vote_for = bitshares.protocol.VoteId.new(2, 1)
+    wk.vote_against = bitshares.protocol.VoteId.new(2, 2)
+    wk.total_votes_for = 123
+    wk.total_votes_against = 45
+    db.workers.insert(wk.id, wk.clone())
+
+    let pr = bitshares.chain.ProposalObject {}
+    pr.id = bitshares.chain.protocol_id(bitshares.protocol.PROPOSAL_OBJECT_TYPE, 1)
+    pr.expiration_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    pr.review_period_time = .Some(bitshares.protocol.TimePointSec { sec_since_epoch: 900 })
+    let tr_op = bitshares.protocol.TransferOperation {}
+    tr_op.from = bitshares.protocol.account_id(0)
+    tr_op.to = bitshares.protocol.account_id(1)
+    tr_op.amount = bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(0))
+    pr.proposed_transaction.operations.push(.Transfer(tr_op))
+    pr.required_active_approvals = [bitshares.protocol.account_id(1)]
+    pr.available_active_approvals = [bitshares.protocol.account_id(2)]
+    pr.required_owner_approvals = [bitshares.protocol.account_id(3)]
+    pr.available_owner_approvals = [bitshares.protocol.account_id(4)]
+    pr.available_key_approvals = [bitshares.protocol.PublicKey { bytes: [9; 33] }]
+    pr.proposer = bitshares.protocol.account_id(5)
+    pr.fail_reason = "reason".clone()
+    db.proposals.insert(pr.id, pr.clone())
+
+    // vesting and permissions
+    let vb = bitshares.chain.VestingBalanceObject {}
+    vb.id = bitshares.chain.protocol_id(bitshares.protocol.VESTING_BALANCE_OBJECT_TYPE, 1)
+    vb.owner = bitshares.protocol.account_id(1)
+    vb.balance = bitshares.protocol.Asset.new(2000, bitshares.protocol.asset_id(0))
+    vb.policy = .Linear(bitshares.chain.LinearVestingPolicy {
+        begin_timestamp: bitshares.protocol.TimePointSec { sec_since_epoch: 300 },
+        vesting_cliff_seconds: 100,
+        vesting_duration_seconds: 600,
+        begin_balance: 2000,
+    })
+    vb.balance_type = bitshares.chain.VESTING_WORKER
+    db.vesting_balances.insert(vb.id, vb.clone())
+
+    let vb2 = bitshares.chain.VestingBalanceObject {}
+    vb2.id = bitshares.chain.protocol_id(bitshares.protocol.VESTING_BALANCE_OBJECT_TYPE, 2)
+    vb2.owner = bitshares.protocol.account_id(2)
+    vb2.balance = bitshares.protocol.Asset.new(3000, bitshares.protocol.asset_id(0))
+    vb2.policy = .Cdd(bitshares.chain.CddVestingPolicy {
+        vesting_seconds: 500,
+        coin_seconds_earned_hi: 1,
+        coin_seconds_earned_lo: 2,
+        start_claim: bitshares.protocol.TimePointSec { sec_since_epoch: 310 },
+        coin_seconds_earned_last_update: bitshares.protocol.TimePointSec { sec_since_epoch: 320 },
+    })
+    vb2.balance_type = bitshares.chain.VESTING_CASHBACK
+    db.vesting_balances.insert(vb2.id, vb2.clone())
+
+    let bo = bitshares.chain.BalanceObject {}
+    bo.id = bitshares.chain.protocol_id(bitshares.protocol.BALANCE_OBJECT_TYPE, 1)
+    bo.owner = bitshares.protocol.Address { bytes: [4; 20] }
+    bo.balance = bitshares.protocol.Asset.new(450, bitshares.protocol.asset_id(0))
+    bo.vesting_policy = .Some(bitshares.chain.LinearVestingPolicy {
+        begin_timestamp: bitshares.protocol.TimePointSec { sec_since_epoch: 350 },
+        vesting_cliff_seconds: 10,
+        vesting_duration_seconds: 20,
+        begin_balance: 450,
+    })
+    bo.last_claim_date = bitshares.protocol.TimePointSec { sec_since_epoch: 360 }
+    db.balance_objects.insert(bo.id, bo.clone())
+
+    let wp = bitshares.chain.WithdrawPermissionObject {}
+    wp.id = bitshares.chain.protocol_id(bitshares.protocol.WITHDRAW_PERMISSION_OBJECT_TYPE, 1)
+    wp.withdraw_from_account = bitshares.protocol.account_id(1)
+    wp.authorized_account = bitshares.protocol.account_id(2)
+    wp.withdrawal_limit = bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0))
+    wp.withdrawal_period_sec = 600
+    wp.period_start_time = bitshares.protocol.TimePointSec { sec_since_epoch: 370 }
+    wp.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 380 }
+    wp.claimed_this_period = 50
+    db.withdraw_permissions.insert(wp.id, wp.clone())
+
+    // modern objects
+    let ht = bitshares.chain.HtlcObject {}
+    ht.id = bitshares.chain.protocol_id(bitshares.protocol.HTLC_OBJECT_TYPE, 1)
+    ht.transfer.from = bitshares.protocol.account_id(1)
+    ht.transfer.to = bitshares.protocol.account_id(2)
+    ht.transfer.amount = 600
+    ht.transfer.asset_id = bitshares.protocol.asset_id(0)
+    let htlc_sha = bitshares.protocol.HtlcAlgoSha256 {}
+    htlc_sha.hash = [3; 32]
+    ht.conditions.preimage_hash = .Sha256(htlc_sha)
+    ht.conditions.preimage_size = 32
+    ht.conditions.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 500 }
+    let memo = bitshares.protocol.MemoData {}
+    memo.nonce = 44
+    memo.message = std.bytes.of_str("hi")
+    ht.memo = .Some(memo)
+    db.htlc_objects.insert(ht.id, ht.clone())
+
+    let lp = bitshares.chain.LiquidityPoolObject {}
+    lp.id = bitshares.chain.protocol_id(bitshares.protocol.LIQUIDITY_POOL_OBJECT_TYPE, 1)
+    lp.asset_a = bitshares.protocol.asset_id(0)
+    lp.asset_b = bitshares.protocol.asset_id(1)
+    lp.balance_a = 1000
+    lp.balance_b = 2000
+    lp.share_asset = bitshares.protocol.asset_id(2)
+    lp.taker_fee_percent = 30
+    lp.withdrawal_fee_percent = 40
+    lp.virtual_value_hi = 1
+    lp.virtual_value_lo = 2
+    db.liquidity_pools.insert(lp.id, lp.clone())
+
+    let sf = bitshares.chain.SametFundObject {}
+    sf.id = bitshares.chain.protocol_id(bitshares.protocol.SAMET_FUND_OBJECT_TYPE, 1)
+    sf.owner_account = bitshares.protocol.account_id(1)
+    sf.asset_type = bitshares.protocol.asset_id(0)
+    sf.balance = 700
+    sf.fee_rate = 100
+    sf.unpaid_amount = 25
+    db.samet_funds.insert(sf.id, sf.clone())
+
+    let cof = bitshares.chain.CreditOfferObject {}
+    cof.id = bitshares.chain.protocol_id(bitshares.protocol.CREDIT_OFFER_OBJECT_TYPE, 1)
+    cof.owner_account = bitshares.protocol.account_id(1)
+    cof.asset_type = bitshares.protocol.asset_id(0)
+    cof.total_balance = 5000
+    cof.current_balance = 4000
+    cof.fee_rate = 200
+    cof.max_duration_seconds = 86400
+    cof.min_deal_amount = 10
+    cof.enabled = true
+    cof.auto_disable_time = bitshares.protocol.TimePointSec { sec_since_epoch: 999 }
+    cof.acceptable_collateral.push((bitshares.protocol.asset_id(1), snap_test_price()))
+    cof.acceptable_borrowers.push((bitshares.protocol.account_id(2), 500))
+    db.credit_offers.insert(cof.id, cof.clone())
+
+    let cd = bitshares.chain.CreditDealObject {}
+    cd.id = bitshares.chain.protocol_id(bitshares.protocol.CREDIT_DEAL_OBJECT_TYPE, 1)
+    cd.borrower = bitshares.protocol.account_id(2)
+    cd.offer_id = cof.id
+    cd.offer_owner = bitshares.protocol.account_id(1)
+    cd.debt_asset = bitshares.protocol.asset_id(0)
+    cd.debt_amount = 100
+    cd.collateral_asset = bitshares.protocol.asset_id(1)
+    cd.collateral_amount = 200
+    cd.fee_rate = 150
+    cd.latest_repay_time = bitshares.protocol.TimePointSec { sec_since_epoch: 888 }
+    cd.auto_repay = 1
+    db.credit_deals.insert(cd.id, cd.clone())
+
+    let cds = bitshares.chain.CreditDealSummaryObject {}
+    cds.id = bitshares.chain.impl_id(bitshares.chain.IMPL_CREDIT_DEAL_SUMMARY_TYPE, 1)
+    cds.borrower = bitshares.protocol.account_id(2)
+    cds.offer_id = cof.id
+    cds.offer_owner = bitshares.protocol.account_id(1)
+    cds.debt_asset = bitshares.protocol.asset_id(0)
+    cds.total_debt_amount = 100
+    db.credit_deal_summaries.insert(cds.id, cds.clone())
+
+    let tk = bitshares.chain.TicketObject {}
+    tk.id = bitshares.chain.protocol_id(bitshares.protocol.TICKET_OBJECT_TYPE, 1)
+    tk.account = bitshares.protocol.account_id(1)
+    tk.target_type = 1
+    tk.amount = bitshares.protocol.Asset.new(800, bitshares.protocol.asset_id(0))
+    tk.current_type = 2
+    tk.status = bitshares.chain.TICKET_STATUS_STABLE
+    tk.value = 900
+    tk.next_auto_update_time = bitshares.protocol.TimePointSec { sec_since_epoch: 610 }
+    tk.next_type_downgrade_time = bitshares.protocol.TimePointSec { sec_since_epoch: 620 }
+    db.tickets.insert(tk.id, tk.clone())
+
+    let ca = bitshares.chain.CustomAuthorityObject {}
+    ca.id = bitshares.chain.protocol_id(bitshares.protocol.CUSTOM_AUTHORITY_OBJECT_TYPE, 1)
+    ca.account = bitshares.protocol.account_id(1)
+    ca.enabled = true
+    ca.valid_from = bitshares.protocol.TimePointSec { sec_since_epoch: 510 }
+    ca.valid_to = bitshares.protocol.TimePointSec { sec_since_epoch: 520 }
+    ca.operation_type = 0
+    ca.auth.weight_threshold = 1
+    ca.auth.add_authority(bitshares.protocol.PublicKey { bytes: [6; 33] }, 1)
+    let restr = bitshares.protocol.Restriction { member_index: 2, restriction_type: 0, argument: .IntArg(42) }
+    ca.restrictions.push((1, restr))
+    ca.restriction_counter = 7
+    db.custom_authorities.insert(ca.id, ca.clone())
+
+    // history objects
+    let oh = bitshares.chain.OperationHistoryObject {}
+    oh.id = bitshares.chain.protocol_id(bitshares.protocol.OPERATION_HISTORY_OBJECT_TYPE, 1)
+    let oh_tr = bitshares.protocol.TransferOperation {}
+    oh_tr.from = bitshares.protocol.account_id(0)
+    oh_tr.to = bitshares.protocol.account_id(1)
+    oh_tr.amount = bitshares.protocol.Asset.new(55, bitshares.protocol.asset_id(0))
+    oh.op = .Transfer(oh_tr)
+    oh.result = .ObjectId(bitshares.protocol.ObjectId { number: 999 })
+    oh.block_num = 8
+    oh.trx_in_block = 2
+    oh.op_in_trx = 3
+    oh.virtual_op = 4
+    oh.is_virtual = true
+    oh.block_time = bitshares.protocol.TimePointSec { sec_since_epoch: 444 }
+    db.operation_history.insert(oh.id, oh.clone())
+
+    let ah = bitshares.chain.AccountHistoryObject {}
+    ah.id = bitshares.chain.impl_id(bitshares.chain.IMPL_ACCOUNT_HISTORY_TYPE, 1)
+    ah.account = bitshares.protocol.account_id(1)
+    ah.operation_id = oh.id
+    ah.sequence = 12
+    ah.next = bitshares.protocol.ObjectId { number: 88 }
+    db.account_history.insert(ah.id, ah.clone())
+
+    let th = bitshares.chain.TransactionHistoryObject {}
+    th.id = bitshares.chain.impl_id(bitshares.chain.IMPL_TRANSACTION_HISTORY_TYPE, 1)
+    let th_trx = bitshares.protocol.SignedTransaction {}
+    let th_op = bitshares.protocol.TransferOperation {}
+    th_op.from = bitshares.protocol.account_id(0)
+    th_op.to = bitshares.protocol.account_id(1)
+    th_op.amount = bitshares.protocol.Asset.new(77, bitshares.protocol.asset_id(0))
+    th_trx.transaction.operations.push(.Transfer(th_op))
+    th_trx.signatures.push(bitshares.protocol.Signature { bytes: [2; 65] })
+    th.trx = th_trx
+    th.trx_id = bitshares.protocol.Ripemd160 { bytes: [6; 20] }
+    db.transaction_history.insert(th.id, th.clone())
+
+    // misc objects
+    let bud = bitshares.chain.BudgetRecordObject {}
+    bud.id = bitshares.chain.impl_id(bitshares.chain.IMPL_BUDGET_RECORD_TYPE, 1)
+    bud.time = bitshares.protocol.TimePointSec { sec_since_epoch: 333 }
+    bud.record.time_since_last_budget = 1
+    bud.record.from_initial_reserve = 2
+    bud.record.from_accumulated_fees = 3
+    bud.record.from_unused_witness_budget = 4
+    bud.record.requested_witness_budget = 5
+    bud.record.total_budget = 6
+    bud.record.witness_budget = 7
+    bud.record.worker_budget = 8
+    bud.record.leftover_worker_funds = 9
+    bud.record.supply_delta = 10
+    bud.record.max_supply = 11
+    bud.record.current_supply = 12
+    db.budgets.insert(bud.id, bud.clone())
+
+    let bb = bitshares.chain.BuybackObject {}
+    bb.id = bitshares.chain.impl_id(bitshares.chain.IMPL_BUYBACK_TYPE, 1)
+    bb.asset_to_buy = bitshares.protocol.asset_id(3)
+    db.buybacks.insert(bb.id, bb.clone())
+
+    let bl = bitshares.chain.BlindedBalanceObject {}
+    bl.id = bitshares.chain.impl_id(bitshares.chain.IMPL_BLINDED_BALANCE_TYPE, 1)
+    bl.commitment = bitshares.protocol.Commitment { value: [4; 33] }
+    bl.asset_id = bitshares.protocol.asset_id(1)
+    bl.owner.weight_threshold = 1
+    bl.owner.add_authority(bitshares.protocol.PublicKey { bytes: [3; 33] }, 1)
+    db.blinded_balances.insert(bl.id, bl.clone())
+
+    let sa = bitshares.chain.SpecialAuthorityObject {}
+    sa.id = bitshares.chain.impl_id(bitshares.chain.IMPL_SPECIAL_AUTHORITY_TYPE, 1)
+    sa.account = bitshares.protocol.account_id(2)
+    db.special_authorities.insert(sa.id, sa.clone())
+
+    let fba = bitshares.chain.FbaAccumulatorObject {}
+    fba.id = bitshares.chain.impl_id(bitshares.chain.IMPL_FBA_ACCUMULATOR_TYPE, 9)
+    fba.accumulated_fba_fees = 321
+    fba.designated_asset = .Some(bitshares.protocol.asset_id(1))
+    db.fba_accumulators.insert(fba.id, fba.clone())
+
+    let bs = bitshares.chain.BlockSummaryObject {}
+    bs.id = bitshares.chain.impl_id(bitshares.chain.IMPL_BLOCK_SUMMARY_TYPE, 1)
+    bs.block_id = bitshares.protocol.Ripemd160 { bytes: [8; 20] }
+    db.block_summaries.insert(1, bs)
+
+    // block and fork databases
+    let blk = bitshares.protocol.SignedBlock {}
+    blk.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 1234 }
+    db.block_database.store(bitshares.protocol.Ripemd160 {}, blk.clone())
+    db.fork_db.start_block(blk)
+    let head_item = db.fork_db.head() ?? bitshares.chain.ForkItem {}
+    head_item.next_block_aslot = 77
+    head_item.next_block_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1235 }
+    head_item.has_scheduled = true
+    head_item.scheduled_witnesses = [bitshares.protocol.account_id(1)]
+    head_item.scheduled_keys = [bitshares.protocol.PublicKey { bytes: [1; 33] }]
+    db.fork_db.items.insert(head_item.id, head_item.clone())
+
+    let json = db.snapshot_json()
+    assert json.starts_with("{")
+    let db2 = bitshares.chain.Database.restore_snapshot_json(json)
+
+    // properties and scalar state
+    assert db2.dynamic_global_property.head_block_number == 77
+    assert db2.dynamic_global_property.head_block_id.bytes[0] == 9
+    assert db2.dynamic_global_property.current_witness == bitshares.protocol.account_id(1)
+    assert db2.dynamic_global_property.next_maintenance_time.sec_since_epoch == 555
+    assert db2.dynamic_global_property.last_vote_tally_time.sec_since_epoch == 556
+    assert db2.dynamic_global_property.last_budget_time.sec_since_epoch == 557
+    assert db2.dynamic_global_property.witness_budget == 1111
+    assert db2.dynamic_global_property.total_pob == 12
+    assert db2.dynamic_global_property.total_inactive == 13
+    assert db2.dynamic_global_property.accounts_registered_this_interval == 14
+    assert db2.dynamic_global_property.recently_missed_count == 15
+    assert db2.dynamic_global_property.current_aslot == 16
+    assert db2.dynamic_global_property.recent_slots_filled_hi == 17
+    assert db2.dynamic_global_property.recent_slots_filled_lo == 18
+    assert db2.dynamic_global_property.dynamic_flags == 19
+    assert db2.dynamic_global_property.last_irreversible_block_num == 20
+    assert db2.global_property.next_available_vote_id == 123
+    assert db2.global_property.parameters.block_interval == 7
+    assert (db2.global_property.pending_parameters ?? bitshares.protocol.ChainParameters {}).block_interval == 9
+    assert db2.global_property.active_committee_members.len() == 1
+    assert db2.global_property.active_witnesses.len() == 1
+    assert db2.chain_property.immutable_parameters.num_special_accounts == 5
+    assert db2.chain_property.immutable_parameters.num_special_assets == 6
+    assert db2.witness_schedule.current_shuffled_witnesses.len() == 2
+    assert db2.node_properties.skip_flags == 0x44
+    assert (db2.next_protocol.lookup(41u8) ?? 0) == 100
+    assert (db2.next_impl.lookup(42u8) ?? 0) == 200
+    assert db2.current_block_num == 9
+    assert db2.current_block_time.sec_since_epoch == 900
+    assert db2.undo_db_size == 5
+    assert db2.last_irreversible_block_num == 4
+    assert db2.virtual_op_count == 3
+    assert (db2.checkpoints.lookup(3) ?? bitshares.protocol.Ripemd160 {}).bytes[0] == 1
+    assert (db2.custom_storage.lookup("k") ?? "") == "v"
+
+    // objects
+    let a2 = db2.accounts.lookup(bitshares.protocol.account_id(0)) ?? bitshares.chain.AccountObject {}
+    assert a2.name == "committee-account"
+    assert a2.registrar == bitshares.protocol.account_id(1)
+    assert a2.referrer == bitshares.protocol.account_id(2)
+    assert a2.lifetime_referrer == bitshares.protocol.account_id(3)
+    assert a2.network_fee_percentage == 1234
+    assert a2.lifetime_referrer_fee_percentage == 2345
+    assert a2.referrer_rewards_percentage == 3456
+    assert a2.owner.weight_threshold == 2
+    assert a2.active.weight_threshold == 3
+    assert a2.options.memo_key.bytes[1] == 42
+    assert a2.options.votes.len() == 1
+    assert a2.num_committee_voted == 4
+    assert a2.whitelisting_accounts.len() == 1 && a2.whitelisted_accounts.len() == 1
+    assert a2.blacklisted_accounts.len() == 1 && a2.blacklisting_accounts.len() == 1
+    assert a2.cashback_vb is .Some(_)
+    assert a2.owner_special_authority is .TopHolders(_)
+    assert a2.top_n_control_flags == 3
+    assert (a2.allowed_assets ?? []).len() == 2
+    assert a2.creation_block_num == 8
+    assert a2.creation_time.sec_since_epoch == 800
+
+    let s2 = db2.account_stats.lookup(stat_id) ?? bitshares.chain.AccountStatisticsObject {}
+    assert s2.total_ops == 66 && s2.removed_ops == 77
+    assert s2.total_core_in_orders == 88 && s2.total_core_inactive == 89
+    assert s2.total_core_pob == 90 && s2.total_core_pol == 91
+    assert s2.total_pob_value == 92 && s2.total_pol_value == 93
+    assert s2.core_in_balance == 94 && s2.has_cashback_vb && s2.is_voting
+    assert s2.last_vote_time.sec_since_epoch == 101
+    assert s2.vp_all == 1 && s2.vp_active == 2 && s2.vp_committee == 3 && s2.vp_witness == 4 && s2.vp_worker == 5
+    assert s2.vote_tally_time.sec_since_epoch == 102
+    assert s2.lifetime_fees_paid == 103 && s2.pending_fees == 104 && s2.pending_vested_fees == 105
+
+    let core2 = db2.assets.lookup(bitshares.protocol.asset_id(0)) ?? bitshares.chain.AssetObject {}
+    assert core2.symbol == "BTS2" && core2.precision == 6
+    assert core2.options.description == "core asset"
+    assert core2.options.max_market_fee == 999
+    assert core2.options.whitelist_authorities.len() == 1 && core2.options.blacklist_authorities.len() == 1
+    assert core2.options.whitelist_markets.len() == 1 && core2.options.blacklist_markets.len() == 1
+    assert core2.options.extensions.reward_percent is .Some(11)
+    assert core2.options.extensions.taker_fee_percent is .Some(22)
+    assert core2.bitasset_data_id is .Some(_)
+    assert core2.buyback_account is .Some(_)
+    assert core2.for_liquidity_pool is .Some(_)
+    assert core2.creation_block_num == 3 && core2.creation_time.sec_since_epoch == 300
+
+    let dyn2 = db2.asset_dynamic.lookup(dyn_id) ?? bitshares.chain.AssetDynamicDataObject {}
+    assert dyn2.current_supply == 1000 && dyn2.confidential_supply == 50
+    assert dyn2.accumulated_fees == 25 && dyn2.accumulated_collateral_fees == 12 && dyn2.fee_pool == 9
+
+    let bit2 = db2.asset_bitasset.lookup(bit.id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bit2.asset_id == bitshares.protocol.asset_id(1)
+    assert bit2.options.feed_lifetime_sec == 3600 && bit2.options.minimum_feeds == 2
+    assert bit2.options.force_settlement_delay_sec == 60
+    assert bit2.options.force_settlement_offset_percent == 100
+    assert bit2.options.maximum_force_settlement_volume == 200
+    assert bit2.options.short_backing_asset == bitshares.protocol.asset_id(0)
+    assert bit2.options.extensions.initial_collateral_ratio is .Some(1900)
+    assert bit2.options.extensions.maintenance_collateral_ratio is .Some(1800)
+    assert bit2.options.extensions.maximum_short_squeeze_ratio is .Some(1400)
+    assert bit2.options.extensions.margin_call_fee_ratio is .Some(100)
+    assert bit2.options.extensions.force_settle_fee_percent is .Some(50)
+    assert bit2.options.extensions.black_swan_response_method is .Some(2)
+    assert bit2.feeds.len() == 1
+    assert bit2.feeds[0].0 == bitshares.protocol.account_id(1)
+    assert bit2.feeds[0].1.sec_since_epoch == 400
+    assert bit2.feeds[0].2.initial_collateral_ratio == 1850
+    assert bitshares.protocol.Price.eq_price(bit2.feeds[0].2.feed.settlement_price, snap_test_price())
+    assert bit2.median_feed.initial_collateral_ratio == 1860
+    assert bit2.current_feed.initial_collateral_ratio == 1870
+    assert bit2.current_feed_publication_time.sec_since_epoch == 401
+    assert bit2.is_prediction_market && bit2.force_settled_volume == 123
+    assert bit2.settlement_fund == 456 && bit2.individual_settlement_debt == 789 && bit2.individual_settlement_fund == 321
+    assert bit2.asset_cer_updated && bit2.feed_cer_updated
+
+    let lo2 = db2.limit_orders.lookup(lo.id) ?? bitshares.chain.LimitOrderObject {}
+    assert lo2.expiration.sec_since_epoch == 450 && lo2.for_sale == 500
+    assert lo2.filled_amount_hi == 1 && lo2.filled_amount_lo == 2
+    assert lo2.deferred_fee == 3 && lo2.deferred_paid_fee.amount == 4
+    assert lo2.is_settled_debt && lo2.on_fill.len() == 1
+    assert lo2.take_profit_order_id is .Some(_)
+    match lo2.on_fill[0] {
+        .CreateTakeProfit(a) => assert a.spread_percent == 500 && a.size_percent == 5000 && a.expiration_seconds == 3600 && a.repeat,
+    }
+
+    let co2 = db2.call_orders.lookup(co.id) ?? bitshares.chain.CallOrderObject {}
+    assert co2.collateral == 1000 && co2.debt == 500
+    assert co2.target_collateral_ratio is .Some(1750)
+    assert bitshares.protocol.Price.eq_price(co2.call_price, snap_test_price())
+    let fs2 = db2.force_settlements.lookup(fs.id) ?? bitshares.chain.ForceSettlementObject {}
+    assert fs2.balance.amount == 33 && fs2.balance.asset_id == bitshares.protocol.asset_id(1)
+    assert fs2.settlement_date.sec_since_epoch == 500
+    let cb2 = db2.collateral_bids.lookup(cb.id) ?? bitshares.chain.CollateralBidObject {}
+    assert cb2.bidder == bitshares.protocol.account_id(2)
+    assert bitshares.protocol.Price.eq_price(cb2.inv_swan_price, snap_test_price())
+
+    let wit2 = db2.witnesses.lookup(wit.id) ?? bitshares.chain.WitnessObject {}
+    assert wit2.last_aslot == 12345 && wit2.signing_key.bytes == [5; 33]
+    assert wit2.pay_vb is .Some(_)
+    assert wit2.vote_id.content == bitshares.protocol.VoteId.new(1, 7).content
+    assert wit2.total_votes == 999 && wit2.url == "https://witness"
+    assert wit2.total_missed == 4 && wit2.last_confirmed_block_num == 60
+    let cm2 = db2.committee_members.lookup(cm.id) ?? bitshares.chain.CommitteeMemberObject {}
+    assert cm2.total_votes == 888 && cm2.url == "https://committee"
+    let wk2 = db2.workers.lookup(wk.id) ?? bitshares.chain.WorkerObject {}
+    assert wk2.daily_pay == 1000 && wk2.name == "worker"
+    assert wk2.work_begin_date.sec_since_epoch == 600 && wk2.work_end_date.sec_since_epoch == 700
+    match wk2.worker {
+        .VestingBalance(x) => assert x.balance.number == 740,
+        _ => assert false,
+    }
+    let pr2 = db2.proposals.lookup(pr.id) ?? bitshares.chain.ProposalObject {}
+    assert pr2.proposed_transaction.operations.len() == 1
+    assert pr2.expiration_time.sec_since_epoch == 1000
+    assert (pr2.review_period_time ?? bitshares.protocol.TimePointSec {}).sec_since_epoch == 900
+    assert pr2.available_key_approvals.len() == 1 && pr2.fail_reason == "reason"
+
+    let vb2restored = db2.vesting_balances.lookup(vb.id) ?? bitshares.chain.VestingBalanceObject {}
+    match vb2restored.policy {
+        .Linear(p) => assert p.vesting_cliff_seconds == 100 && p.begin_balance == 2000,
+        _ => assert false,
+    }
+    let vb2c = db2.vesting_balances.lookup(vb2.id) ?? bitshares.chain.VestingBalanceObject {}
+    match vb2c.policy {
+        .Cdd(p) => assert p.vesting_seconds == 500 && p.coin_seconds_earned_hi == 1 && p.coin_seconds_earned_lo == 2,
+        _ => assert false,
+    }
+    let bo2 = db2.balance_objects.lookup(bo.id) ?? bitshares.chain.BalanceObject {}
+    assert bo2.owner.bytes == [4; 20] && bo2.balance.amount == 450
+    assert bo2.vesting_policy is .Some(_)
+    assert bo2.last_claim_date.sec_since_epoch == 360
+    let wp2 = db2.withdraw_permissions.lookup(wp.id) ?? bitshares.chain.WithdrawPermissionObject {}
+    assert wp2.withdrawal_limit.amount == 100 && wp2.claimed_this_period == 50 && wp2.withdrawal_period_sec == 600
+
+    let ht2 = db2.htlc_objects.lookup(ht.id) ?? bitshares.chain.HtlcObject {}
+    assert ht2.transfer.amount == 600 && ht2.conditions.preimage_size == 32
+    assert ht2.memo is .Some(_)
+    let lp2 = db2.liquidity_pools.lookup(lp.id) ?? bitshares.chain.LiquidityPoolObject {}
+    assert lp2.balance_a == 1000 && lp2.balance_b == 2000 && lp2.virtual_value_hi == 1 && lp2.virtual_value_lo == 2
+    let sf2 = db2.samet_funds.lookup(sf.id) ?? bitshares.chain.SametFundObject {}
+    assert sf2.balance == 700 && sf2.fee_rate == 100 && sf2.unpaid_amount == 25
+    let cof2 = db2.credit_offers.lookup(cof.id) ?? bitshares.chain.CreditOfferObject {}
+    assert cof2.total_balance == 5000 && cof2.current_balance == 4000 && cof2.enabled
+    assert cof2.acceptable_collateral.len() == 1 && cof2.acceptable_borrowers.len() == 1
+    let cd2 = db2.credit_deals.lookup(cd.id) ?? bitshares.chain.CreditDealObject {}
+    assert cd2.debt_amount == 100 && cd2.collateral_amount == 200 && cd2.auto_repay == 1
+    let cds2 = db2.credit_deal_summaries.lookup(cds.id) ?? bitshares.chain.CreditDealSummaryObject {}
+    assert cds2.total_debt_amount == 100
+    let tk2 = db2.tickets.lookup(tk.id) ?? bitshares.chain.TicketObject {}
+    assert tk2.target_type == 1 && tk2.current_type == 2 && tk2.value == 900
+    let ca2 = db2.custom_authorities.lookup(ca.id) ?? bitshares.chain.CustomAuthorityObject {}
+    assert ca2.enabled && ca2.restrictions.len() == 1 && ca2.restriction_counter == 7
+    assert ca2.auth.weight_threshold == 1
+    match ca2.restrictions[0].1.argument {
+        .IntArg(v) => assert v == 42,
+        _ => assert false,
+    }
+
+    let oh2 = db2.operation_history.lookup(oh.id) ?? bitshares.chain.OperationHistoryObject {}
+    assert oh2.block_num == 8 && oh2.trx_in_block == 2 && oh2.op_in_trx == 3
+    assert oh2.virtual_op == 4 && oh2.is_virtual && oh2.block_time.sec_since_epoch == 444
+    assert oh2.op is .Transfer(_)
+    assert oh2.result is .ObjectId(_)
+    let ah2 = db2.account_history.lookup(ah.id) ?? bitshares.chain.AccountHistoryObject {}
+    assert ah2.sequence == 12 && ah2.account == bitshares.protocol.account_id(1)
+    let th2 = db2.transaction_history.lookup(th.id) ?? bitshares.chain.TransactionHistoryObject {}
+    assert th2.trx.transaction.operations.len() == 1 && th2.trx.signatures.len() == 1
+    assert th2.trx_id.bytes == [6; 20]
+
+    let bud2 = db2.budgets.lookup(bud.id) ?? bitshares.chain.BudgetRecordObject {}
+    assert bud2.record.total_budget == 6 && bud2.record.worker_budget == 8 && bud2.record.current_supply == 12
+    let bb2 = db2.buybacks.lookup(bb.id) ?? bitshares.chain.BuybackObject {}
+    assert bb2.asset_to_buy == bitshares.protocol.asset_id(3)
+    let bl2 = db2.blinded_balances.lookup(bl.id) ?? bitshares.chain.BlindedBalanceObject {}
+    assert bl2.commitment.value == [4; 33] && bl2.owner.weight_threshold == 1
+    let sa2 = db2.special_authorities.lookup(sa.id) ?? bitshares.chain.SpecialAuthorityObject {}
+    assert sa2.account == bitshares.protocol.account_id(2)
+    let fba2 = db2.fba_accumulators.lookup(fba.id) ?? bitshares.chain.FbaAccumulatorObject {}
+    assert fba2.accumulated_fba_fees == 321 && fba2.designated_asset is .Some(_)
+    let bs2 = db2.block_summaries.lookup(1) ?? bitshares.chain.BlockSummaryObject {}
+    assert bs2.block_id.bytes == [8; 20]
+
+    // block and fork databases
+    assert db2.block_database.index.len() == 1
+    assert db2.fork_db.items.len() == 1
+    match db2.fork_db.head() {
+        .Some(item) => {
+            assert item.next_block_aslot == 77
+            assert item.has_scheduled
+            assert item.scheduled_witnesses.len() == 1
+            assert item.scheduled_keys.len() == 1
+        },
+        .None => assert false,
+    }
+}

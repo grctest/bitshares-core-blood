@@ -1,0 +1,191 @@
+// P1.2 live database API tests: change tracking, subscriptions and broadcasts.
+namespace tests.live_api
+
+fn make_usd(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let opts = bitshares.protocol.AssetOptions {}
+    opts.max_supply = 1_000_000_000
+    opts.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = issuer
+    op.symbol = "USD".clone()
+    op.precision = 5
+    op.common_options = opts
+    match db.apply_operation(.AssetCreate(op))? {
+        .ObjectId(id) => id,
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+test "operations record changed objects and impacted accounts" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = bitshares.protocol.account_id(0)
+    tr.to = bitshares.protocol.account_id(1)
+    tr.amount = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.Transfer(tr))?
+    let has0 = false
+    let has1 = false
+    for id in db.changed_objects {
+        if id == bitshares.protocol.account_id(0) { has0 = true }
+        if id == bitshares.protocol.account_id(1) { has1 = true }
+    }
+    assert has0
+    assert has1
+    let had0 = false
+    for id in db.impacted_accounts {
+        if id == bitshares.protocol.account_id(0) { had0 = true }
+    }
+    assert had0
+    let tup = db.take_changed_objects()
+    assert tup.0.len() > 0
+    assert db.changed_objects.len() == 0
+    assert db.removed_objects.len() == 0
+    assert db.impacted_accounts.len() == 0
+    db.record_changed_object(bitshares.protocol.asset_id(0))
+    db.record_removed_object(bitshares.protocol.asset_id(1))
+    assert db.changed_objects.len() == 1
+    assert db.removed_objects.len() == 1
+    db.clear_changed_objects()
+    assert db.changed_objects.len() == 0
+    assert db.removed_objects.len() == 0
+}
+
+test "database api mutes and broadcasts subscriber updates" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    api.set_subscribe_callback(1, true)
+    assert api.subscribe_callbacks.len() == 1
+    assert api.notify_remove_create
+    api.subscribe_to_market(2, "BTS", "USD")
+    assert api.market_subscriptions.len() == 1
+
+    // A limit order object touched on a subscribed market triggers both callbacks.
+    let usd = make_usd(mut db, bitshares.protocol.account_id(0))?
+    assert usd == bitshares.protocol.asset_id(1)
+    let order = bitshares.chain.LimitOrderObject {}
+    order.id = bitshares.protocol.ObjectId { number: 777 }
+    order.seller = bitshares.protocol.account_id(0)
+    order.for_sale = 100
+    order.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(200, usd),
+    }
+    let order_id = order.id
+    db.limit_orders.insert(order_id, order)
+    api.on_changed_objects(db.clone(), [order_id], [bitshares.protocol.ObjectId { number: 888 }], [bitshares.protocol.account_id(0)])
+    assert api.notified_updates == 1
+    assert api.notified_market_updates == 1
+    // notify_remove_create=true also appends the removed object id to the changeset.
+    assert api.last_changed_objects.len() == 2
+    assert api.last_market_updates.len() == 1
+    assert api.last_market_updates[0] == "BTS/USD"
+    assert api.last_removed_objects.len() == 1
+    assert api.last_impacted_accounts.len() == 1
+
+    // Without a subscribe callback updates are not broadcast.
+    let api2 = bitshares.app.DatabaseApi.new(bitshares.chain.Database.new())
+    api2.on_changed_objects(api2.db, [bitshares.protocol.ObjectId { number: 1 }], [], [])
+    assert api2.notified_updates == 0
+
+    // Block applied callback notification and pending transaction callback counting.
+    let lo = bitshares.protocol.LimitOrderCreateOperation {}
+    lo.seller = bitshares.protocol.account_id(0)
+    lo.amount_to_sell = bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0))
+    lo.min_to_receive = bitshares.protocol.Asset.new(200, usd)
+    let db3 = bitshares.chain.Database.new()
+    let usd3 = make_usd(mut db3, bitshares.protocol.account_id(0))?
+    assert usd3 == bitshares.protocol.asset_id(1)
+    let api3 = bitshares.app.DatabaseApi.new(db3.clone())
+    api3.subscribe_to_market(4, "BTS", "USD")
+    api3.db.applied_operations.push(.LimitOrderCreate(lo))
+    let db_for_block = api3.db.clone()
+    api3.on_applied_block(db_for_block, bitshares.protocol.SignedBlock {})
+    assert api3.block_applied_count == 1
+    assert api3.notified_market_updates == 1
+    assert api3.last_market_updates[0] == "BTS/USD"
+    api3.set_pending_transaction_callback(7)
+    api3.on_pending_transaction(bitshares.protocol.SignedTransaction {})
+    assert api3.pending_transaction_notifications == 1
+    api3.cancel_all_subscriptions()
+    assert !api3.subscribed_events
+    assert api3.market_subscriptions.len() == 0
+}
+
+fn live_make_block(prev: bitshares.protocol.Ripemd160, timestamp: u32, witness: bitshares.protocol.ObjectId) -> bitshares.protocol.SignedBlock {
+    let b = bitshares.protocol.SignedBlock {}
+    b.header.header.previous = prev
+    b.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: timestamp }
+    b.header.header.witness = witness
+    b.header.header.transaction_merkle_root = bitshares.protocol.SignedBlock.calculate_merkle_root(b)
+    b
+}
+
+test "database notifications are emitted on block apply and filtered by subscriptions" {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(10_000_000, bitshares.protocol.asset_id(0)))?
+    let w = bitshares.protocol.ObjectId { number: 10 }
+    let genesis_id = db.dynamic_global_property.head_block_id
+    let t0 = db.dynamic_global_property.time.sec_since_epoch
+    let b1 = live_make_block(genesis_id, t0 + 5, w)
+    db.apply_block(b1)?
+    assert db.notified_blocks == 1
+    assert db.last_notified_block is .Some(_)
+
+    // Direct transaction push records a pending-transaction notification.
+    let trx = bitshares.protocol.SignedTransaction {}
+    let tr = bitshares.protocol.TransferOperation {}
+    tr.from = bitshares.protocol.account_id(0)
+    tr.to = bitshares.protocol.account_id(1)
+    tr.amount = bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0))
+    let req_fee = db.global_property.parameters.current_fees.calculate_fee(.Transfer(tr.clone()))?
+    tr.fee = bitshares.protocol.Asset.new(req_fee.amount + 100, bitshares.protocol.asset_id(0))
+    trx.transaction.operations.push(.Transfer(tr))
+    trx.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: t0 + 100 }
+    db.node_properties.skip_flags = db.node_properties.skip_flags | bitshares.chain.SKIP_TRANSACTION_SIGNATURES | bitshares.chain.SKIP_TAPOS_CHECK
+    let _ = db.push_transaction(trx)?
+    assert db.pending_transaction_notifications.len() == 1
+
+    // Explicit notify helpers mirror the change sets.
+    db.notify_changed_objects()
+    assert db.notified_changed_objects.len() == db.changed_objects.len()
+    assert db.notified_impacted_accounts.len() == db.impacted_accounts.len()
+    db.notify_applied_block(b1)
+    assert db.notified_blocks == 2
+
+    // DatabaseApi consumes the database notifications in one call.
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    api.set_subscribe_callback(1, false)
+    api.set_pending_transaction_callback(2)
+    api.subscribe_account(bitshares.protocol.account_id(1))
+    api.on_database_notifications(db.clone())
+    assert api.notified_updates >= 1
+    assert api.block_applied_count >= 1
+    assert api.pending_transaction_notifications == 1
+
+    // Account filtering drops changesets that touch only other accounts.
+    let api2 = bitshares.app.DatabaseApi.new(db.clone())
+    api2.set_subscribe_callback(1, false)
+    api2.subscribe_account(bitshares.protocol.account_id(3))
+    let changed: Vec<bitshares.protocol.ObjectId> = [bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)]
+    let impacted: Vec<bitshares.protocol.ObjectId> = [bitshares.protocol.account_id(0)]
+    api2.on_changed_objects(db.clone(), changed, [], impacted)
+    assert api2.notified_updates == 0
+    assert api2.filtered_updates == 2
+    // Subscribing to an item lets that item through.
+    api2.subscribe_to_item(bitshares.protocol.asset_id(0))
+    api2.on_changed_objects(db.clone(), changed, [], impacted)
+    assert api2.notified_updates == 1
+    assert api2.last_changed_objects.len() == 1
+    assert api2.last_changed_objects[0] == bitshares.protocol.asset_id(0)
+
+    // NetworkBroadcastApi pending transaction callbacks.
+    let napi = bitshares.app.NetworkBroadcastApi { db: bitshares.chain.Database.new() }
+    napi.set_pending_transaction_callback(9)
+    napi.on_pending_transaction(trx)
+    assert napi.pending_transaction_notifications == 1
+    assert napi.last_pending_transaction is .Some(_)
+}

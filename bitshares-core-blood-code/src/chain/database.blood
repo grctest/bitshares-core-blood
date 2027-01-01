@@ -47,8 +47,16 @@ pub struct Database {
     pub chain_property: ChainPropertyObject = ChainPropertyObject {}
     pub witness_schedule: WitnessScheduleObject = WitnessScheduleObject {}
     pub node_properties: NodePropertyObject = NodePropertyObject {}
+    // Market-history plugin objects (C++ MARKET_HISTORY_SPACE_ID = 5).
+    pub market_tickers: Map<bitshares.protocol.ObjectId, bitshares.market_history.MarketTickerObject> = Map.new()
+    pub market_buckets: Vec<bitshares.market_history.BucketObject> = []
+    pub order_history_objects: Map<bitshares.protocol.ObjectId, bitshares.market_history.OrderHistoryObject> = Map.new()
+    pub have_market_ticker_meta: bool = false
+    pub market_ticker_meta: bitshares.market_history.MarketTickerMetaObject = bitshares.market_history.MarketTickerMetaObject {}
+    pub market_history_last_op_id: u64 = 0
     pub next_protocol: Map<u8, u64> = Map.new()
     pub next_impl: Map<u8, u64> = Map.new()
+    pub next_market_history: Map<u8, u64> = Map.new()
     pub current_block_num: u32 = 0
     pub current_block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
     pub undo_db_size: u32 = 0
@@ -64,6 +72,23 @@ pub struct Database {
     pub block_summaries: Map<u32, BlockSummaryObject> = Map.new()
     pub fork_db: ForkDatabase = ForkDatabase {}
     pub popped_transactions: Vec<bitshares.protocol.ProcessedTransaction> = []
+    // Transient vote tally buffers populated by update_vote_tallies during maintenance.
+    pub vote_tally_buffer: Vec<u64> = []
+    pub witness_count_histogram_buffer: Vec<u64> = []
+    pub committee_count_histogram_buffer: Vec<u64> = []
+    pub total_voting_stake_committee: u64 = 0
+    pub total_voting_stake_witness: u64 = 0
+    // Change tracking accumulated during operation/block application.
+    pub changed_objects: Vec<bitshares.protocol.ObjectId> = []
+    pub removed_objects: Vec<bitshares.protocol.ObjectId> = []
+    pub impacted_accounts: Vec<bitshares.protocol.ObjectId> = []
+    // Notification snapshots emitted by notify_changed_objects / notify_applied_block.
+    pub notified_changed_objects: Vec<bitshares.protocol.ObjectId> = []
+    pub notified_removed_objects: Vec<bitshares.protocol.ObjectId> = []
+    pub notified_impacted_accounts: Vec<bitshares.protocol.ObjectId> = []
+    pub notified_blocks: u64 = 0
+    pub last_notified_block: Option<bitshares.protocol.SignedBlock> = .None
+    pub pending_transaction_notifications: Vec<bitshares.protocol.SignedTransaction> = []
 }
 
 pub fn Database.new() -> Database {
@@ -77,6 +102,10 @@ pub fn Database.next_id(mut db: Database, space: u8, object_type: u8) -> bitshar
         let n = db.next_protocol.lookup(object_type) ?? 0
         db.next_protocol.insert(object_type, n + 1)
         bitshares.protocol.ObjectId { number: (1u64 << 56) | (object_type.to_u64() << 48) | n }
+    } else if space == 5 {
+        let n = db.next_market_history.lookup(object_type) ?? 0
+        db.next_market_history.insert(object_type, n + 1)
+        bitshares.protocol.ObjectId { number: (5u64 << 56) | (object_type.to_u64() << 48) | n }
     } else {
         let n = db.next_impl.lookup(object_type) ?? 0
         db.next_impl.insert(object_type, n + 1)
@@ -281,6 +310,7 @@ pub fn Database.adjust_balance(mut db: Database, owner: bitshares.protocol.Objec
         .Some(id) => {
             let abo = db.account_balances.lookup(id) ?? AccountBalanceObject {}
             abo.balance = next
+            if abo.asset_type == bitshares.protocol.asset_id(0) { abo.maintenance_flag = true }
             db.account_balances.insert(id, abo)
         },
         .None => {
@@ -289,7 +319,7 @@ pub fn Database.adjust_balance(mut db: Database, owner: bitshares.protocol.Objec
             abo.owner = owner
             abo.asset_type = delta.asset_id
             abo.balance = next
-            abo.maintenance_flag = !delta.asset_id.is_null()
+            if abo.asset_type == bitshares.protocol.asset_id(0) { abo.maintenance_flag = true }
             db.account_balances.insert(abo.id, abo)
         },
     }
@@ -301,6 +331,90 @@ fn fee_cut_core(amount: i64, percent: u16) -> i64 {
     let product = bitshares.protocol.mul_u128(amount.to_u64(), percent.to_u64())
     let (q, _) = bitshares.protocol.divmod_u128(product, 10000)
     q.lo.to_i64()
+}
+
+/// The result of charging an operation fee that is deferred on a limit order.
+@derive(Copy)
+pub struct DeferredFeeCharge {
+    pub core_fee: i64 = 0
+    pub paid_fee: bitshares.protocol.Asset = bitshares.protocol.Asset {}
+}
+
+/// Charge a limit-order create/update fee following the C++ evaluator
+/// overrides (`limit_order_create_evaluator::convert_fee` / `pay_fee` and
+/// `limit_order_update_evaluator::convert_fee` / `pay_fee`).  The fee is taken
+/// from the payer and, for a non-CORE asset, converted through the asset's fee
+/// pool, but it is stored on the order as deferred rather than paid to the
+/// seller's statistics immediately.
+pub fn Database.charge_deferred_fee(
+    mut db: Database,
+    payer: bitshares.protocol.ObjectId,
+    fee: bitshares.protocol.Asset
+) -> DeferredFeeCharge fails { ChainError, std.Overflow } {
+    if fee.amount < 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee must be non-negative") }
+    if fee.amount == 0 { return DeferredFeeCharge {} }
+    let account = db.require_account(payer)?
+    if !is_authorized_asset_id(db, payer, fee.asset_id) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee payer is not authorized to use the fee asset")
+    }
+    let asset = db.require_asset(fee.asset_id)?
+    let neg = bitshares.protocol.Asset.neg(fee) ?? fee
+    db.adjust_balance(payer, neg)?
+    let core_id = bitshares.protocol.asset_id(0)
+    let core_fee: i64 = if fee.asset_id == core_id {
+        fee.amount
+    } else {
+        let conv = bitshares.protocol.Price.mul_asset(asset.options.core_exchange_rate, fee) ?? bitshares.protocol.Asset {}
+        if conv.asset_id != core_id {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee asset core_exchange_rate does not convert to core")
+        }
+        let core_amt: i64 = conv.amount
+        let dyn = db.require_dynamic(fee.asset_id)?
+        if core_amt > dyn.fee_pool {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee pool balance is less than the amount required to convert fee")
+        }
+        dyn.fee_pool -= core_amt
+        if db.head_block_time().sec_since_epoch <= HARDFORK_CORE_604_TIME {
+            // Before CORE-604 the non-CORE fee was immediately booked as issuer
+            // revenue; there is no paid-fee asset to defer.
+            dyn.accumulated_fees += fee.amount
+        }
+        db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+        core_amt
+    }
+    let paid_fee = if fee.asset_id != core_id && db.head_block_time().sec_since_epoch > HARDFORK_CORE_604_TIME {
+        fee
+    } else {
+        bitshares.protocol.Asset {}
+    }
+    let _ = account
+    DeferredFeeCharge { core_fee: core_fee, paid_fee: paid_fee }
+}
+
+/// Records a core fee in the payer's statistics using `account_statistics_object::pay_fee`.
+pub fn Database.pay_fee_statistics(
+    mut db: Database,
+    payer: bitshares.protocol.ObjectId,
+    core_fee: i64
+) -> () fails { ChainError } {
+    if core_fee <= 0 { return }
+    let account = db.require_account(payer)?
+    let threshold = db.global_property.parameters.cashback_vesting_threshold
+    match db.account_stats.lookup(account.statistics) {
+        .Some(stat) => {
+            let s = stat
+            s.pay_fee(core_fee, threshold)
+            db.account_stats.insert(s.id, s)
+        },
+        .None => {
+            let s = AccountStatisticsObject {}
+            s.id = db.next_id(2, IMPL_ACCOUNT_STATISTICS_TYPE)
+            s.owner = account.id
+            s.name = account.name.clone()
+            s.pay_fee(core_fee, threshold)
+            db.account_stats.insert(s.id, s)
+        },
+    }
 }
 
 /// `generic_evaluator::prepare_fee` + `convert_fee` + `pay_fee`: charge `fee`
@@ -353,6 +467,63 @@ pub fn Database.charge_fee(mut db: Database, payer: bitshares.protocol.ObjectId,
     }
 }
 
+pub fn Database.charge_fee_to_fba(mut db: Database, payer: bitshares.protocol.ObjectId, fee: bitshares.protocol.Asset, fba_id: bitshares.protocol.ObjectId) -> () fails { ChainError, std.Overflow, bitshares.protocol.AssertionFailed, std.DivByZero } {
+    if fee.amount < 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee must be non-negative") }
+    if fee.amount == 0 { return }
+    let account = db.require_account(payer)?
+    if !is_authorized_asset_id(db, payer, fee.asset_id) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee payer is not authorized to use the fee asset")
+    }
+    let asset = db.require_asset(fee.asset_id)?
+    let neg = bitshares.protocol.Asset.neg(fee) ?? fee
+    db.adjust_balance(payer, neg)?
+    let core_id = bitshares.protocol.asset_id(0)
+    let core_fee: i64 = if fee.asset_id == core_id {
+        fee.amount
+    } else {
+        let conv = bitshares.protocol.Price.mul_asset(asset.options.core_exchange_rate, fee) ?? bitshares.protocol.Asset {}
+        if conv.asset_id != core_id {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee asset core_exchange_rate does not convert to core")
+        }
+        let core_amt: i64 = conv.amount
+        let dyn = db.require_dynamic(fee.asset_id)?
+        if core_amt > dyn.fee_pool {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee pool balance is less than the amount required to convert fee")
+        }
+        dyn.accumulated_fees += fee.amount
+        dyn.fee_pool -= core_amt
+        db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+        core_amt
+    }
+    match db.fba_accumulators.lookup(fba_id) {
+        .Some(fba) => {
+            if fba.is_configured(db) {
+                let upd = fba.clone()
+                upd.accumulated_fba_fees += core_fee
+                db.fba_accumulators.insert(fba_id, upd)
+                return
+            }
+        },
+        .None => (),
+    }
+    let threshold = db.global_property.parameters.cashback_vesting_threshold
+    match db.account_stats.lookup(account.statistics) {
+        .Some(stat) => {
+            let s = stat
+            s.pay_fee(core_fee, threshold)
+            db.account_stats.insert(s.id, s)
+        },
+        .None => {
+            let s = AccountStatisticsObject {}
+            s.id = db.next_id(2, IMPL_ACCOUNT_STATISTICS_TYPE)
+            s.owner = account.id
+            s.name = account.name.clone()
+            s.pay_fee(core_fee, threshold)
+            db.account_stats.insert(s.id, s)
+        },
+    }
+}
+
 pub fn Database.record_operation(
     mut db: Database,
     op: bitshares.protocol.Operation,
@@ -377,6 +548,11 @@ pub fn Database.record_operation(
     let oh_id = oh.id
     db.operation_history.insert(oh.id, oh)
     let impacted = operation_impacted_accounts(op)
+    for acct_id in impacted.clone() {
+        notify_add(mut db.impacted_accounts, acct_id)
+        notify_add(mut db.changed_objects, acct_id)
+    }
+    record_result_changes(mut db, result.clone())
     for acct_id in impacted {
         let seq: u64 = 0
         match db.accounts.lookup(acct_id) {
@@ -412,17 +588,59 @@ pub fn Database.validate_operation(mut db: Database, op: bitshares.protocol.Oper
     let _ = db
 }
 
+/// `generic_evaluator::prepare_fee` + fee-schedule check: the operation fee must
+/// be at least the current chain fee converted to CORE.
+pub fn Database.check_operation_fee(db: Database, op: bitshares.protocol.Operation) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let fee = op.fee()
+    if fee.amount < 0 { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee must be non-negative") }
+    let payer = op.fee_payer()
+    let _account = db.require_account(payer)?
+    let fee_asset = db.require_asset(fee.asset_id)?
+    let core_id = bitshares.protocol.asset_id(0)
+    let core_fee_paid: i64 = if fee.asset_id == core_id {
+        fee.amount
+    } else {
+        let conv = bitshares.protocol.Price.mul_asset(fee_asset.options.core_exchange_rate, fee) ?? bitshares.protocol.Asset {}
+        if conv.asset_id != core_id {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "fee asset core_exchange_rate does not convert to core")
+        }
+        conv.amount
+    }
+    let required = db.global_property.parameters.current_fees.calculate_fee(op)?
+    if core_fee_paid < required.amount {
+        fail bitshares.protocol.AssertionFailed.new(INSUFFICIENT_FEE.to_u16(), "Insufficient Fee Paid")
+    }
+}
+
 pub fn Database.apply_operation(mut db: Database, op: bitshares.protocol.Operation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.operation_validate(op)?
     let fee = op.fee()
-    if fee.amount != 0 {
+    // Limit order create/update defer their fee on the order object instead of
+    // paying it immediately; their evaluators call `charge_deferred_fee`.
+    let fee_deferred = match op {
+        .LimitOrderCreate(_) => true,
+        .LimitOrderUpdate(_) => true,
+        _ => false,
+    }
+    let fba_fee_num: Option<u64> = if db.head_block_time().sec_since_epoch >= HARDFORK_563_TIME {
+        match op {
+            .TransferToBlind(_) => .Some(0),
+            .BlindTransfer(_) => .Some(1),
+            .TransferFromBlind(_) => .Some(2),
+            _ => .None,
+        }
+    } else { .None }
+    if fee.amount != 0 && !fee_deferred {
         let payer = op.fee_payer()
         if op is .BlindTransfer(_) || op is .TransferFromBlind(_) {
             // Confidential operations deposit the fee from blinded surplus to the
             // temporary account before the generic fee charge.
             db.adjust_balance(payer, fee)?
         }
-        db.charge_fee(payer, fee)?
+        match fba_fee_num {
+            .Some(num) => db.charge_fee_to_fba(payer, fee, impl_id(IMPL_FBA_ACCUMULATOR_TYPE, num))?,
+            .None => db.charge_fee(payer, fee)?,
+        }
     }
     let result = match op {
         .Transfer(o) => apply_transfer(mut db, o)?,
@@ -513,6 +731,7 @@ pub fn Database.apply_transaction(mut db: Database, trx: bitshares.protocol.Tran
     let processed = bitshares.protocol.ProcessedTransaction {}
     processed.transaction = trx.clone()
     for op in trx.operations {
+        db.check_operation_fee(op.clone())?
         let result = if apply {
             db.apply_operation(op)?
         } else {
@@ -590,6 +809,7 @@ pub fn Database.apply_signed_transaction(
         out.transaction = trx.transaction.clone()
         out.signatures = trx.signatures.clone()
         for op in trx.transaction.operations {
+            db.check_operation_fee(op.clone())?
             let result = if apply {
                 db.apply_operation(op)?
             } else {
@@ -627,6 +847,7 @@ pub fn Database.push_transaction(
     }
     let processed = db.apply_signed_transaction(trx.clone(), true)?
     db.pending_transactions.push(processed.clone())
+    db.notify_on_pending_transaction(trx.clone())
     processed
 }
 
@@ -688,6 +909,7 @@ pub fn Database.apply_block(mut db: Database, block: bitshares.protocol.SignedBl
     }
     db.current_block_num = block_num
     db.current_block_time = header.timestamp
+    db.clear_changed_objects()
     let maint_needed = db.dynamic_global_property.next_maintenance_time.sec_since_epoch <= header.timestamp.sec_since_epoch
     let session = db.start_undo_session()
     for ptx in block.transactions {
@@ -705,10 +927,11 @@ pub fn Database.apply_block(mut db: Database, block: bitshares.protocol.SignedBl
     db.create_block_summary(db.dynamic_global_property.head_block_id, block_num)
     db.clear_expired_transactions()
     db.clear_expired_proposals()
-    db.clear_expired_orders()
-    db.clear_expired_force_settlements()
-    db.clear_expired_htlcs()
-    db.update_expired_feeds()
+    db.process_tickets()
+    db.clear_expired_orders()?
+    db.clear_expired_force_settlements()?
+    db.clear_expired_htlcs()?
+    db.update_expired_feeds()?
     db.update_core_exchange_rates()
     db.update_withdraw_permissions()
     db.update_credit_offers_and_deals()
@@ -719,6 +942,9 @@ pub fn Database.apply_block(mut db: Database, block: bitshares.protocol.SignedBl
     let _ = session
     db.block_database.store(bitshares.protocol.SignedBlockHeader.id(block.header), block)
     db.pending_transactions = []
+    // Emit block/changed-object notifications after the block is fully applied.
+    db.notify_applied_block(block)
+    db.notify_changed_objects()
 }
 
 pub fn Database.last_irreversible_block_num(db: Database) -> u32 {
@@ -904,9 +1130,18 @@ pub fn Database.before_last_checkpoint(db: Database, block_num: u32) -> bool {
     block_num > 0 && block_num < last
 }
 
-pub fn Database.notify_applied_block(db: Database, block: bitshares.protocol.SignedBlock) { let _ = db; let _ = block }
-pub fn Database.notify_on_pending_transaction(db: Database, tx: bitshares.protocol.SignedTransaction) { let _ = db; let _ = tx }
-pub fn Database.notify_changed_objects(db: Database) { let _ = db }
+pub fn Database.notify_applied_block(mut db: Database, block: bitshares.protocol.SignedBlock) {
+    db.notified_blocks += 1
+    db.last_notified_block = .Some(block.clone())
+}
+pub fn Database.notify_on_pending_transaction(mut db: Database, tx: bitshares.protocol.SignedTransaction) {
+    db.pending_transaction_notifications.push(tx.clone())
+}
+pub fn Database.notify_changed_objects(mut db: Database) {
+    db.notified_changed_objects = db.changed_objects.clone()
+    db.notified_removed_objects = db.removed_objects.clone()
+    db.notified_impacted_accounts = db.impacted_accounts.clone()
+}
 pub fn Database.set_applied_operation_result(db: Database, index: u64, result: bitshares.protocol.OperationResult) {
     let _ = db
     let _ = index

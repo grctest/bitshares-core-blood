@@ -59,7 +59,9 @@ test "maintenance clears expired orders and applies pending parameters" {
     assert db.limit_orders.len() == 0
     assert db.global_property.parameters.block_interval == 10
     assert db.global_property.pending_parameters is .None
-    assert db.dynamic_global_property.next_maintenance_time.sec_since_epoch == 90000 + 86400
+    // C++ perform_chain_maintenance keeps the existing maintenance cadence:
+    // next = old_next + (floor((head - old_next) / interval) + 1) * interval.
+    assert db.dynamic_global_property.next_maintenance_time.sec_since_epoch == 172800
 }
 
 test "wallet market and memo helpers" {

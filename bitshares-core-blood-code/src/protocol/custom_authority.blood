@@ -21,6 +21,7 @@ pub fn CustomAuthorityCreateOperation.validate(op: CustomAuthorityCreateOperatio
     if op.valid_from >= op.valid_to { fail AssertionFailed.new(ERR_VALIDATION, "valid_from must be earlier than valid_to") }
     if op.auth.address_auths.len() != 0 { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "Address authorities are not supported") }
     if op.auth.is_impossible() { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "impossible authority") }
+    validate_restrictions(op.restrictions, op.operation_type)?
 }
 fn custom_authority_restrictions_packed_size(xs: Vec<Restriction>) -> u64 {
     let w = Writer.new()
@@ -82,4 +83,8 @@ pub struct CustomAuthorityDeleteOperation {
 pub fn CustomAuthorityDeleteOperation.fee_payer(op: CustomAuthorityDeleteOperation) -> ObjectId { op.account }
 pub fn CustomAuthorityDeleteOperation.validate(op: CustomAuthorityDeleteOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
+    if op.account == account_id(GRAPHENE_TEMP_ACCOUNT) || op.account == account_id(GRAPHENE_COMMITTEE_ACCOUNT)
+        || op.account == account_id(GRAPHENE_WITNESS_ACCOUNT) || op.account == account_id(GRAPHENE_RELAXED_COMMITTEE_ACCOUNT) {
+        fail AssertionFailed.new(ERR_VALIDATION, "Can not delete custom authority for special accounts")
+    }
 }

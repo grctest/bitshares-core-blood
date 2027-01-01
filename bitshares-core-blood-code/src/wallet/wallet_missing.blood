@@ -68,8 +68,9 @@ pub fn WalletApi.get_blind_balances(api: WalletApi, key_or_label: str) -> Vec<bi
             .None => false,
         }
         if matches {
-            let amt = api.impl.db.get_balance(bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_TEMP_ACCOUNT), b.asset_id)
-            out.push(bitshares.protocol.Asset.new(amt.amount, b.asset_id))
+            let stored = api.impl.db.custom_storage.lookup_str(bitshares.wallet.blind_value_key(b.commitment)) ?? "0"
+            let value: i64 = std.num.parse_i64(stored) ?? 0
+            out.push(bitshares.protocol.Asset.new(value, b.asset_id))
         }
     }
     out
@@ -127,6 +128,24 @@ pub fn WalletApi.set_key_label(mut api: WalletApi, key: bitshares.protocol.Publi
     true
 }
 
+fn blind_factor_key(c: bitshares.protocol.Commitment) -> str {
+    "blinds:${bitshares.wallet.wallet_hex_str(c.value)}".clone()
+}
+
+fn blind_value_key(c: bitshares.protocol.Commitment) -> str {
+    "blindv:${bitshares.wallet.wallet_hex_str(c.value)}".clone()
+}
+
+fn blind_commitment_less(a: bitshares.protocol.Commitment, b: bitshares.protocol.Commitment) -> bool {
+    let i: u64 = 0
+    while i < 33 {
+        if a.value[i] < b.value[i] { return true }
+        if a.value[i] > b.value[i] { return false }
+        i += 1
+    }
+    false
+}
+
 pub fn WalletApi.blind_transfer_help(mut api: WalletApi, from_key_or_label: str, to_key_or_label: str, amount: str, symbol: str, broadcast: bool, to_temp: bool) -> BlindConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let asset = api.require_asset(symbol)?
     let _to_key = match api.get_public_key(to_key_or_label) {
@@ -151,14 +170,10 @@ pub fn WalletApi.blind_transfer_help(mut api: WalletApi, from_key_or_label: str,
     }
     let op = bitshares.protocol.BlindTransferOperation {}
     op.fee = bitshares.protocol.Asset.new(0, asset.id)
-    op.inputs.push(inp)
+    op.inputs.push(inp.clone())
     let amt_asset = asset.amount_from_string(amount)?
-    let blind = bitshares.protocol.BlindFactor {}
-    let rand = std.crypto.sha256(std.bytes.of_str("blind:${from_key_or_label}:${to_key_or_label}:${amount}").view_of())
-    for i in 0..32u64 { blind.value[i] = rand[i] }
-    let capi = bitshares.app.CryptoApi {}
     let out = bitshares.protocol.BlindOutput {}
-    out.commitment = capi.blind(blind, amt_asset.amount.to_u64())
+    out.commitment = inp.commitment
     let auth = bitshares.protocol.Authority {}
     auth.weight_threshold = 1
     auth.key_auths.insert(_to_key, 1)
@@ -183,6 +198,7 @@ pub fn WalletApi.transfer_to_blind(mut api: WalletApi, from_account_name_or_id: 
     op.from = from_acct.id
     let total: i64 = 0
     let out_meta: Vec<BlindConfirmationOutput> = []
+    let blind_values: Vec<[u8; 32]> = []
     let counter: u64 = 0
     for pair in to_amounts {
         let amt = asset.amount_from_string(pair.1)?
@@ -201,13 +217,40 @@ pub fn WalletApi.transfer_to_blind(mut api: WalletApi, from_account_name_or_id: 
         auth.weight_threshold = 1
         auth.key_auths.insert(pubkey, 1)
         bo.owner = auth.clone()
-        op.outputs.push(bo)
+        let data = bitshares.protocol.StealthConfirmationMemoData {}
+        data.amount = amt.clone()
+        data.blinding_factor = bitshares.protocol.Sha256 { bytes: blind.value }
+        data.commitment = bo.commitment
+        let otk_pub = pubkey
+        let conf = bitshares.wallet.make_stealth_confirmation(otk_pub, pubkey, data.clone())
+        bo.stealth_memo = .Some(conf.clone())
+        op.outputs.push(bo.clone())
+        blind_values.push(blind.value)
+        api.impl.db.custom_storage.insert(blind_factor_key(bo.commitment), bitshares.wallet.wallet_hex_str(blind.value))
+        api.impl.db.custom_storage.insert(blind_value_key(bo.commitment), "${amt.amount}")
         let meta = BlindConfirmationOutput {}
         meta.label = pair.0.clone()
         meta.pub_key = pubkey
         meta.auth = auth.clone()
+        meta.decrypted_memo = data
+        meta.confirmation = conf.clone()
+        meta.confirmation_receipt = conf.to_base58_string()
         out_meta.push(meta)
         counter += 1
+    }
+    // Keep outputs sorted by commitment id as required by protocol validation.
+    op.outputs.sort_by { a, b => {
+        if blind_commitment_less(a.commitment, b.commitment) { std.Ordering.Less }
+        else if blind_commitment_less(b.commitment, a.commitment) { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    } }
+    if blind_values.len() == 1 {
+        for i in 0..32u64 { op.blinding_factor.value[i] = blind_values[0][i] }
+    } else if blind_values.len() > 1 {
+        match bitshares.protocol.blind_sum(blind_values, blind_values.len().to_u32()) {
+            .Some(v) => { for i in 0..32u64 { op.blinding_factor.value[i] = v[i] } },
+            .None => fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "blind sum failed"),
+        }
     }
     op.amount = bitshares.protocol.Asset.new(total, asset.id)
     let tx = bitshares.protocol.Transaction {}
@@ -224,22 +267,41 @@ pub fn WalletApi.transfer_from_blind(mut api: WalletApi, from_blind_account_key_
     let to = api.require_account(to_account_name_or_id)?
     let asset = api.require_asset(asset_symbol_or_id)?
     let amt = asset.amount_from_string(amount)?
+    let op = bitshares.protocol.TransferFromBlindOperation {}
+    op.to = to.id
+    op.amount = amt
+    let req_fee = api.impl.db.global_property.parameters.current_fees.calculate_fee(.TransferFromBlind(op.clone()))?
     let input: Option<bitshares.protocol.BlindInput> = .None
+    let input_value: i64 = 0
     let ids = api.impl.db.blinded_balances.keys()
     for id in ids {
         let b = api.impl.db.blinded_balances.lookup(id) ?? bitshares.chain.BlindedBalanceObject {}
         if b.asset_id == asset.id {
-            input = .Some(bitshares.protocol.BlindInput { commitment: b.commitment, owner: b.owner.clone() })
+            let val = std.num.parse_i64(api.impl.db.custom_storage.lookup_str(blind_value_key(b.commitment)) ?? "0") ?? 0
+            if val >= amt.amount + req_fee.amount {
+                input = .Some(bitshares.protocol.BlindInput { commitment: b.commitment, owner: b.owner.clone() })
+                input_value = val
+            }
         }
     }
     let inp = match input {
         .Some(i) => i,
         .None => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "no blinded balance found"),
     }
-    let op = bitshares.protocol.TransferFromBlindOperation {}
-    op.to = to.id
-    op.amount = amt
-    op.inputs.push(inp)
+    op.inputs.push(inp.clone())
+    // If we know the blinding factor for this input commitment, use it.
+    match api.impl.db.custom_storage.lookup_str(blind_factor_key(inp.commitment)) {
+        .Some(hex) => {
+            let bytes = bitshares.wallet.wallet_parse_hex(hex)
+            if bytes.len() >= 32 {
+                for i in 0..32u64 { op.blinding_factor.value[i] = bytes[i] }
+            }
+        },
+        .None => (),
+    }
+    if input_value >= amt.amount + req_fee.amount {
+        op.fee = bitshares.protocol.Asset.new(input_value - amt.amount, asset.id)
+    }
     let tx = bitshares.protocol.Transaction {}
     tx.operations.push(.TransferFromBlind(op))
     let signed = api.submit_transaction(tx, broadcast)?
@@ -253,6 +315,39 @@ pub fn WalletApi.receive_blind_transfer(mut api: WalletApi, confirmation_receipt
     r.memo = opt_memo.clone()
     r.from_label = opt_from.clone()
     r.used = false
+    let parsed: Option<bitshares.protocol.StealthConfirmation> = try { .Some(bitshares.protocol.StealthConfirmation.from_base58_string(confirmation_receipt)?) } catch {
+        bitshares.protocol.AssertionFailed { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(conf) => {
+            r.conf = conf.clone()
+            match conf.to {
+                .Some(k) => r.to_key = k,
+                .None => (),
+            }
+            match bitshares.wallet.decrypt_stealth_memo_data(conf.clone()) {
+                .Some(data) => {
+                    r.data = data.clone()
+                    r.amount = data.amount.clone()
+                    match data.from {
+                        .Some(k) => r.from_key = k,
+                        .None => (),
+                    }
+                    for kl in api.impl.wallet.labeled_keys {
+                        if kl.key == r.to_key { r.to_label = kl.label.clone() }
+                    }
+                    for id in api.impl.db.blinded_balances.keys() {
+                        let b = api.impl.db.blinded_balances.lookup(id) ?? bitshares.chain.BlindedBalanceObject {}
+                        if b.commitment == data.commitment { r.control_authority = b.owner.clone() }
+                    }
+                    r.date = api.impl.db.head_block_time()
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
     api.impl.wallet.blind_receipts.push(r.clone())
     r
 }

@@ -51,6 +51,37 @@ pub fn Database.get_viable_custom_authorities(
     result
 }
 
+/// Build the protocol-level custom-authority lookup table valid at `now`.
+pub fn Database.get_custom_authority_lookup(
+    db: Database,
+    now: bitshares.protocol.TimePointSec
+) -> Vec<bitshares.protocol.CustomAuthorityData> {
+    let result: Vec<bitshares.protocol.CustomAuthorityData> = []
+    let ids = db.custom_authorities.keys()
+    for id in ids {
+        match db.custom_authorities.lookup(id) {
+            .Some(auth) => {
+                if auth.is_valid(now) {
+                    let data = bitshares.protocol.CustomAuthorityData {}
+                    data.id = auth.id
+                    data.account = auth.account
+                    data.enabled = auth.enabled
+                    data.valid_from = auth.valid_from
+                    data.valid_to = auth.valid_to
+                    data.operation_type = auth.operation_type
+                    data.auth = auth.auth.clone()
+                    for pair in auth.restrictions {
+                        data.restrictions.push(pair.1.clone())
+                    }
+                    result.push(data)
+                }
+            },
+            .None => (),
+        }
+    }
+    result
+}
+
 pub fn Database.last_non_undoable_block_num(db: Database) -> u32 {
     let undo_size = db.undo_db_size
     let active = db.undo_db_active_sessions

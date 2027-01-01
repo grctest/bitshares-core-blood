@@ -27,12 +27,10 @@ pub fn wif_to_key(wif_key: str) -> Option<bitshares.protocol.PrivateKey> {
     while i < payload_len { payload.push(decoded[i]); i += 1 }
     let check1 = std.crypto.sha256(payload.view_of())
     let check2 = std.crypto.sha256(check1)
-    let mut_valid = true
-    let single_ok = decoded[payload_len] == check1[0] && decoded[payload_len + 1] == check1[1]
-        && decoded[payload_len + 2] == check1[2] && decoded[payload_len + 3] == check1[3]
     let double_ok = decoded[payload_len] == check2[0] && decoded[payload_len + 1] == check2[1]
         && decoded[payload_len + 2] == check2[2] && decoded[payload_len + 3] == check2[3]
-    if !single_ok && !double_ok { return .None }
+    if !double_ok { return .None }
+    if payload_len >= 33 && decoded[0] != 0x80u8 { return .None }
     if payload_len != 33 { return .None }
     let out = bitshares.protocol.PrivateKey {}
     let j: u64 = 0

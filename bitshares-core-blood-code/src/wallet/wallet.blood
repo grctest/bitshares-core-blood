@@ -8,22 +8,28 @@ pub struct WalletApi {
 pub fn WalletApi.new(db: bitshares.chain.Database) -> WalletApi {
     let api = WalletApi {}
     api.impl = WalletApiImpl.new(db)
+    api.impl.wallet.chain_id = api.impl.chain_id
     api
 }
 
 pub fn WalletApi.is_locked(api: WalletApi) -> bool { api.impl.is_locked() }
 pub fn WalletApi.unlock(mut api: WalletApi, password: str) -> bool {
-    if !api.impl.password_set { return false }
     if password.len() == 0 { return false }
     let h = std.crypto.sha512(std.bytes.of_str(password).view_of())
-    let i: u64 = 0
-    while i < 64 {
-        if h[i] != api.impl.password_hash[i] { return false }
-        i += 1
+    if api.impl.password_set {
+        let i: u64 = 0
+        while i < 64 {
+            if h[i] != api.impl.password_hash[i] { return false }
+            i += 1
+        }
+    } else if api.impl.wallet.cipher_keys.len() == 0 {
+        return false
     }
+    for i in 0..64u64 { api.impl.password_hash[i] = h[i] }
     if api.impl.wallet.cipher_keys.len() > 0 {
-        api.impl.decrypt_keys()
+        if !api.impl.decrypt_keys() { return false }
     }
+    api.impl.password_set = true
     api.impl.unlocked = true
     true
 }

@@ -1,0 +1,322 @@
+// Tests for SameT fund evaluator parity with C++ BitShares Core.
+namespace tests.samet_fund
+
+fn fund_core(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))?
+}
+
+fn create_fund(
+    mut db: bitshares.chain.Database,
+    owner: bitshares.protocol.ObjectId,
+    balance: i64,
+    fee_rate: u32
+) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.SametFundCreateOperation {}
+    op.owner_account = owner
+    op.asset_type = bitshares.protocol.asset_id(0)
+    op.balance = balance
+    op.fee_rate = fee_rate
+    let res = db.apply_operation(.SametFundCreate(op))?
+    match res {
+        .ObjectId(id) => id,
+        _ => fail bitshares.chain.ChainError.new(bitshares.chain.TRANSACTION_PROCESS_EXCEPTION, "expected object id"),
+    }
+}
+
+fn update_fund(
+    mut db: bitshares.chain.Database,
+    owner: bitshares.protocol.ObjectId,
+    fund_id: bitshares.protocol.ObjectId,
+    delta: Option<i64>,
+    new_fee_rate: Option<u32>
+) -> bitshares.protocol.OperationResult fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.SametFundUpdateOperation {}
+    op.owner_account = owner
+    op.fund_id = fund_id
+    match delta {
+        .Some(d) => op.delta_amount = .Some(bitshares.protocol.Asset.new(d, bitshares.protocol.asset_id(0))),
+        .None => (),
+    }
+    op.new_fee_rate = new_fee_rate
+    db.apply_operation(.SametFundUpdate(op))?
+}
+
+fn borrow_fund(
+    mut db: bitshares.chain.Database,
+    borrower: bitshares.protocol.ObjectId,
+    fund_id: bitshares.protocol.ObjectId,
+    amount: i64
+) -> bitshares.protocol.OperationResult fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.SametFundBorrowOperation {}
+    op.borrower = borrower
+    op.fund_id = fund_id
+    op.borrow_amount = bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0))
+    db.apply_operation(.SametFundBorrow(op))?
+}
+
+fn repay_fund(
+    mut db: bitshares.chain.Database,
+    account: bitshares.protocol.ObjectId,
+    fund_id: bitshares.protocol.ObjectId,
+    repay_amount: i64,
+    fee_amount: i64
+) -> bitshares.protocol.OperationResult fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.SametFundRepayOperation {}
+    op.account = account
+    op.fund_id = fund_id
+    op.repay_amount = bitshares.protocol.Asset.new(repay_amount, bitshares.protocol.asset_id(0))
+    op.fund_fee = bitshares.protocol.Asset.new(fee_amount, bitshares.protocol.asset_id(0))
+    db.apply_operation(.SametFundRepay(op))?
+}
+
+test "samet fund hardfork gate and CRUD parity" {
+    let db = bitshares.chain.Database.new()
+    let owner = bitshares.protocol.account_id(0)
+    let other = bitshares.protocol.account_id(1)
+    fund_core(mut db, owner, 1_000_000)?
+    fund_core(mut db, other, 1_000_000)?
+
+    // Creating a fund is rejected before the CORE-2351 hardfork.
+    let early = try { let _ = create_fund(mut db, owner, 10_000, 100)?; false } catch { _ => true }
+    assert early
+    assert db.samet_funds.len() == 0
+
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: bitshares.chain.HARDFORK_CORE_2351_TIME
+    }
+
+    // Validation and balance checks.
+    let create = bitshares.protocol.SametFundCreateOperation {}
+    create.owner_account = owner
+    create.asset_type = bitshares.protocol.asset_id(0)
+    create.balance = 0
+    create.fee_rate = 100
+    let zero_balance = try { let _ = db.apply_operation(.SametFundCreate(create))?; false } catch { _ => true }
+    assert zero_balance
+
+    let nonexistent = bitshares.protocol.SametFundCreateOperation {}
+    nonexistent.owner_account = owner
+    nonexistent.asset_type = bitshares.protocol.asset_id(99)
+    nonexistent.balance = 100
+    let bad_asset = try { let _ = db.apply_operation(.SametFundCreate(nonexistent))?; false } catch { _ => true }
+    assert bad_asset
+
+    let too_much = try { let _ = create_fund(mut db, other, 2_000_000, 100)?; false } catch { _ => true }
+    assert too_much
+    assert db.get_balance(other, bitshares.protocol.asset_id(0)).amount == 1_000_000
+
+    // No protocol upper bound on fee_rate (C++ accepts values above 100%).
+    let fund_id = create_fund(mut db, owner, 10_000, 20_000_000)?
+    assert db.samet_funds.len() == 1
+    let f0 = db.samet_funds.lookup(fund_id) ?? bitshares.chain.SametFundObject {}
+    assert f0.owner_account == owner
+    assert f0.asset_type == bitshares.protocol.asset_id(0)
+    assert f0.balance == 10_000
+    assert f0.fee_rate == 20_000_000
+    assert f0.unpaid_amount == 0
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 990_000
+
+    // Validation failures for update.
+    let no_change = bitshares.protocol.SametFundUpdateOperation {}
+    no_change.owner_account = owner
+    no_change.fund_id = fund_id
+    let rejected_no_change = try { let _ = db.apply_operation(.SametFundUpdate(no_change))?; false } catch { _ => true }
+    assert rejected_no_change
+
+    let zero_delta = try { let _ = update_fund(mut db, owner, fund_id, .Some(0), .None)?; false } catch { _ => true }
+    assert zero_delta
+
+    // Same fee rate, wrong owner, asset mismatch, withdrawing the whole balance.
+    let same_rate = try { let _ = update_fund(mut db, owner, fund_id, .None, .Some(20_000_000))?; false } catch { _ => true }
+    assert same_rate
+    let wrong_owner_update = try { let _ = update_fund(mut db, other, fund_id, .Some(1), .None)?; false } catch { _ => true }
+    assert wrong_owner_update
+
+    let wrong_asset = bitshares.protocol.SametFundUpdateOperation {}
+    wrong_asset.owner_account = owner
+    wrong_asset.fund_id = fund_id
+    wrong_asset.delta_amount = .Some(bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)))
+    let rejected_asset = try { let _ = db.apply_operation(.SametFundUpdate(wrong_asset))?; false } catch { _ => true }
+    assert rejected_asset
+
+    let withdraw_all = try { let _ = update_fund(mut db, owner, fund_id, .Some(-10_000), .None)?; false } catch { _ => true }
+    assert withdraw_all
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 990_000
+
+    // Deposit and fee rate update.
+    let _ = update_fund(mut db, owner, fund_id, .Some(5_000), .Some(100))?
+    let f1 = db.samet_funds.lookup(fund_id) ?? bitshares.chain.SametFundObject {}
+    assert f1.balance == 15_000
+    assert f1.fee_rate == 100
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 985_000
+
+    // Withdraw partial and update fee rate simultaneously.
+    let _ = update_fund(mut db, owner, fund_id, .Some(-14_999), .Some(200))?
+    let f2 = db.samet_funds.lookup(fund_id) ?? bitshares.chain.SametFundObject {}
+    assert f2.balance == 1
+    assert f2.fee_rate == 200
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 999_999
+
+    // Borrowing makes the delta-update branch unavailable.
+    let borrow_id = fund_id
+    let _ = borrow_fund(mut db, other, borrow_id, 1)?
+    let update_while_unpaid = try { let _ = update_fund(mut db, owner, fund_id, .Some(1), .None)?; false } catch { _ => true }
+    assert update_while_unpaid
+    // Updating only the fee rate is still allowed while unpaid.
+    let _ = update_fund(mut db, owner, fund_id, .None, .Some(10))?
+
+    // Delete restrictions: nonexistent, wrong owner, unpaid amount.
+    let missing_delete = bitshares.protocol.SametFundDeleteOperation {}
+    missing_delete.owner_account = owner
+    missing_delete.fund_id = bitshares.protocol.ObjectId { number: fund_id.number + 100 }
+    let rejected_missing = try { let _ = db.apply_operation(.SametFundDelete(missing_delete))?; false } catch { _ => true }
+    assert rejected_missing
+
+    let wrong_delete = bitshares.protocol.SametFundDeleteOperation {}
+    wrong_delete.owner_account = other
+    wrong_delete.fund_id = fund_id
+    let rejected_owner = try { let _ = db.apply_operation(.SametFundDelete(wrong_delete))?; false } catch { _ => true }
+    assert rejected_owner
+
+    let unpaid_delete = bitshares.protocol.SametFundDeleteOperation {}
+    unpaid_delete.owner_account = owner
+    unpaid_delete.fund_id = fund_id
+    let rejected_unpaid = try { let _ = db.apply_operation(.SametFundDelete(unpaid_delete))?; false } catch { _ => true }
+    assert rejected_unpaid
+
+    // Repay the 1 unit borrowed; fee ceil(1 * 0.001%) = 1; only the fee is added to fund balance.
+    let r = repay_fund(mut db, other, fund_id, 1, 1)?
+    match r {
+        .ExtendableResult(er) => match er.impacted_accounts {
+            .Some(ids) => assert ids.len() == 1 && ids[0] == owner,
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    let f3 = db.samet_funds.lookup(fund_id) ?? bitshares.chain.SametFundObject {}
+    assert f3.balance == 2
+    assert f3.unpaid_amount == 0
+
+    let del = bitshares.protocol.SametFundDeleteOperation {}
+    del.owner_account = owner
+    del.fund_id = fund_id
+    let del_res = db.apply_operation(.SametFundDelete(del))?
+    match del_res {
+        .AssetResult(a) => {
+            assert a.amount == 2
+            assert a.asset_id == bitshares.protocol.asset_id(0)
+        },
+        _ => assert false,
+    }
+    assert db.samet_funds.len() == 0
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 1_000_001
+}
+
+test "samet fund borrow repay accounting and fee rounding" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: bitshares.chain.HARDFORK_CORE_2351_TIME
+    }
+    let owner = bitshares.protocol.account_id(0)
+    let borrower = bitshares.protocol.account_id(1)
+    let repayer = bitshares.protocol.account_id(2)
+    fund_core(mut db, owner, 1_000_000)?
+    fund_core(mut db, borrower, 1_000)?
+    fund_core(mut db, repayer, 1_000)?
+
+    // 1% fee rate.
+    let fund_id = create_fund(mut db, owner, 10_000, 10_000)?
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 990_000
+
+    // Borrow checks.
+    let too_big = try { let _ = borrow_fund(mut db, borrower, fund_id, 10_001)?; false } catch { _ => true }
+    assert too_big
+
+    let wrong_borrow_asset = bitshares.protocol.SametFundBorrowOperation {}
+    wrong_borrow_asset.borrower = borrower
+    wrong_borrow_asset.fund_id = fund_id
+    wrong_borrow_asset.borrow_amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1))
+    let rejected_borrow_asset = try { let _ = db.apply_operation(.SametFundBorrow(wrong_borrow_asset))?; false } catch { _ => true }
+    assert rejected_borrow_asset
+
+    // Borrowing does not change fund balance, only unpaid_amount.
+    let b1 = borrow_fund(mut db, borrower, fund_id, 4_000)?
+    match b1 {
+        .ExtendableResult(er) => match er.impacted_accounts {
+            .Some(ids) => assert ids.len() == 1 && ids[0] == owner,
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    let f1 = db.samet_funds.lookup(fund_id) ?? bitshares.chain.SametFundObject {}
+    assert f1.balance == 10_000
+    assert f1.unpaid_amount == 4_000
+    assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 5_000
+
+    // Available capacity is balance - unpaid_amount.
+    let b2 = borrow_fund(mut db, borrower, fund_id, 6_000)?
+    match b2 {
+        .ExtendableResult(_) => assert true,
+        _ => assert false,
+    }
+    let too_big2 = try { let _ = borrow_fund(mut db, borrower, fund_id, 1)?; false } catch { _ => true }
+    assert too_big2
+
+    // Repay more than unpaid is rejected.
+    let over_repay = try { let _ = repay_fund(mut db, repayer, fund_id, 10_001, 0)?; false } catch { _ => true }
+    assert over_repay
+
+    // Repay asset mismatch.
+    let wrong_repay_asset = bitshares.protocol.SametFundRepayOperation {}
+    wrong_repay_asset.account = repayer
+    wrong_repay_asset.fund_id = fund_id
+    wrong_repay_asset.repay_amount = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1))
+    wrong_repay_asset.fund_fee = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1))
+    let rejected_repay_asset = try { let _ = db.apply_operation(.SametFundRepay(wrong_repay_asset))?; false } catch { _ => true }
+    assert rejected_repay_asset
+
+    // Required fee: ceil(1 * 1%) = 1; 0 is rejected, 1 accepted.
+    let low_fee = try { let _ = repay_fund(mut db, repayer, fund_id, 1, 0)?; false } catch { _ => true }
+    assert low_fee
+    // Required fee: ceil(3 * 1%) = 1.
+    let low_fee2 = try { let _ = repay_fund(mut db, repayer, fund_id, 3, 0)?; false } catch { _ => true }
+    assert low_fee2
+
+    // Insufficient balance including fee.
+    let poor_repay = try { let _ = repay_fund(mut db, repayer, fund_id, 1_000, 1_000)?; false } catch { _ => true }
+    assert poor_repay
+
+    // Partial repay by a different account; fee goes to fund balance, not owner balance.
+    let r1 = repay_fund(mut db, repayer, fund_id, 3, 1)?
+    match r1 {
+        .ExtendableResult(er) => match er.impacted_accounts {
+            .Some(ids) => assert ids.len() == 1 && ids[0] == owner,
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    let f2 = db.samet_funds.lookup(fund_id) ?? bitshares.chain.SametFundObject {}
+    assert f2.balance == 10_001
+    assert f2.unpaid_amount == 9_997
+    assert db.get_balance(repayer, bitshares.protocol.asset_id(0)).amount == 996
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 990_000
+
+    // Overpaying the fee is accepted and the full offered fee is added to the fund.
+    let repay_all = 9_997
+    let _ = repay_fund(mut db, borrower, fund_id, repay_all, 200)?
+    let f3 = db.samet_funds.lookup(fund_id) ?? bitshares.chain.SametFundObject {}
+    assert f3.balance == 10_201
+    assert f3.unpaid_amount == 0
+    assert db.get_balance(borrower, bitshares.protocol.asset_id(0)).amount == 11_000 - 9_997 - 200
+
+    // Fund can be deleted after repayment and releases all capital plus fees.
+    let del = bitshares.protocol.SametFundDeleteOperation {}
+    del.owner_account = owner
+    del.fund_id = fund_id
+    let del_res = db.apply_operation(.SametFundDelete(del))?
+    match del_res {
+        .AssetResult(a) => assert a.amount == 10_201,
+        _ => assert false,
+    }
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 1_000_201
+}

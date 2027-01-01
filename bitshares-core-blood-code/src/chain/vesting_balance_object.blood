@@ -79,6 +79,7 @@ pub fn CddVestingPolicy.get_allowed_withdraw(p: CddVestingPolicy, ctx: VestingPo
     let (hi, lo) = p.compute_coin_seconds_earned(ctx)
     let denom: u64 = if p.vesting_seconds > 0 { p.vesting_seconds.to_u64() } else { 1 }
     let (q, _) = bitshares.protocol.divmod_u128(bitshares.protocol.U128 { hi: hi, lo: lo }, denom)
+    if q.hi != 0 { return bitshares.protocol.Asset.new(ctx.balance.amount, ctx.balance.asset_id) }
     let amount = q.lo.to_i64()
     let capped = if amount > ctx.balance.amount { ctx.balance.amount } else { amount }
     bitshares.protocol.Asset.new(capped, ctx.balance.asset_id)
@@ -92,7 +93,7 @@ pub fn CddVestingPolicy.is_deposit_allowed(p: CddVestingPolicy, ctx: VestingPoli
 }
 
 pub fn CddVestingPolicy.is_withdraw_allowed(p: CddVestingPolicy, ctx: VestingPolicyContext) -> bool {
-    ctx.amount.amount <= p.get_allowed_withdraw(ctx).amount
+    ctx.amount.asset_id == ctx.balance.asset_id && ctx.amount.amount <= p.get_allowed_withdraw(ctx).amount
 }
 
 pub fn CddVestingPolicy.on_deposit(mut p: CddVestingPolicy, ctx: VestingPolicyContext) {

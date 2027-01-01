@@ -12,7 +12,27 @@ pub struct HistoryApi {
 
 pub fn HistoryApi.get_account_history(api: HistoryApi, account_name_or_id: str, stop: bitshares.protocol.ObjectId, limit: u32, start: bitshares.protocol.ObjectId) -> Vec<bitshares.chain.OperationHistoryObject> {
     let dapi = DatabaseApi { db: api.db.clone() }
-    dapi.get_account_history(account_name_or_id, limit)
+    let id = try { dapi.get_account_id_from_string(account_name_or_id)? } catch { bitshares.chain.ChainError { .. } => return [] }
+    let entries: Vec<bitshares.chain.AccountHistoryObject> = []
+    let ah_ids = api.db.account_history.keys()
+    for ah_id in ah_ids {
+        let ah = api.db.account_history.lookup(ah_id) ?? bitshares.chain.AccountHistoryObject {}
+        if ah.account == id { entries.push(ah) }
+    }
+    entries.sort_by { a, b => b.sequence.cmp(a.sequence) }
+    let out: Vec<bitshares.chain.OperationHistoryObject> = []
+    for ah in entries {
+        if !stop.is_null() && ah.operation_id >= stop { continue }
+        if !start.is_null() && ah.operation_id <= start { continue }
+        match api.db.operation_history.lookup(ah.operation_id) {
+            .Some(oh) => {
+                out.push(oh)
+                if limit > 0 && out.len() >= limit.to_u64() { break }
+            },
+            .None => (),
+        }
+    }
+    out
 }
 
 pub fn HistoryApi.get_account_history_by_operations(api: HistoryApi, account_name_or_id: str, operation_types: Vec<u16>, start: u32, limit: u32) -> HistoryOperationDetail {
@@ -36,7 +56,15 @@ pub fn HistoryApi.get_account_history_derived(api: HistoryApi, account_name_or_i
     let result = HistoryDerivedResult {}
     let detail = api.get_account_history_by_operations(account_name_or_id, operation_types, start, limit)
     result.total_count = detail.total_count
-    let _ = detail.operation_history_objs
+    let count: u32 = 0
+    for oh in detail.operation_history_objs {
+        if count >= limit { break }
+        let ex = bitshares.wallet.OperationDetailEx {}
+        ex.op = oh.clone()
+        ex.description = bitshares.wallet.describe_operation(oh.op.clone())
+        result.details.push(ex)
+        count += 1
+    }
     result
 }
 
@@ -83,20 +111,29 @@ pub struct NetworkBroadcastApi {
     pub callbacks: Vec<u64> = []
     pub pending_callbacks: u64 = 0
     pub applied_blocks: u64 = 0
+    pub pending_transaction_callbacks: Vec<u64> = []
+    pub pending_transaction_notifications: u64 = 0
+    pub last_pending_transaction: Option<bitshares.protocol.SignedTransaction> = .None
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let _ = api.db.apply_signed_transaction(trx.clone(), true)?
+    api.db.notify_on_pending_transaction(trx.clone())
+    api.on_pending_transaction(trx.clone())
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction_with_callback(mut api: NetworkBroadcastApi, callback: u64, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let _ = api.db.apply_signed_transaction(trx.clone(), true)?
+    api.db.notify_on_pending_transaction(trx.clone())
+    api.on_pending_transaction(trx.clone())
     api.callbacks.push(callback)
     api.pending_callbacks += 1
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction_synchronous(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> TransactionConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     let processed = api.db.apply_signed_transaction(trx.clone(), true)?
+    api.db.notify_on_pending_transaction(trx.clone())
+    api.on_pending_transaction(trx.clone())
     let r = TransactionConfirmation {}
     r.id = bitshares.protocol.Transaction.id(trx.transaction)
     r.block_num = api.db.dynamic_global_property.head_block_number
@@ -115,6 +152,17 @@ pub fn NetworkBroadcastApi.on_applied_block(mut api: NetworkBroadcastApi, block:
     let _ = block
     api.callbacks.clear()
     api.pending_callbacks = 0
+}
+
+pub fn NetworkBroadcastApi.set_pending_transaction_callback(mut api: NetworkBroadcastApi, callback: u64) -> () {
+    api.pending_transaction_callbacks.push(callback)
+}
+
+pub fn NetworkBroadcastApi.on_pending_transaction(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> () {
+    api.last_pending_transaction = .Some(trx.clone())
+    if api.pending_transaction_callbacks.len() > 0 {
+        api.pending_transaction_notifications += 1
+    }
 }
 
 pub fn NetworkBroadcastApi.pending_callback_count(api: NetworkBroadcastApi) -> u64 {
@@ -409,15 +457,25 @@ pub fn DummyApi.dummy(api: DummyApi) -> bool {
 pub struct LoginApi {
     pub app: Application = Application {}
     pub logged_in: bool = false
+    pub logged_in_user: str = ""
 }
 
 pub fn LoginApi.login(mut api: LoginApi, user: str, password: str) -> bool {
+    let required = api.app.get_api_access_info(user)
+    match required {
+        .Some(info) => {
+            if password != info.password { return false }
+        },
+        .None => (),
+    }
     api.logged_in = true
+    api.logged_in_user = user.clone()
     true
 }
 
-pub fn LoginApi.logout(api: LoginApi) -> bool {
-    let _ = api
+pub fn LoginApi.logout(mut api: LoginApi) -> bool {
+    api.logged_in = false
+    api.logged_in_user = ""
     false
 }
 
@@ -440,4 +498,14 @@ pub fn LoginApi.orders(api: LoginApi) -> OrdersApi { OrdersApi { db: api.app.dat
 pub fn LoginApi.debug(api: LoginApi) -> bitshares.debug_witness.DebugApi { bitshares.debug_witness.DebugApi.new(api.app.database.clone()) }
 pub fn LoginApi.custom_operations(api: LoginApi) -> CustomOperationsApi { CustomOperationsApi { db: api.app.database.clone() } }
 pub fn LoginApi.dummy(api: LoginApi) -> DummyApi { let _ = api; DummyApi {} }
-pub fn LoginApi.is_database_api_allowed(api: LoginApi) -> bool { let _ = api; true }
+pub fn LoginApi.is_database_api_allowed(api: LoginApi) -> bool {
+    match api.app.get_api_access_info(api.logged_in_user) {
+        .None => true,
+        .Some(info) => {
+            for a in info.allowed_apis {
+                if a == "database" || a == "database_api" || a == "*" { return true }
+            }
+            false
+        },
+    }
+}

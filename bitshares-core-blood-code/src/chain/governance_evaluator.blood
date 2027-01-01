@@ -111,11 +111,18 @@ pub fn apply_proposal_create(mut db: Database, op: bitshares.protocol.ProposalCr
     trx.expiration = op.expiration_time
     p.proposed_transaction = trx.clone()
     let req = bitshares.protocol.Transaction.get_required_authorities(trx, false)
-    p.required_active_approvals = req.active
+    // All accounts which must provide both owner and active authority should be
+    // omitted from the active set; owner approval implies active approval.
+    let req_active: Vec<bitshares.protocol.ObjectId> = []
+    for a in req.active {
+        if !contains_id_in(req.owner, a) { req_active.push(a) }
+    }
+    p.required_active_approvals = req_active
     p.required_owner_approvals = req.owner
     if req.other.len() > 0 {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Proposals containing operations requiring non-account authorities are not yet implemented.")
     }
+    bitshares.protocol.Transaction.validate(trx)?
     let needs_committee = contains_id_in(p.required_active_approvals, bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT))
         || contains_id_in(p.required_owner_approvals, bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT))
     if needs_committee {
@@ -257,6 +264,22 @@ pub fn apply_withdraw_permission_create(mut db: Database, op: bitshares.protocol
     bitshares.protocol.WithdrawPermissionCreateOperation.validate(op)?
     let _from = db.require_account(op.withdraw_from_account)?
     let _to = db.require_account(op.authorized_account)?
+    let _asset = db.require_asset(op.withdrawal_limit.asset_id)?
+    let now = db.head_block_time()
+    if op.period_start_time.sec_since_epoch <= now.sec_since_epoch {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "period_start_time must be in the future")
+    }
+    if op.withdrawal_period_sec < db.global_property.parameters.block_interval.to_u32() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdrawal_period_sec is too short")
+    }
+    let total_secs = op.withdrawal_period_sec.to_u64() * op.periods_until_expiration.to_u64()
+    let exp_secs = op.period_start_time.sec_since_epoch.to_u64() + total_secs
+    if exp_secs > 0xffffffffu64 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission expiration overflow")
+    }
+    if exp_secs <= now.sec_since_epoch.to_u64() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission expired on creation")
+    }
     let perm = WithdrawPermissionObject {}
     perm.id = db.next_id(1, bitshares.protocol.WITHDRAW_PERMISSION_OBJECT_TYPE)
     perm.withdraw_from_account = op.withdraw_from_account
@@ -264,7 +287,7 @@ pub fn apply_withdraw_permission_create(mut db: Database, op: bitshares.protocol
     perm.withdrawal_limit = op.withdrawal_limit
     perm.withdrawal_period_sec = op.withdrawal_period_sec
     perm.period_start_time = op.period_start_time
-    perm.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: op.period_start_time.sec_since_epoch + op.withdrawal_period_sec * op.periods_until_expiration }
+    perm.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: exp_secs.to_u32() }
     perm.claimed_this_period = 0
     let perm_id = perm.id
     db.withdraw_permissions.insert(perm.id, perm)
@@ -280,10 +303,26 @@ pub fn apply_withdraw_permission_update(mut db: Database, op: bitshares.protocol
     if perm.withdraw_from_account != op.withdraw_from_account || perm.authorized_account != op.authorized_account {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission account mismatch")
     }
+    let _asset = db.require_asset(op.withdrawal_limit.asset_id)?
+    let now = db.head_block_time()
+    if op.period_start_time.sec_since_epoch < now.sec_since_epoch {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "period_start_time must not be in the past")
+    }
+    if op.withdrawal_period_sec < db.global_property.parameters.block_interval.to_u32() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdrawal_period_sec is too short")
+    }
+    let total_secs = op.withdrawal_period_sec.to_u64() * op.periods_until_expiration.to_u64()
+    let exp_secs = op.period_start_time.sec_since_epoch.to_u64() + total_secs
+    if exp_secs > 0xffffffffu64 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission expiration overflow")
+    }
+    if exp_secs <= now.sec_since_epoch.to_u64() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission expired on update")
+    }
     perm.withdrawal_limit = op.withdrawal_limit
     perm.withdrawal_period_sec = op.withdrawal_period_sec
     perm.period_start_time = op.period_start_time
-    perm.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: op.period_start_time.sec_since_epoch + op.withdrawal_period_sec * op.periods_until_expiration }
+    perm.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: exp_secs.to_u32() }
     db.withdraw_permissions.insert(perm.id, perm)
     bitshares.protocol.OperationResult.VoidResult
 }
@@ -294,30 +333,59 @@ pub fn apply_withdraw_permission_claim(mut db: Database, op: bitshares.protocol.
         .Some(x) => x,
         .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission not found"),
     }
-    if perm.withdraw_from_account != op.withdraw_from_account || perm.authorized_account != op.withdraw_to_account {
-        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission account mismatch")
+    let now = db.head_block_time()
+    if perm.expiration.sec_since_epoch <= now.sec_since_epoch {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission expired")
     }
-    let now = db.head_block_time().sec_since_epoch
-    if now >= perm.expiration.sec_since_epoch { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission expired") }
+    if perm.authorized_account != op.withdraw_to_account {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw to account mismatch")
+    }
+    if perm.withdraw_from_account != op.withdraw_from_account {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw from account mismatch")
+    }
+    if perm.period_start_time.sec_since_epoch > now.sec_since_epoch {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission is not yet active")
+    }
     if op.amount_to_withdraw.asset_id != perm.withdrawal_limit.asset_id {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset mismatch with withdrawal limit")
     }
-    let period_end = perm.period_start_time.sec_since_epoch + perm.withdrawal_period_sec
-    if now >= period_end {
-        perm.period_start_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
-        perm.claimed_this_period = 0
-    }
-    let available = perm.available_this_period(bitshares.protocol.TimePointSec { sec_since_epoch: now })
+    let available = perm.available_this_period(now)
     if op.amount_to_withdraw.amount > available.amount {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "amount exceeds withdrawal limit")
     }
     if db.get_balance(op.withdraw_from_account, op.amount_to_withdraw.asset_id).amount < op.amount_to_withdraw.amount {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for withdrawal")
     }
+    let _asset = db.require_asset(op.amount_to_withdraw.asset_id)?
+    if _asset.is_transfer_restricted() {
+        let issuer = _asset.issuer
+        if issuer != perm.authorized_account && issuer != perm.withdraw_from_account {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Asset has transfer_restricted flag enabled")
+        }
+    }
+    let to_acct = db.require_account(perm.authorized_account)?
+    let from_acct = db.require_account(op.withdraw_from_account)?
+    if !is_authorized_asset(db, to_acct, _asset) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Account is unauthorized to transact asset due to whitelist / blacklist")
+    }
+    if !is_authorized_asset(db, from_acct, _asset) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Account is unauthorized to withdraw asset due to whitelist / blacklist")
+    }
+    let periods = (now.sec_since_epoch - perm.period_start_time.sec_since_epoch) / perm.withdrawal_period_sec
+    let shift = periods.to_u64() * perm.withdrawal_period_sec.to_u64()
+    let next_period_start = perm.period_start_time.sec_since_epoch.to_u64() + shift
+    if next_period_start > 0xffffffffu64 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "withdraw permission period overflow")
+    }
+    perm.period_start_time = bitshares.protocol.TimePointSec { sec_since_epoch: next_period_start.to_u32() }
+    if periods == 0 {
+        perm.claimed_this_period += op.amount_to_withdraw.amount
+    } else {
+        perm.claimed_this_period = op.amount_to_withdraw.amount
+    }
     let neg = bitshares.protocol.Asset.neg(op.amount_to_withdraw)?
     db.adjust_balance(op.withdraw_from_account, neg)?
     db.adjust_balance(op.withdraw_to_account, op.amount_to_withdraw)?
-    perm.claimed_this_period += op.amount_to_withdraw.amount
     db.withdraw_permissions.insert(perm.id, perm)
     bitshares.protocol.OperationResult.VoidResult
 }

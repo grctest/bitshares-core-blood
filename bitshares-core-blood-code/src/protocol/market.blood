@@ -112,8 +112,9 @@ pub struct BidCollateralOperation {
 pub fn BidCollateralOperation.fee_payer(op: BidCollateralOperation) -> ObjectId { op.bidder }
 pub fn BidCollateralOperation.validate(op: BidCollateralOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
-    if op.additional_collateral.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "collateral must be positive") }
-    if op.debt_covered.amount < 0 { fail AssertionFailed.new(ERR_VALIDATION, "debt must not be negative") }
+    if op.debt_covered.amount != 0 && !(op.debt_covered.amount > 0 && op.additional_collateral.amount > 0) {
+        fail AssertionFailed.new(ERR_VALIDATION, "debt_covered must be zero or both debt and collateral must be positive")
+    }
 }
 
 pub struct ExecuteBidOperation {

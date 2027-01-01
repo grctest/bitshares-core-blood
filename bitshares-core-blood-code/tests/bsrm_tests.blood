@@ -1,0 +1,398 @@
+// Tests for black-swan response methods (BSRM), black-swan detection,
+// global settlement, individual settlement and force-settlement matching.
+namespace tests.bsrm
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+fn setup_mia(
+    mut db: bitshares.chain.Database,
+    now: u32,
+    price_base: i64,
+    price_quote: i64,
+    mcr: u16,
+    mssr: u16,
+    mcfr: Option<u16>,
+    bsrm: Option<u8>
+) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) fails { bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    let mia_id = bitshares.protocol.asset_id(1)
+    let core_id = bitshares.protocol.asset_id(0)
+    let dyn_id = oid((2u64 << 56) | (3u64 << 48) | 100)
+    let dyn = bitshares.chain.AssetDynamicDataObject {}
+    dyn.id = dyn_id
+    dyn.current_supply = 1000
+    db.asset_dynamic.insert(dyn_id, dyn.clone())
+    let asset = bitshares.chain.AssetObject {}
+    asset.id = mia_id
+    asset.symbol = "MIA"
+    asset.precision = 5
+    asset.issuer = bitshares.protocol.account_id(0)
+    asset.dynamic_asset_data_id = dyn_id
+    asset.options.max_supply = 1_000_000_000
+    asset.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core_id),
+        quote: bitshares.protocol.Asset.new(1, mia_id),
+    }
+    let bad_id = oid((2u64 << 56) | (4u64 << 48) | 100)
+    asset.bitasset_data_id = .Some(bad_id)
+    db.assets.insert(mia_id, asset.clone())
+    let bad = bitshares.chain.AssetBitassetDataObject {}
+    bad.id = bad_id
+    bad.asset_id = mia_id
+    bad.options.short_backing_asset = core_id
+    bad.options.force_settlement_delay_sec = 0
+    bad.options.maximum_force_settlement_volume = 10000
+    bad.options.extensions.margin_call_fee_ratio = mcfr
+    bad.options.extensions.black_swan_response_method = bsrm
+    let feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(price_base, mia_id),
+            quote: bitshares.protocol.Asset.new(price_quote, core_id),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        maintenance_collateral_ratio: mcr,
+        maximum_short_squeeze_ratio: mssr,
+    }
+    bad.median_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: mcr }
+    bad.current_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: mcr }
+    bad.current_maintenance_collateralization = bitshares.protocol.PriceFeed.maintenance_collateralization(feed)?
+    bad.current_initial_collateralization = bad.current_maintenance_collateralization
+    db.asset_bitasset.insert(bad_id, bad.clone())
+    (mia_id, bad_id)
+}
+
+fn add_call(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    borrower: bitshares.protocol.ObjectId,
+    mia_id: bitshares.protocol.ObjectId,
+    collateral: i64,
+    debt: i64
+) -> bitshares.protocol.ObjectId fails { bitshares.protocol.AssertionFailed } {
+    let core_id = bitshares.protocol.asset_id(0)
+    let call = bitshares.chain.CallOrderObject {}
+    call.id = oid(idnum)
+    call.borrower = borrower
+    call.collateral = collateral
+    call.debt = debt
+    call.call_price = bitshares.protocol.Price.from_assets(
+        bitshares.protocol.Asset.new(collateral, core_id),
+        bitshares.protocol.Asset.new(debt, mia_id)
+    )?
+    let cid = call.id
+    db.call_orders.insert(cid, call)
+    cid
+}
+
+test "check_for_blackswan globally settles undercollateralized call" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(mut db, 1_700_000_000, 1, 1, 1750, 1500, .None, .None)?
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    // CR = 1.4; inverse CR = 1/1.4 > MSSP (1/1.5), and CR <= MCR.
+    assert db.check_for_blackswan(mia_id)?
+    assert db.call_orders.len() == 0
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad.is_globally_settled()
+    // Margin call pays 1400 collateral; fund receives round_up(1000 * 1.5) = 934 (due to
+    // price math 1000 debt * (settlement_price * 1.5) => 1000*1.5 =1500? actual assert later)
+    assert bad.settlement_fund > 0
+    assert bad.individual_settlement_debt == 0
+    assert bad.individual_settlement_fund == 0
+    assert bad.options.get_black_swan_response_method() == bitshares.protocol.BSRM_GLOBAL_SETTLEMENT
+    // With ~CR = 1000/1400, MSSR 1500: fund_receives_price ratio = 15/14, fund receives
+    // round_up(1000 * 14/15) = 934. Settlement price = 1000 debt / 934 collateral.
+    assert bad.settlement_fund == 934
+    assert bitshares.protocol.Price.eq_price(
+        bad.settlement_price,
+        bitshares.protocol.Price.from_assets(
+            bitshares.protocol.Asset.new(1000, mia_id),
+            bitshares.protocol.Asset.new(934, bitshares.protocol.asset_id(0))
+        )?
+    )
+}
+
+test "check_for_blackswan returns false when a force settlement exists after CORE-2481" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(mut db, 1_700_000_000, 1, 1, 1750, 1500, .None, .None)?
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    let fs = bitshares.chain.ForceSettlementObject {}
+    fs.id = oid(400)
+    fs.owner = bitshares.protocol.account_id(2)
+    fs.balance = bitshares.protocol.Asset.new(500, mia_id)
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    db.force_settlements.insert(fs.id, fs)
+    assert !db.check_for_blackswan(mia_id)?
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert !bad.is_globally_settled()
+    assert db.call_orders.len() == 1
+}
+
+test "individual settlement to fund moves call into pool and caps feed" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(
+        mut db, 1_700_000_000, 1, 1, 1750, 1500, .None,
+        .Some(bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND)
+    )?
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    let settled = db.check_for_blackswan(mia_id)?
+    assert settled
+    assert db.call_orders.len() == 0
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert !bad.is_globally_settled()
+    assert bad.individual_settlement_debt == 1000
+    assert bad.individual_settlement_fund == 1400
+    assert !bitshares.protocol.Price.eq_price(
+        bad.current_feed.feed.settlement_price,
+        bad.median_feed.feed.settlement_price
+    )
+}
+
+test "individual settlement to order creates settled debt order" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(
+        mut db, 1_700_200_000, 1, 1, 1750, 1500, .None,
+        .Some(bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_ORDER)
+    )?
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    assert db.check_for_blackswan(mia_id)?
+    assert db.call_orders.len() == 0
+    match db.find_settled_debt_order(mia_id) {
+        .Some(o) => {
+            assert o.is_settled_debt
+            assert o.for_sale == 1400
+            assert bitshares.protocol.Price.eq_price(
+                o.sell_price,
+                bitshares.protocol.Price.from_assets(
+                    bitshares.protocol.Asset.new(1400, bitshares.protocol.asset_id(0)),
+                    bitshares.protocol.Asset.new(1000, mia_id)
+                )?
+            )
+        },
+        .None => assert false,
+    }
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad.individual_settlement_debt == 1000
+    assert bad.individual_settlement_fund == 1400
+}
+
+test "no settlement BSRM does not globally settle" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(
+        mut db, 1_700_000_000, 1, 1, 1750, 1500, .None,
+        .Some(bitshares.protocol.BSRM_NO_SETTLEMENT)
+    )?
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    // no_settlement caps current_feed so the call order does not trigger global settlement.
+    db.update_bitasset_current_feed(bad_id, true)
+    let bad0 = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad0.is_current_feed_price_capped()
+    let called = db.check_call_orders(mia_id, true, false, false, false)?
+    assert !called
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert !bad.is_globally_settled()
+    assert db.call_orders.len() == 1
+}
+
+test "global settlement with margin calls pays MSSR premium and MCFR" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(mut db, 1_700_000_000, 1, 1, 1750, 1500, .None, .Some(bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND))?
+    // Margin call: CR = 1400/1000 = 1.4 <= MCR 1.75.
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    // Non-margin call: CR = 3000/1000 = 3.0 > MCR.
+    let _ = add_call(mut db, 301, bitshares.protocol.account_id(1), mia_id, 3000, 1000)?
+    // Existing individual settlement pool and order to fold into global settlement.
+    let bad0 = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    bad0.individual_settlement_debt = 100
+    bad0.individual_settlement_fund = 100
+    db.asset_bitasset.insert(bad_id, bad0.clone())
+    let settled = bitshares.chain.LimitOrderObject {}
+    settled.id = oid(500)
+    settled.seller = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_NULL_ACCOUNT)
+    settled.for_sale = 100
+    settled.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(100, mia_id),
+    }
+    settled.is_settled_debt = true
+    db.limit_orders.insert(settled.id, settled)
+    let gs_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, mia_id),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+    }
+    db.globally_settle_asset_impl(mia_id, gs_price, true)?
+    assert db.call_orders.len() == 0
+    assert db.limit_orders.len() == 0
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad.is_globally_settled()
+    // Margin call: pays 1000 collateral, fund gets round_up(1000 / 1.5) = 667, fee 333.
+    // Non-margin call: pays round_up(1000 / 1.5) = 667, no fee.
+    // Plus individual settlement fund 100 => total fund 1434.
+    assert bad.settlement_fund == 1434
+    assert bad.individual_settlement_debt == 0
+    assert bad.individual_settlement_fund == 0
+    assert bad.options.get_black_swan_response_method() == bitshares.protocol.BSRM_GLOBAL_SETTLEMENT
+    assert bitshares.protocol.Price.eq_price(
+        bad.current_feed.feed.settlement_price,
+        bad.median_feed.feed.settlement_price
+    )
+    let dyn = db.require_dynamic(mia_id)?
+    assert dyn.accumulated_collateral_fees == 333
+    // Settlement price = original supply 1000 MIA / collateral 1434 CORE.
+    assert bitshares.protocol.Price.eq_price(
+        bad.settlement_price,
+        bitshares.protocol.Price.from_assets(
+            bitshares.protocol.Asset.new(1000, mia_id),
+            bitshares.protocol.Asset.new(1434, bitshares.protocol.asset_id(0))
+        )?
+    )
+}
+
+test "match_force_settlements matches least collateralized call against a settle order" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(mut db, 1_700_000_000, 1, 1, 1750, 1500, .None, .None)?
+    let call_id = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    let owner = bitshares.protocol.account_id(2)
+    let fs = bitshares.chain.ForceSettlementObject {}
+    fs.id = oid(400)
+    fs.owner = owner
+    fs.balance = bitshares.protocol.Asset.new(400, mia_id)
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    db.force_settlements.insert(fs.id, fs)
+    assert db.match_force_settlements(mia_id)?
+    assert db.force_settlements.len() == 0
+    match db.call_orders.lookup(call_id) {
+        .Some(c) => {
+            assert c.debt == 600
+            assert c.collateral == 840
+        },
+        .None => assert false,
+    }
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 560
+    assert db.require_dynamic(mia_id)?.current_supply == 600
+    assert db.require_dynamic(mia_id)?.accumulated_collateral_fees == 0
+    assert bitshares.protocol.Price.is_null((db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}).settlement_price)
+}
+
+test "check_settled_debt_order matches settled debt against a limit order at MCOP" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(mut db, 1_700_200_000, 1, 1, 1750, 1500, .None, .Some(bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_ORDER))?
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    bad.individual_settlement_debt = 1000
+    bad.individual_settlement_fund = 1400
+    db.asset_bitasset.insert(bad_id, bad)
+    // Settled debt order sells 1400 CORE for 1000 MIA.
+    let sd = bitshares.chain.LimitOrderObject {}
+    sd.id = oid(600)
+    sd.seller = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_NULL_ACCOUNT)
+    sd.for_sale = 1400
+    sd.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1400, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1000, mia_id),
+    }
+    sd.is_settled_debt = true
+    db.limit_orders.insert(sd.id, sd)
+    // A normal limit order selling 500 MIA for 500 CORE at price 1 MIA/CORE.
+    let maker = bitshares.chain.LimitOrderObject {}
+    maker.id = oid(601)
+    maker.seller = bitshares.protocol.account_id(10)
+    maker.for_sale = 500
+    maker.sell_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(500, mia_id),
+        quote: bitshares.protocol.Asset.new(500, bitshares.protocol.asset_id(0)),
+    }
+    let maker_id = maker.id
+    db.limit_orders.insert(maker_id, maker)
+    // Stub behavior only checked call orders; now the settled debt order should match.
+    db.check_settled_debt_order(bad_id)?
+    assert db.limit_orders.lookup(maker_id) is .None
+    match db.find_settled_debt_order(mia_id) {
+        .Some(o) => assert o.for_sale == 700,
+        .None => assert false,
+    }
+    let bad2 = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad2.individual_settlement_debt == 500
+    assert bad2.individual_settlement_fund == 900
+    assert db.require_dynamic(mia_id)?.current_supply == 500
+}
+
+test "apply_force_settlement immediately matches a margin call" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(mut db, 1_700_000_000, 1, 1, 1750, 1500, .None, .None)?
+    let call_id = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    let owner = bitshares.protocol.account_id(2)
+    let fs = bitshares.chain.ForceSettlementObject {}
+    fs.id = oid(400)
+    fs.owner = owner
+    fs.balance = bitshares.protocol.Asset.new(400, mia_id)
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    let fs_id = fs.id
+    db.force_settlements.insert(fs_id, fs)
+    db.apply_force_settlement(fs_id, bad_id, mia_id)?
+    assert db.force_settlements.len() == 0
+    match db.call_orders.lookup(call_id) {
+        .Some(c) => {
+            assert c.debt == 600
+            assert c.collateral == 840
+        },
+        .None => assert false,
+    }
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 560
+    assert db.require_dynamic(mia_id)?.current_supply == 600
+    // Feed-protected in a fresh market: a higher-CR call order must not be touched.
+    let db2 = bitshares.chain.Database.new()
+    let (mia2, bad2) = setup_mia(mut db2, 1_700_000_000, 1, 1, 1750, 1500, .None, .None)?
+    let call2 = add_call(mut db2, 301, bitshares.protocol.account_id(3), mia2, 3000, 1000)?
+    let fs2 = bitshares.chain.ForceSettlementObject {}
+    fs2.id = oid(401)
+    fs2.owner = bitshares.protocol.account_id(2)
+    fs2.balance = bitshares.protocol.Asset.new(100, mia2)
+    fs2.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    let fs2_id = fs2.id
+    db2.force_settlements.insert(fs2_id, fs2)
+    db2.apply_force_settlement(fs2_id, bad2, mia2)?
+    assert db2.force_settlements.lookup(fs2_id) is .Some(_)
+    assert db2.call_orders.lookup(call2) is .Some(_)
+}
+
+test "publishing a healthy feed revives a globally settled asset" {
+    let db = bitshares.chain.Database.new()
+    let (mia_id, bad_id) = setup_mia(mut db, 1_700_000_000, 1, 1, 1750, 1500, .None, .None)?
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 1400, 1000)?
+    assert db.check_for_blackswan(mia_id)?
+    let bad0 = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad0.is_globally_settled()
+    assert bad0.settlement_fund == 934
+    // A feed implying collateralization of 0.1 CORE/MIA * ICR 1.75 = 0.175 CORE/MIA,
+    // below the settlement fund's 0.934 CORE/MIA: revive.
+    let feed = bitshares.protocol.AssetPublishFeedOperation {}
+    feed.publisher = bitshares.protocol.account_id(0)
+    feed.asset_id = mia_id
+    feed.feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(10, mia_id),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(10, mia_id),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1500,
+    }
+    let _ = db.apply_operation(.AssetPublishFeed(feed))?
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert !bad.is_globally_settled()
+    assert bad.settlement_fund == 0
+    assert db.collateral_bids.len() == 0
+    // The pseudo-bid converted the settlement fund into a call order for all 1000 supply.
+    assert db.call_orders.len() == 1
+    let ids = db.call_orders.keys()
+    let cid = ids[0]
+    let call = db.call_orders.lookup(cid) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 1000
+    assert call.collateral == 934
+}

@@ -34,13 +34,14 @@ pub fn BlockDatabase.store(mut db: BlockDatabase, given_id: bitshares.protocol.R
         given_id
     }
     let num = bitshares.protocol.BlockHeader.block_num(b.header.header)
-    let approx_size = 64 + b.transactions.len().to_u32() * 96
+    let block_bytes = bitshares.protocol.pack_signed_block_bytes(b)
+    let block_size = block_bytes.len().to_u32()
     let entry = BlockDatabaseIndexEntry {
         block_pos: db.blocks_written,
-        block_size: approx_size,
+        block_size: block_size,
         block_id: id,
     }
-    db.blocks_written += approx_size.to_u64()
+    db.blocks_written += block_size.to_u64()
     db.blocks_by_num.insert(num, b.clone())
     db.index.insert(num, entry)
     db.id_to_num.insert(id, num)
@@ -146,6 +147,76 @@ pub fn BlockDatabase.blocks_current_position(db: BlockDatabase) -> u64 {
     db.blocks_written
 }
 
+/// Serialize the in-memory block database to bytes. The layout is:
+/// magic "BTSD" | version u32 | blocks_written u64 | index entries | block payloads.
+pub fn BlockDatabase.save_to_bytes(db: BlockDatabase) -> Vec<u8> {
+    let w = bitshares.protocol.Writer.new()
+    w.write_u8(0x42)
+    w.write_u8(0x54)
+    w.write_u8(0x53)
+    w.write_u8(0x44)
+    w.write_u32(1)
+    w.write_u64(db.blocks_written)
+    let idx_keys = db.index.keys()
+    idx_keys.sort_by { a, b => a.cmp(b) }
+    w.write_u32(idx_keys.len().to_u32())
+    for num in idx_keys {
+        let e = db.index.lookup(num) ?? BlockDatabaseIndexEntry {}
+        w.write_u32(num)
+        w.write_u64(e.block_pos)
+        w.write_u32(e.block_size)
+        w.write_ripemd160(e.block_id)
+    }
+    let blk_keys = db.blocks_by_num.keys()
+    blk_keys.sort_by { a, b => a.cmp(b) }
+    w.write_u32(blk_keys.len().to_u32())
+    for num in blk_keys {
+        let b = db.blocks_by_num.lookup(num) ?? bitshares.protocol.SignedBlock {}
+        let payload = bitshares.protocol.pack_signed_block_bytes(b)
+        w.write_u32(num)
+        w.write_bytes(payload)
+    }
+    w.finish()
+}
+
+pub fn BlockDatabase.load_from_bytes(data: [u8]) -> BlockDatabase fails { std.Malformed } {
+    let r = bitshares.protocol.Reader.new(data)
+    let m0 = r.read_u8()?
+    let m1 = r.read_u8()?
+    let m2 = r.read_u8()?
+    let m3 = r.read_u8()?
+    if m0 != 0x42 || m1 != 0x54 || m2 != 0x53 || m3 != 0x44 { fail std.Malformed { at: r.pos } }
+    let version = r.read_u32()?
+    if version != 1 { fail std.Malformed { at: r.pos } }
+    let out = BlockDatabase {}
+    out.blocks_written = r.read_u64()?
+    let idx_count = r.read_u32()?
+    let i: u32 = 0
+    while i < idx_count {
+        let num = r.read_u32()?
+        let e = BlockDatabaseIndexEntry {}
+        e.block_pos = r.read_u64()?
+        e.block_size = r.read_u32()?
+        e.block_id = r.read_ripemd160()?
+        out.index.insert(num, e.clone())
+        if e.block_size > 0 && e.block_id.bytes != (bitshares.protocol.Ripemd160 {}).bytes {
+            out.id_to_num.insert(e.block_id, num)
+        }
+        i += 1
+    }
+    let blk_count = r.read_u32()?
+    let j: u32 = 0
+    while j < blk_count {
+        let num = r.read_u32()?
+        let payload = r.read_bytes()?
+        let b = bitshares.protocol.unpack_signed_block_bytes(payload)?
+        out.blocks_by_num.insert(num, b)
+        j += 1
+    }
+    out.is_open = true
+    out
+}
+
 pub fn BlockDatabase.total_block_size(db: BlockDatabase) -> u64 {
     let total: u64 = 0
     let keys = db.index.keys()
@@ -156,6 +227,46 @@ pub fn BlockDatabase.total_block_size(db: BlockDatabase) -> u64 {
         }
     }
     total
+}
+
+fn bd_hex(data: [u8]) -> str {
+    let alpha: [u8; 16] = b"0123456789abcdef"
+    let out = ""
+    for b in data {
+        let pair: Vec<u8> = [alpha[(b >> 4).to_u64()], alpha[(b & 0xf).to_u64()]]
+        out.push(std.text.from_utf8(pair) ?? "")
+    }
+    out
+}
+
+fn bd_hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - 48u8 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10u8 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10u8 }
+    0u8
+}
+
+fn bd_unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        out.push((bd_hex_val(b[i]) << 4) | bd_hex_val(b[i + 1]))
+        i += 2
+    }
+    out
+}
+
+pub fn BlockDatabase.save_to_file(db: BlockDatabase, path: str) -> bool needs { std.sys.Fs } {
+    let data = db.save_to_bytes()
+    try { std.sys.Fs.write(path, std.bytes.of_str(bd_hex(data.view_of())))?; true } catch { _ => false }
+}
+
+pub fn BlockDatabase.load_from_file(path: str) -> Option<BlockDatabase> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let bytes = bd_unhex(text)
+    let db = try { BlockDatabase.load_from_bytes(bytes.view_of())? } catch { std.Malformed { .. } => return .None }
+    .Some(db)
 }
 
 test "block database store fetch remove" {

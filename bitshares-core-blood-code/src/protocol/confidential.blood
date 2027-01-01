@@ -39,6 +39,30 @@ pub struct BlindOutput {
     pub stealth_memo: Option<StealthConfirmation> = .None
 }
 
+fn commitment_less(a: Commitment, b: Commitment) -> bool {
+    let i: u64 = 0
+    while i < 33 {
+        if a.value[i] < b.value[i] { return true }
+        if a.value[i] > b.value[i] { return false }
+        i += 1
+    }
+    false
+}
+
+fn authority_impossible(a: Authority) -> bool { a.is_impossible() }
+
+fn commitments_of_outputs(outputs: Vec<BlindOutput>) -> Vec<[u8; 33]> {
+    let out: Vec<[u8; 33]> = []
+    for o in outputs { out.push(o.commitment.value) }
+    out
+}
+
+fn commitments_of_inputs(inputs: Vec<BlindInput>) -> Vec<[u8; 33]> {
+    let out: Vec<[u8; 33]> = []
+    for i in inputs { out.push(i.commitment.value) }
+    out
+}
+
 pub struct TransferToBlindOperation {
     pub fee: Asset = Asset {}
     pub amount: Asset = Asset {}
@@ -54,7 +78,37 @@ pub fn TransferToBlindOperation.calculate_fee(op: TransferToBlindOperation, fee:
 pub fn TransferToBlindOperation.validate(op: TransferToBlindOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
-    if op.outputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "outputs required") }
+    if op.outputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "there must be at least one output") }
+    let out: Vec<[u8; 33]> = []
+    let i: u64 = 0
+    while i < op.outputs.len() {
+        let o = op.outputs[i]
+        if i > 0 {
+            if !commitment_less(op.outputs[i - 1].commitment, o.commitment) {
+                fail AssertionFailed.new(ERR_VALIDATION, "all outputs must be sorted by commitment id")
+            }
+        }
+        if authority_impossible(o.owner) { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "output owner authority is impossible") }
+        out.push(o.commitment.value)
+        i += 1
+    }
+    let public_c = match blind(op.blinding_factor.value, op.amount.amount.to_u64()) {
+        .Some(c) => c,
+        .None => fail AssertionFailed.new(ERR_INVALID_PRICE, "invalid blind commitment"),
+    }
+    if !verify_sum([public_c], out, 0) { fail AssertionFailed.new(ERR_VALIDATION, "commitment sum mismatch") }
+    if op.outputs.len() > 1 {
+        for o in op.outputs {
+            match range_get_info(o.range_proof) {
+                .Some(info) => {
+                    if info.max_value > GRAPHENE_MAX_SHARE_SUPPLY.to_u64() {
+                        fail AssertionFailed.new(ERR_VALIDATION, "range proof max value exceeds share supply")
+                    }
+                },
+                .None => fail AssertionFailed.new(ERR_VALIDATION, "invalid range proof"),
+            }
+        }
+    }
 }
 
 pub struct TransferFromBlindOperation {
@@ -68,7 +122,27 @@ pub fn TransferFromBlindOperation.fee_payer(_op: TransferFromBlindOperation) -> 
 pub fn TransferFromBlindOperation.validate(op: TransferFromBlindOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.amount.amount <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "amount must be positive") }
-    if op.inputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "inputs required") }
+    if op.inputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "there must be at least one input") }
+    if op.amount.asset_id.instance() != op.fee.asset_id.instance() {
+        fail AssertionFailed.new(ERR_VALIDATION, "amount asset must equal fee asset")
+    }
+    let in_commits: Vec<[u8; 33]> = []
+    let i: u64 = 0
+    while i < op.inputs.len() {
+        if i > 0 {
+            if !commitment_less(op.inputs[i - 1].commitment, op.inputs[i].commitment) {
+                fail AssertionFailed.new(ERR_VALIDATION, "all inputs must be sorted by commitment id")
+            }
+        }
+        in_commits.push(op.inputs[i].commitment.value)
+        i += 1
+    }
+    let net_public = op.fee.amount + op.amount.amount
+    let out_c = match blind(op.blinding_factor.value, net_public.to_u64()) {
+        .Some(c) => c,
+        .None => fail AssertionFailed.new(ERR_INVALID_PRICE, "invalid blind commitment"),
+    }
+    if !verify_sum(in_commits, [out_c], 0) { fail AssertionFailed.new(ERR_VALIDATION, "commitment sum mismatch") }
 }
 
 pub struct BlindTransferOperation {
@@ -82,7 +156,45 @@ pub fn BlindTransferOperation.calculate_fee(op: BlindTransferOperation, fee: u64
 }
 pub fn BlindTransferOperation.validate(op: BlindTransferOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
-    if op.inputs.len() == 0 || op.outputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "inputs and outputs required") }
+    if op.inputs.len() == 0 || op.outputs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "there must be at least one input and output") }
+    let in_commits: Vec<[u8; 33]> = []
+    let i: u64 = 0
+    while i < op.inputs.len() {
+        if i > 0 {
+            if !commitment_less(op.inputs[i - 1].commitment, op.inputs[i].commitment) {
+                fail AssertionFailed.new(ERR_VALIDATION, "all inputs must be sorted by commitment id")
+            }
+        }
+        in_commits.push(op.inputs[i].commitment.value)
+        i += 1
+    }
+    let out_commits: Vec<[u8; 33]> = []
+    let j: u64 = 0
+    while j < op.outputs.len() {
+        if j > 0 {
+            if !commitment_less(op.outputs[j - 1].commitment, op.outputs[j].commitment) {
+                fail AssertionFailed.new(ERR_VALIDATION, "all outputs must be sorted by commitment id")
+            }
+        }
+        if authority_impossible(op.outputs[j].owner) { fail AssertionFailed.new(ERR_INVALID_AUTHORITY, "output owner authority is impossible") }
+        out_commits.push(op.outputs[j].commitment.value)
+        j += 1
+    }
+    if !verify_sum(in_commits, out_commits, op.fee.amount) {
+        fail AssertionFailed.new(ERR_VALIDATION, "commitment sum mismatch")
+    }
+    if op.outputs.len() > 1 {
+        for o in op.outputs {
+            match range_get_info(o.range_proof) {
+                .Some(info) => {
+                    if info.max_value > GRAPHENE_MAX_SHARE_SUPPLY.to_u64() {
+                        fail AssertionFailed.new(ERR_VALIDATION, "range proof max value exceeds share supply")
+                    }
+                },
+                .None => fail AssertionFailed.new(ERR_VALIDATION, "invalid range proof"),
+            }
+        }
+    }
 }
 
 /// C++ `stealth_confirmation::operator string()`: base58 of the packed struct.

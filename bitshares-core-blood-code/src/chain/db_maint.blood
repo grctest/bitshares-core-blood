@@ -5,7 +5,7 @@ namespace bitshares.chain
 /// refreshes feeds and exchange rates, updates credit offers, and refreshes
 /// top-N special authorities.
 pub fn Database.process_maintenance(mut db: Database) fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    db.distribute_fba_balances()
+    db.distribute_fba_balances()?
     db.create_buyback_orders()?
     db.update_vote_tallies()
     db.update_active_witnesses()
@@ -13,11 +13,11 @@ pub fn Database.process_maintenance(mut db: Database) fails { ChainError, bitsha
     db.update_worker_votes()
     db.clear_expired_transactions()
     db.clear_expired_proposals()
-    db.clear_expired_orders()
-    db.clear_expired_force_settlements()
+    db.clear_expired_orders()?
+    db.clear_expired_force_settlements()?
     db.update_withdraw_permissions()
-    db.clear_expired_htlcs()
-    db.update_expired_feeds()
+    db.clear_expired_htlcs()?
+    db.update_expired_feeds()?
     db.update_core_exchange_rates()
     db.update_credit_offers_and_deals()
     db.process_account_fees()
@@ -56,8 +56,19 @@ pub fn Database.process_maintenance(mut db: Database) fails { ChainError, bitsha
     db.dynamic_global_property.accounts_registered_this_interval = 0
     let now = db.dynamic_global_property.time.sec_since_epoch
     let old_next = db.dynamic_global_property.next_maintenance_time.sec_since_epoch
-    let new_next = now + db.global_property.parameters.maintenance_interval
+    let maint_interval = db.global_property.parameters.maintenance_interval
+    let new_next = if old_next > now {
+        old_next
+    } else if maint_interval == 0 {
+        now
+    } else {
+        let y = (now - old_next).to_u64() / maint_interval.to_u64()
+        let delta = (y + 1) * maint_interval.to_u64()
+        let nn = old_next.to_u64() + delta
+        if nn > 0xffffffffu64 { 0xffffffffu32 } else { nn.to_u32() }
+    }
     db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: new_next }
+    db.dynamic_global_property.last_vote_tally_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
     if old_next <= HARDFORK_613_TIME && new_next > HARDFORK_613_TIME { db.deprecate_annual_members() }
     let hf343 = old_next <= HARDFORK_CORE_343_TIME && new_next > HARDFORK_CORE_343_TIME
     if hf343 { db.update_call_orders_hf_343() }
@@ -234,9 +245,6 @@ fn pay_worker_type(mut db: Database, w: WorkerObject, pay: i64) -> WorkerObject 
                         upd.deposit(db.head_block_time(), bitshares.protocol.Asset.new(pay, bitshares.protocol.asset_id(0)))
                         db.vesting_balances.insert(upd.id, upd)
                     }
-                    let core_dd = db.get_core_dynamic_data()
-                    core_dd.current_supply += pay
-                    db.asset_dynamic.insert(core_dd.id, core_dd)
                 },
                 .None => (),
             }
@@ -264,9 +272,11 @@ pub fn Database.pay_workers(mut db: Database, budget: i64) -> i64 {
     let passed = if head_time.sec_since_epoch > last_time { head_time.sec_since_epoch - last_time } else { 0 }
     for w in active {
         if remaining <= 0 { break }
-        let requested = (w.daily_pay * passed.to_i64()) / 86400
+        let requested = if w.daily_pay > 0 {
+            mul_div_floor_u64(w.daily_pay.to_u64(), passed.to_u64(), 86400).to_i64()
+        } else { 0 }
         let actual = if requested < remaining { requested } else { remaining }
-        if actual <= 0 { continue }
+        if actual < 0 { continue }
         let updated = pay_worker_type(mut db, w, actual)
         db.workers.insert(updated.id, updated)
         remaining -= actual
@@ -292,7 +302,12 @@ pub fn Database.process_budget(mut db: Database) {
     let witness_budget = if requested_witness < available { requested_witness } else { available }
     rec.witness_budget = witness_budget
     let avail2 = available - witness_budget
-    let worker_raw = gpo.parameters.worker_budget_per_day * time_to_maint.to_i64() / 86400
+    let worker_u = bitshares.protocol.mul_u128(
+        if gpo.parameters.worker_budget_per_day > 0 { gpo.parameters.worker_budget_per_day.to_u64() } else { 0 },
+        time_to_maint.to_u64()
+    )
+    let (worker_q, _) = bitshares.protocol.divmod_u128(worker_u, 86400)
+    let worker_raw = if worker_q.hi != 0 { avail2 } else if worker_q.lo >= avail2.to_u64() { avail2 } else { worker_q.lo.to_i64() }
     let worker_budget = if worker_raw < avail2 { worker_raw } else { avail2 }
     rec.worker_budget = worker_budget
     let leftover = db.pay_workers(worker_budget)
@@ -315,110 +330,455 @@ pub fn Database.process_budget(mut db: Database) {
     db.budgets.insert(brec.id, brec)
 }
 
+fn mul_div_floor_u64(a: u64, b: u64, c: u64) -> u64 {
+    if c == 0 { return 0 }
+    let p = bitshares.protocol.mul_u128(a, b)
+    let (q, _) = bitshares.protocol.divmod_u128(p, c)
+    q.lo
+}
+
+fn vote_recalc_stake(stake: u64, last_vote_sec: u32, now_sec: u32) -> u64 {
+    // detail::vote_recalc_options: full_power_seconds = 360 days,
+    // recalc_steps = 8, seconds_per_step = 45 days (all types share these).
+    let FULL_POWER: u32 = 360 * 86400
+    let STEP: u32 = 45 * 86400
+    let TOTAL_RECALC: u32 = 7 * 45 * 86400
+    if now_sec < FULL_POWER { return stake }
+    let full_power_time = now_sec - FULL_POWER
+    if last_vote_sec > full_power_time { return stake }
+    let zero_power_time = if full_power_time > TOTAL_RECALC { full_power_time - TOTAL_RECALC } else { 0 }
+    if last_vote_sec <= zero_power_time { return 0 }
+    let diff = full_power_time - last_vote_sec
+    let steps_minus_1 = diff / STEP
+    let step_index = if steps_minus_1 > 6 { 6 } else { steps_minus_1 }
+    let percent = (10000u32 * (step_index + 1)) / 8
+    let to_sub = mul_div_floor_u64(stake, percent.to_u64(), 10000)
+    if to_sub >= stake { return 0 }
+    stake - to_sub
+}
+
+fn tally_of_buffer(buf: Vec<u64>, vote: bitshares.protocol.VoteId) -> u64 {
+    let offset = vote.instance()
+    if offset < buf.len() { buf[offset] } else { 0 }
+}
+
+fn ensure_tally_buffers(mut db: Database) {
+    if db.vote_tally_buffer.len() == 0 && db.global_property.next_available_vote_id > 0 {
+        db.update_vote_tallies()
+    }
+}
+
 pub fn Database.update_vote_tallies(mut db: Database) {
     let now = db.head_block_time()
-    // Recompute account core voting balances and zero statistics voting power.
-    let core = bitshares.protocol.asset_id(0)
+    let now_sec = now.sec_since_epoch
+    let params = db.global_property.parameters.clone()
+    let dpo = db.dynamic_global_property.clone()
+    let pob_activated = dpo.total_pob > 0 || dpo.total_inactive > 0
+    let hf2103_passed = hardfork_passed(now, HARDFORK_CORE_2103_TIME)
+    let hf2262_passed = hardfork_passed(now, HARDFORK_CORE_2262_TIME)
+    let core_asset = bitshares.protocol.asset_id(0)
+
+    // First process CORE balance maintenance flags: copy the balance into the
+    // owning account's statistics and clear the flag.
+    let bal_ids = db.account_balances.keys()
+    for bid in bal_ids {
+        let abo = db.account_balances.lookup(bid) ?? AccountBalanceObject {}
+        if !abo.maintenance_flag { continue }
+        if abo.asset_type == core_asset {
+            match db.accounts.lookup(abo.owner) {
+                .Some(acct) => {
+                    match db.account_stats.lookup(acct.statistics) {
+                        .Some(stat) => {
+                            let s = stat.clone()
+                            s.core_in_balance = abo.balance
+                            db.account_stats.insert(s.id, s)
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        let upd_bal = abo.clone()
+        upd_bal.maintenance_flag = false
+        db.account_balances.insert(bid, upd_bal)
+    }
+
+    // Allocate the transient tally buffers matching the C++ maintenance run.
+    let next_vote_id = db.global_property.next_available_vote_id
+    let tally_buf: Vec<u64> = []
+    let i: u32 = 0
+    while i < next_vote_id { tally_buf.push(0u64); i += 1 }
+    let w_hist: Vec<u64> = []
+    let w_len = (params.maximum_witness_count.to_u64() / 2) + 1
+    let wi: u64 = 0
+    while wi < w_len { w_hist.push(0u64); wi += 1 }
+    let c_hist: Vec<u64> = []
+    let c_len = (params.maximum_committee_count.to_u64() / 2) + 1
+    let ci: u64 = 0
+    while ci < c_len { c_hist.push(0u64); ci += 1 }
+    let total_stake_committee: u64 = 0
+    let total_stake_witness: u64 = 0
+
     let stats_ids = db.account_stats.keys()
     for sid in stats_ids {
         let stat = db.account_stats.lookup(sid) ?? AccountStatisticsObject {}
-        let bal = db.get_balance(stat.owner, core).amount
-        let upd = stat.clone()
-        upd.core_in_balance = bal
-        upd.vp_all = 0
-        upd.vp_active = 0
-        upd.vp_committee = 0
-        upd.vp_witness = 0
-        upd.vp_worker = 0
-        db.account_stats.insert(sid, upd)
+        if !stat.has_some_core_voting() { continue }
+        if pob_activated && stat.total_core_pob == 0 && stat.total_core_inactive == 0 { continue }
+        let acct = match db.accounts.lookup(stat.owner) { .Some(a) => a, .None => continue }
+        if !params.count_non_member_votes && !acct.is_member(now) { continue }
+        let directly_voting = acct.options.voting_account == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_PROXY_TO_SELF_ACCOUNT)
+        let opinion_account = if directly_voting {
+            acct.clone()
+        } else {
+            match db.accounts.lookup(acct.options.voting_account) {
+                .Some(a) => a,
+                .None => acct.clone(),
+            }
+        }
+
+        // Worker voting stake (CORE in orders, cashback VBO before 2262,
+        // idle balance before 2262).
+        let worker_stake_start: u64 = if pob_activated { 0 } else if stat.total_core_in_orders > 0 { stat.total_core_in_orders.to_u64() } else { 0 }
+        let mut_worker_stake = worker_stake_start
+        if !hf2262_passed {
+            match acct.cashback_vb {
+                .Some(vbid) => {
+                    match db.vesting_balances.lookup(vbid) {
+                        .Some(vbo) => {
+                            if vbo.balance.amount > 0 { mut_worker_stake += vbo.balance.amount.to_u64() }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            if stat.core_in_balance > 0 { mut_worker_stake += stat.core_in_balance.to_u64() }
+        }
+
+        // PoB adjustment.
+        let pol_amount: u64 = if stat.total_core_pol > 0 { stat.total_core_pol.to_u64() } else { 0 }
+        let pol_value: u64 = if stat.total_pol_value > 0 { stat.total_pol_value.to_u64() } else { 0 }
+        let pob_amount: u64 = if stat.total_core_pob > 0 { stat.total_core_pob.to_u64() } else { 0 }
+        let pob_value: u64 = if stat.total_pob_value > 0 { stat.total_pob_value.to_u64() } else { 0 }
+        if pob_amount == 0 {
+            mut_worker_stake += pol_value
+        } else if pol_amount == 0 {
+            if pob_amount <= mut_worker_stake {
+                mut_worker_stake += pob_value - pob_amount
+            } else {
+                mut_worker_stake = mul_div_floor_u64(mut_worker_stake, pob_value, pob_amount)
+            }
+        } else if pob_amount <= pol_amount {
+            let base_value = mul_div_floor_u64(pob_value, pol_value, pol_amount)
+            let diff_value = mul_div_floor_u64(pob_amount, pol_value, pol_amount)
+            mut_worker_stake += base_value + (pol_value - diff_value)
+        } else {
+            let base_value = mul_div_floor_u64(pol_value, pob_value, pob_amount)
+            let diff_amount = pob_amount - pol_amount
+            if diff_amount <= mut_worker_stake {
+                let diff_value = mul_div_floor_u64(pol_amount, pob_value, pob_amount)
+                mut_worker_stake += base_value + (pob_value - diff_value) - diff_amount
+            } else {
+                mut_worker_stake = base_value + mul_div_floor_u64(mut_worker_stake, pob_value, pob_amount)
+            }
+        }
+
+        if mut_worker_stake == 0 { continue }
+
+        let opinion_account_stats = if directly_voting {
+            stat.clone()
+        } else {
+            match db.account_stats.lookup(opinion_account.statistics) {
+                .Some(s) => s,
+                .None => stat.clone(),
+            }
+        }
+
+        let stake_committee: u64 = 0
+        let stake_witness: u64 = 0
+        let stake_worker: u64 = 0
+        let num_committee_stake: u64 = 0
+        let vp_all: u64 = 0
+        let vp_active: u64 = 0
+        let vp_committee: u64 = 0
+        let vp_witness: u64 = 0
+        let vp_worker: u64 = 0
+        if !hf2103_passed {
+            stake_committee = mut_worker_stake
+            stake_witness = mut_worker_stake
+            stake_worker = mut_worker_stake
+            num_committee_stake = mut_worker_stake
+            vp_all = mut_worker_stake
+            vp_active = mut_worker_stake
+            vp_committee = mut_worker_stake
+            vp_witness = mut_worker_stake
+            vp_worker = mut_worker_stake
+        } else {
+            vp_all = mut_worker_stake
+            vp_active = mut_worker_stake
+            if !directly_voting {
+                mut_worker_stake = vote_recalc_stake(mut_worker_stake, stat.last_vote_time.sec_since_epoch, now_sec)
+                vp_active = mut_worker_stake
+            }
+            stake_witness = vote_recalc_stake(mut_worker_stake, opinion_account_stats.last_vote_time.sec_since_epoch, now_sec)
+            vp_witness = stake_witness
+            let committee_full = vote_recalc_stake(mut_worker_stake, opinion_account_stats.last_vote_time.sec_since_epoch, now_sec)
+            vp_committee = committee_full
+            num_committee_stake = committee_full
+            if opinion_account.num_committee_voted > 1 {
+                stake_committee = committee_full / opinion_account.num_committee_voted.to_u64()
+            } else {
+                stake_committee = committee_full
+            }
+            stake_worker = vote_recalc_stake(mut_worker_stake, opinion_account_stats.last_vote_time.sec_since_epoch, now_sec)
+            vp_worker = stake_worker
+        }
+
+        // Update the opinion account's voting power statistics.
+        match db.account_stats.lookup(opinion_account.statistics) {
+            .Some(ost0) => {
+                let ost = ost0.clone()
+                if ost.vote_tally_time.sec_since_epoch != now_sec {
+                    ost.vp_all = vp_all
+                    ost.vp_active = vp_active
+                    ost.vp_committee = vp_committee
+                    ost.vp_witness = vp_witness
+                    ost.vp_worker = vp_worker
+                    ost.vote_tally_time = now
+                } else {
+                    ost.vp_all += vp_all
+                    ost.vp_active += vp_active
+                    ost.vp_committee += vp_committee
+                    ost.vp_witness += vp_witness
+                    ost.vp_worker += vp_worker
+                }
+                db.account_stats.insert(ost.id, ost)
+            },
+            .None => (),
+        }
+
+        // Accumulate into the vote buffer, histograms and totals.
+        for v in opinion_account.options.votes {
+            let offset = v.instance()
+            let t = v.vote_type()
+            if offset < tally_buf.len() {
+                if t == bitshares.protocol.VOTE_TYPE_COMMITTEE {
+                    tally_buf[offset] += stake_committee
+                } else if t == bitshares.protocol.VOTE_TYPE_WITNESS {
+                    tally_buf[offset] += stake_witness
+                } else {
+                    tally_buf[offset] += stake_worker
+                }
+            }
+        }
+        if stake_witness > 0 && opinion_account.options.num_witness <= params.maximum_witness_count {
+            let offset = opinion_account.options.num_witness.to_u64() / 2
+            if offset < w_hist.len() { w_hist[offset] += stake_witness }
+        }
+        if num_committee_stake > 0 && opinion_account.options.num_committee <= params.maximum_committee_count {
+            let offset = opinion_account.options.num_committee.to_u64() / 2
+            if offset < c_hist.len() { c_hist[offset] += num_committee_stake }
+        }
+        total_stake_committee += num_committee_stake
+        total_stake_witness += stake_witness
     }
-    // Accumulate vote tallies into witness / committee / worker totals.
-    let w_ids = db.witnesses.keys()
-    for wid in w_ids {
-        let w = db.witnesses.lookup(wid) ?? WitnessObject {}
-        let total = db.vote_stake_for(w.vote_id)
-        let upd = w.clone()
-        upd.total_votes = total
-        db.witnesses.insert(wid, upd)
-    }
-    let c_ids = db.committee_members.keys()
-    for cid in c_ids {
-        let c = db.committee_members.lookup(cid) ?? CommitteeMemberObject {}
-        let total = db.vote_stake_for(c.vote_id)
-        let upd = c.clone()
-        upd.total_votes = total
-        db.committee_members.insert(cid, upd)
-    }
-    let wk_ids = db.workers.keys()
-    for kid in wk_ids {
-        let w = db.workers.lookup(kid) ?? WorkerObject {}
-        let vf = db.vote_stake_for(w.vote_for)
-        let va = if now.sec_since_epoch < HARDFORK_607_TIME { db.vote_stake_for(w.vote_against) } else { 0 }
-        let upd = w.clone()
-        upd.total_votes_for = vf
-        upd.total_votes_against = va
-        db.workers.insert(kid, upd)
-    }
+
+    db.vote_tally_buffer = tally_buf
+    db.witness_count_histogram_buffer = w_hist
+    db.committee_count_histogram_buffer = c_hist
+    db.total_voting_stake_committee = total_stake_committee
+    db.total_voting_stake_witness = total_stake_witness
 }
 
 pub fn Database.vote_stake_for(db: Database, vote: bitshares.protocol.VoteId) -> u64 {
-    let total: u64 = 0
-    let acct_ids = db.accounts.keys()
-    for aid in acct_ids {
-        let acct = db.accounts.lookup(aid) ?? AccountObject {}
-        if !acct.options.is_voting() { continue }
-        let stat = match db.account_stats.lookup(acct.statistics) { .Some(s) => s, .None => AccountStatisticsObject {} }
-        let core = db.get_balance(acct.id, bitshares.protocol.asset_id(0)).amount
-        let stake = if core > 0 { core + stat.total_core_in_orders } else { stat.total_core_in_orders }
-        if stake <= 0 { continue }
-        for v in acct.options.votes {
-            if v.content == vote.content { total += stake.to_u64() }
-        }
-    }
-    total
+    tally_of_buffer(db.vote_tally_buffer.clone(), vote)
 }
 
 pub fn Database.update_active_witnesses(mut db: Database) {
+    ensure_tally_buffers(mut db)
+    let total_witness_stake = db.total_voting_stake_witness
+    let hist = db.witness_count_histogram_buffer.clone()
+    let hist0 = if hist.len() > 0 { hist[0] } else { 0 }
+    let stake_target = if total_witness_stake > hist0 { (total_witness_stake - hist0) / 2 } else { 0 }
+    let stake_tally: u64 = 0
+    let witness_count: u64 = 0
+    if stake_target > 0 && hist.len() > 1 {
+        while witness_count < hist.len() - 1 && stake_tally <= stake_target {
+            witness_count += 1
+            stake_tally += hist[witness_count]
+        }
+    }
+    let min_count = db.chain_property.immutable_parameters.min_witness_count.to_u64()
+    let desired = witness_count * 2 + 1
+    let target = if desired > min_count { desired } else { min_count }
     let witnesses: Vec<WitnessObject> = []
     let ids = db.witnesses.keys()
     for id in ids { witnesses.push(db.witnesses.lookup(id) ?? WitnessObject {}) }
+    let buf = db.vote_tally_buffer.clone()
     witnesses.sort_by { a, b => {
-        if a.total_votes != b.total_votes { b.total_votes.cmp(a.total_votes) } else { a.id.number.cmp(b.id.number) }
+        let av = tally_of_buffer(buf.clone(), a.vote_id)
+        let bv = tally_of_buffer(buf.clone(), b.vote_id)
+        if av != bv { bv.cmp(av) } else { a.vote_id.content.cmp(b.vote_id.content) }
     } }
-    let target = db.global_property.active_witnesses.len()
-    let count = if target > 0 { target } else { witnesses.len() }
-    let max_count = db.global_property.parameters.maximum_witness_count.to_u64()
-    let take = if count < max_count { count } else { max_count }
-    let active: Vec<bitshares.protocol.ObjectId> = []
+    let take: u64 = if target < witnesses.len() { target } else { witnesses.len() }
+    let wits: Vec<WitnessObject> = []
     let i: u64 = 0
-    while i < take && i < witnesses.len() { active.push(witnesses[i].id); i += 1 }
+    while i < take { wits.push(witnesses[i].clone()); i += 1 }
+    // Track standby votes: update total_votes for every witness.
+    for w in witnesses {
+        let upd = w.clone()
+        upd.total_votes = tally_of_buffer(db.vote_tally_buffer.clone(), w.vote_id)
+        db.witnesses.insert(w.id, upd)
+    }
+    // Update witness-account active authority.
+    let witness_acct_id = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_WITNESS_ACCOUNT)
+    match db.accounts.lookup(witness_acct_id) {
+        .Some(acct) => {
+            let upd_acct = acct.clone()
+            if db.head_block_time().sec_since_epoch < HARDFORK_533_TIME {
+                let weights: Map<bitshares.protocol.ObjectId, u64> = Map.new()
+                let total_votes: u64 = 0
+                for wit in wits {
+                    let v = tally_of_buffer(db.vote_tally_buffer.clone(), wit.vote_id)
+                    if !weights.lookup(wit.witness_account).is_some() { weights.insert(wit.witness_account, v) }
+                    total_votes += v
+                }
+                upd_acct.active.clear()
+                let votes_msb: i32 = if total_votes != 0 { highest_bit(total_votes) } else { 63 }
+                let bits_to_drop: u32 = if votes_msb > 15 { (votes_msb - 15).to_u32() } else { 0 }
+                let threshold: u32 = 0
+                for acct_id in weights.keys() {
+                    let weight = weights.lookup(acct_id) ?? 0
+                    let shifted = if bits_to_drop >= 64 { 0 } else { weight >> bits_to_drop }
+                    let cast_u16 = (shifted & 0xffff).to_u16()
+                    let votes: u16 = if cast_u16 > 1 { cast_u16 } else { 1 }
+                    let old = upd_acct.active.account_auths.lookup(acct_id) ?? 0
+                    upd_acct.active.account_auths.insert(acct_id, old + votes)
+                    threshold += votes.to_u32()
+                }
+                upd_acct.active.weight_threshold = threshold / 2 + 1
+            } else {
+                let vc = VoteCounter.new()
+                for wit in wits {
+                    vc.add_account(wit.witness_account, tally_of_buffer(db.vote_tally_buffer.clone(), wit.vote_id))
+                }
+                if !vc.is_empty() { upd_acct.active = vc.finish() }
+            }
+            db.accounts.insert(witness_acct_id, upd_acct)
+        },
+        .None => (),
+    }
+    let active: Vec<bitshares.protocol.ObjectId> = []
+    for w in wits { active.push(w.id) }
     db.global_property.active_witnesses = active
 }
 
 pub fn Database.update_active_committee_members(mut db: Database) {
+    ensure_tally_buffers(mut db)
+    let total_committee_stake = db.total_voting_stake_committee
+    let hist = db.committee_count_histogram_buffer.clone()
+    let hist0 = if hist.len() > 0 { hist[0] } else { 0 }
+    let stake_target = if total_committee_stake > hist0 { (total_committee_stake - hist0) / 2 } else { 0 }
+    let stake_tally: u64 = 0
+    let committee_count: u64 = 0
+    if stake_target > 0 && hist.len() > 1 {
+        while committee_count < hist.len() - 1 && stake_tally <= stake_target {
+            committee_count += 1
+            stake_tally += hist[committee_count]
+        }
+    }
+    let min_count = db.chain_property.immutable_parameters.min_committee_member_count.to_u64()
+    let desired = committee_count * 2 + 1
+    let target = if desired > min_count { desired } else { min_count }
     let members: Vec<CommitteeMemberObject> = []
     let ids = db.committee_members.keys()
     for id in ids { members.push(db.committee_members.lookup(id) ?? CommitteeMemberObject {}) }
+    let buf = db.vote_tally_buffer.clone()
     members.sort_by { a, b => {
-        if a.total_votes != b.total_votes { b.total_votes.cmp(a.total_votes) } else { a.id.number.cmp(b.id.number) }
+        let av = tally_of_buffer(buf.clone(), a.vote_id)
+        let bv = tally_of_buffer(buf.clone(), b.vote_id)
+        if av != bv { bv.cmp(av) } else { a.vote_id.content.cmp(b.vote_id.content) }
     } }
-    let target = db.global_property.active_committee_members.len()
-    let count = if target > 0 { target } else { members.len() }
-    let max_count = db.global_property.parameters.maximum_committee_count.to_u64()
-    let take = if count < max_count { count } else { max_count }
-    let active: Vec<bitshares.protocol.ObjectId> = []
+    let take: u64 = if target < members.len() { target } else { members.len() }
+    let picked: Vec<CommitteeMemberObject> = []
     let i: u64 = 0
-    while i < take && i < members.len() { active.push(members[i].id); i += 1 }
+    while i < take { picked.push(members[i].clone()); i += 1 }
+    for c in members {
+        let upd = c.clone()
+        upd.total_votes = tally_of_buffer(db.vote_tally_buffer.clone(), c.vote_id)
+        db.committee_members.insert(c.id, upd)
+    }
+    if picked.len() > 0 {
+        let committee_acct_id = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT)
+        let mut_committee_active = bitshares.protocol.Authority {}
+        match db.accounts.lookup(committee_acct_id) {
+            .Some(acct) => {
+                let upd_acct = acct.clone()
+                if db.head_block_time().sec_since_epoch < HARDFORK_533_TIME {
+                    let weights: Map<bitshares.protocol.ObjectId, u64> = Map.new()
+                    let total_votes: u64 = 0
+                    for cm in picked {
+                        let v = tally_of_buffer(db.vote_tally_buffer.clone(), cm.vote_id)
+                        if !weights.lookup(cm.committee_member_account).is_some() { weights.insert(cm.committee_member_account, v) }
+                        total_votes += v
+                    }
+                    upd_acct.active.clear()
+                    let votes_msb: i32 = if total_votes != 0 { highest_bit(total_votes) } else { 63 }
+                    let bits_to_drop: u32 = if votes_msb > 15 { (votes_msb - 15).to_u32() } else { 0 }
+                    let threshold: u32 = 0
+                    for acct_id in weights.keys() {
+                        let weight = weights.lookup(acct_id) ?? 0
+                        let shifted = if bits_to_drop >= 64 { 0 } else { weight >> bits_to_drop }
+                        let cast_u16 = (shifted & 0xffff).to_u16()
+                        let votes: u16 = if cast_u16 > 1 { cast_u16 } else { 1 }
+                        let old = upd_acct.active.account_auths.lookup(acct_id) ?? 0
+                        upd_acct.active.account_auths.insert(acct_id, old + votes)
+                        threshold += votes.to_u32()
+                    }
+                    upd_acct.active.weight_threshold = threshold / 2 + 1
+                } else {
+                    let vc = VoteCounter.new()
+                    for cm in picked {
+                        vc.add_account(cm.committee_member_account, tally_of_buffer(db.vote_tally_buffer.clone(), cm.vote_id))
+                    }
+                    if !vc.is_empty() { upd_acct.active = vc.finish() }
+                }
+                mut_committee_active = upd_acct.active.clone()
+                db.accounts.insert(committee_acct_id, upd_acct)
+            },
+            .None => (),
+        }
+        let relaxed_id = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_RELAXED_COMMITTEE_ACCOUNT)
+        match db.accounts.lookup(relaxed_id) {
+            .Some(rel_acct) => {
+                let upd_rel = rel_acct.clone()
+                upd_rel.active = mut_committee_active
+                db.accounts.insert(relaxed_id, upd_rel)
+            },
+            .None => (),
+        }
+    }
+    // C++ inserts at the beginning of active_committee_members, reversing the
+    // sorted order. Reproduce that ordering.
+    let active: Vec<bitshares.protocol.ObjectId> = []
+    let j = picked.len()
+    while j > 0 {
+        j -= 1
+        active.push(picked[j].id)
+    }
     db.global_property.active_committee_members = active
 }
 
 pub fn Database.update_worker_votes(mut db: Database) {
+    ensure_tally_buffers(mut db)
     let now = db.head_block_time()
+    let allow_negative_votes = now.sec_since_epoch < HARDFORK_607_TIME
     let ids = db.workers.keys()
     for id in ids {
         let w = db.workers.lookup(id) ?? WorkerObject {}
-        let vf = db.vote_stake_for(w.vote_for)
-        let va = if now.sec_since_epoch < HARDFORK_607_TIME { db.vote_stake_for(w.vote_against) } else { 0 }
+        let vf = tally_of_buffer(db.vote_tally_buffer.clone(), w.vote_for)
+        let va = if allow_negative_votes { tally_of_buffer(db.vote_tally_buffer.clone(), w.vote_against) } else { 0 }
         let upd = w.clone()
         upd.total_votes_for = vf
         upd.total_votes_against = va
@@ -426,55 +786,56 @@ pub fn Database.update_worker_votes(mut db: Database) {
     }
 }
 
-pub fn Database.distribute_fba_balances(mut db: Database) {
-    let ids = db.fba_accumulators.keys()
+pub fn Database.distribute_fba_balances(mut db: Database) -> () fails { ChainError, std.Overflow } {
+    let ids = [
+        impl_id(IMPL_FBA_ACCUMULATOR_TYPE, 0),
+        impl_id(IMPL_FBA_ACCUMULATOR_TYPE, 1),
+        impl_id(IMPL_FBA_ACCUMULATOR_TYPE, 2),
+    ]
     for id in ids {
-        let fba = db.fba_accumulators.lookup(id) ?? FbaAccumulatorObject {}
-        if fba.accumulated_fba_fees <= 0 { continue }
+        let fba = match db.fba_accumulators.lookup(id) { .Some(f) => f, .None => continue }
+        if fba.accumulated_fba_fees == 0 { continue }
         let total = fba.accumulated_fba_fees
-        match fba.designated_asset {
-            .None => {
-                let core_dd = db.get_core_dynamic_data()
-                core_dd.current_supply -= total
-                db.asset_dynamic.insert(core_dd.id, core_dd)
-            },
-            .Some(aid) => {
-                let asset = match db.assets.lookup(aid) { .Some(a) => a, .None => AssetObject {} }
-                match asset.buyback_account {
-                    .Some(acct) => {
-                        let buyback_amt = total * 6000 / 10000
-                        let issuer_amt = total * 2000 / 10000
-                        let network_amt = total - buyback_amt - issuer_amt
-                        if network_amt != 0 {
-                            let core_dd = db.get_core_dynamic_data()
-                            core_dd.current_supply -= network_amt
-                            db.asset_dynamic.insert(core_dd.id, core_dd)
-                        }
-                        if buyback_amt != 0 {
-                            let _ = try { db.adjust_balance(acct, bitshares.protocol.Asset.new(buyback_amt, bitshares.protocol.asset_id(0)))? } catch { _ => () }
-                            let vop = bitshares.protocol.FbaDistributeOperation {}
-                            vop.account_id = acct
-                            vop.fba_id = fba.id
-                            vop.amount = buyback_amt
-                            db.record_virtual_operation(.FbaDistribute(vop), bitshares.protocol.OperationResult.VoidResult)
-                        }
-                        if issuer_amt != 0 {
-                            let issuer = asset.issuer
-                            let _ = try { db.adjust_balance(issuer, bitshares.protocol.Asset.new(issuer_amt, bitshares.protocol.asset_id(0)))? } catch { _ => () }
-                            let vop = bitshares.protocol.FbaDistributeOperation {}
-                            vop.account_id = issuer
-                            vop.fba_id = fba.id
-                            vop.amount = issuer_amt
-                            db.record_virtual_operation(.FbaDistribute(vop), bitshares.protocol.OperationResult.VoidResult)
-                        }
-                    },
-                    .None => {
-                        let core_dd = db.get_core_dynamic_data()
-                        core_dd.current_supply -= total
-                        db.asset_dynamic.insert(core_dd.id, core_dd)
-                    },
+        if !fba.is_configured(db) {
+            let core_dd = db.get_core_dynamic_data()
+            core_dd.current_supply -= total
+            db.asset_dynamic.insert(core_dd.id, core_dd)
+            let upd = fba.clone()
+            upd.accumulated_fba_fees = 0
+            db.fba_accumulators.insert(id, upd)
+            continue
+        }
+        let designated = fba.designated_asset ?? bitshares.protocol.ObjectId { number: 0 }
+        let asset = db.assets.lookup(designated) ?? AssetObject {}
+        let buyback_amt = total * 6000 / 10000
+        let issuer_amt = total * 2000 / 10000
+        let network_amt = total - buyback_amt - issuer_amt
+        if network_amt != 0 {
+            let core_dd = db.get_core_dynamic_data()
+            core_dd.current_supply -= network_amt
+            db.asset_dynamic.insert(core_dd.id, core_dd)
+        }
+        match asset.buyback_account {
+            .Some(acct) => {
+                if buyback_amt != 0 {
+                    db.adjust_balance(acct, bitshares.protocol.Asset.new(buyback_amt, bitshares.protocol.asset_id(0)))?
+                    let vop = bitshares.protocol.FbaDistributeOperation {}
+                    vop.account_id = acct
+                    vop.fba_id = fba.id
+                    vop.amount = buyback_amt
+                    db.record_virtual_operation(.FbaDistribute(vop), bitshares.protocol.OperationResult.VoidResult)
                 }
             },
+            .None => (),
+        }
+        if issuer_amt != 0 {
+            let issuer = asset.issuer
+            db.adjust_balance(issuer, bitshares.protocol.Asset.new(issuer_amt, bitshares.protocol.asset_id(0)))?
+            let vop = bitshares.protocol.FbaDistributeOperation {}
+            vop.account_id = issuer
+            vop.fba_id = fba.id
+            vop.amount = issuer_amt
+            db.record_virtual_operation(.FbaDistribute(vop), bitshares.protocol.OperationResult.VoidResult)
         }
         let upd = fba.clone()
         upd.accumulated_fba_fees = 0
@@ -504,7 +865,22 @@ pub fn Database.create_buyback_orders(mut db: Database) -> () fails { ChainError
             op.min_to_receive = bitshares.protocol.Asset.new(1, asset_to_buy.id)
             op.expiration = bitshares.protocol.TimePointSec.maximum()
             op.fill_or_kill = false
-            let _ = try { let _ = db.apply_operation(.LimitOrderCreate(op))? } catch { _ => () }
+            let order_id = bitshares.protocol.ObjectId { number: 0 }
+            let created_ok = try {
+                match db.apply_operation(.LimitOrderCreate(op))? {
+                    .ObjectId(oid) => { order_id = oid },
+                    _ => (),
+                }
+                true
+            } catch { _ => false }
+            if created_ok && !order_id.is_null() {
+                if db.limit_orders.lookup(order_id) is .Some(_) {
+                    let cancel = bitshares.protocol.LimitOrderCancelOperation {}
+                    cancel.order = order_id
+                    cancel.fee_paying_account = buyback_account
+                    let _ = try { let _ = db.apply_operation(.LimitOrderCancel(cancel))? } catch { _ => () }
+                }
+            }
         }
     }
 }
@@ -651,10 +1027,8 @@ pub fn Database.delete_expired_custom_auths(mut db: Database) {
     }
 }
 
-pub fn Database.clear_expired_force_settlements(mut db: Database) {
-    // Expired force settlements are normally matched; leave them for settlement
-    // processing. This method exists for parity and removes malformed entries.
-    let _ = db
+pub fn Database.clear_expired_force_settlements(mut db: Database) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.process_force_settlements()?
 }
 
 
@@ -730,7 +1104,7 @@ pub fn Database.process_bids(mut db: Database, bad: AssetBitassetDataObject) fai
         return
     }
     let after_2290 = db.dynamic_global_property.next_maintenance_time.sec_since_epoch > HARDFORK_CORE_2290_TIME
-    let revive_ratio = if after_2290 { bad.current_feed.feed.maintenance_collateral_ratio } else { bad.current_feed.feed.maintenance_collateral_ratio }
+    let revive_ratio = if after_2290 { bad.current_feed.initial_collateral_ratio } else { bad.current_feed.feed.maintenance_collateral_ratio }
     let bids: Vec<CollateralBidObject> = []
     let ids = db.collateral_bids.keys()
     for id in ids {
@@ -765,6 +1139,9 @@ pub fn Database.process_bids(mut db: Database, bad: AssetBitassetDataObject) fai
         debt_left -= debt
         fund_left -= coll
         db.execute_bid(bid.id, debt, coll)
+    }
+    if fund_left != 0 || debt_left != 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Internal error: bids did not cover settlement fund and debt")
     }
     db.cancel_bids_and_revive_mpa(bad.asset_id, bad.id)
 }

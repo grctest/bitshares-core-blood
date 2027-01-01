@@ -1,0 +1,142 @@
+// Pure P2P transport state machine (connect / handshake / rate limit windows).
+// The live socket glue lives in src/net/tcp_transport.blood behind std.sys.Net.
+namespace bitshares.net
+
+@derive(Copy, Eq)
+pub enum TransportState {
+    Disconnected
+    Connecting
+    Connected
+    Handshaking
+    Established
+    Closing
+    Closed
+}
+
+pub struct TransportMachine {
+    pub state: TransportState = .Disconnected
+    pub handshake_started: bool = false
+    pub hello_sent: bool = false
+    pub hello_received: bool = false
+    pub local_nonce: u64 = 0
+    pub remote_nonce: u64 = 0
+    pub peer_public_key: [u8; 33] = [0; 33]
+    pub shared_secret: bitshares.protocol.Sha256 = bitshares.protocol.Sha256 {}
+    pub upload_limit: u64 = 0
+    pub download_limit: u64 = 0
+    pub window_start: u64 = 0
+    pub window_active: bool = false
+    pub bytes_sent_window: u64 = 0
+    pub bytes_received_window: u64 = 0
+    pub bytes_sent_total: u64 = 0
+    pub bytes_received_total: u64 = 0
+    pub rate_limited_events: u64 = 0
+}
+
+pub fn TransportMachine.new() -> TransportMachine { TransportMachine {} }
+
+pub fn TransportMachine.on_connect_requested(mut t: TransportMachine) -> bool {
+    match t.state {
+        .Disconnected => { t.state = .Connecting; true },
+        .Closed => { t.state = .Connecting; true },
+        _ => false,
+    }
+}
+
+pub fn TransportMachine.on_connected(mut t: TransportMachine) {
+    if t.state == .Connecting || t.state == .Disconnected {
+        t.state = .Connected
+    }
+}
+
+pub fn TransportMachine.on_accept(mut t: TransportMachine) {
+    t.state = .Connected
+}
+
+pub fn TransportMachine.start_handshake(mut t: TransportMachine, nonce: u64) -> bool {
+    match t.state {
+        .Connected => {
+            t.state = .Handshaking
+            t.handshake_started = true
+            t.local_nonce = nonce
+            true
+        },
+        .Handshaking => false,
+        _ => false,
+    }
+}
+
+pub fn TransportMachine.on_hello(mut t: TransportMachine, is_sent: bool, nonce: u64, key: [u8; 33]) {
+    if is_sent {
+        t.hello_sent = true
+    } else {
+        t.hello_received = true
+        t.remote_nonce = nonce
+        t.peer_public_key = key
+    }
+    if t.hello_sent && t.hello_received {
+        t.state = .Established
+    }
+}
+
+pub fn TransportMachine.on_rejected(mut t: TransportMachine) {
+    t.state = .Closing
+}
+
+pub fn TransportMachine.begin_close(mut t: TransportMachine) {
+    if t.state != .Closed { t.state = .Closing }
+}
+
+pub fn TransportMachine.on_closed(mut t: TransportMachine) {
+    t.state = .Closed
+}
+
+pub fn TransportMachine.is_established(t: TransportMachine) -> bool {
+    t.state == .Established
+}
+
+fn tm_advance_window(mut t: TransportMachine, now: u64) {
+    if !t.window_active {
+        t.window_active = true
+        t.window_start = now
+        t.bytes_sent_window = 0
+        t.bytes_received_window = 0
+    } else if now >= t.window_start + 1 || now < t.window_start {
+        t.window_start = now
+        t.bytes_sent_window = 0
+        t.bytes_received_window = 0
+    }
+}
+
+pub fn TransportMachine.allow_send(mut t: TransportMachine, size: u64, now: u64) -> bool {
+    tm_advance_window(mut t, now)
+    if t.upload_limit == 0 { return true }
+    t.bytes_sent_window + size <= t.upload_limit
+}
+
+pub fn TransportMachine.record_sent(mut t: TransportMachine, size: u64, now: u64) -> bool {
+    tm_advance_window(mut t, now)
+    if t.upload_limit > 0 && t.bytes_sent_window + size > t.upload_limit {
+        t.rate_limited_events += 1
+        return false
+    }
+    t.bytes_sent_window += size
+    t.bytes_sent_total += size
+    true
+}
+
+pub fn TransportMachine.record_received(mut t: TransportMachine, size: u64, now: u64) -> bool {
+    tm_advance_window(mut t, now)
+    if t.download_limit > 0 && t.bytes_received_window + size > t.download_limit {
+        t.rate_limited_events += 1
+        return false
+    }
+    t.bytes_received_window += size
+    t.bytes_received_total += size
+    true
+}
+
+pub fn TransportMachine.set_limits(mut t: TransportMachine, upload: u64, download: u64) {
+    t.upload_limit = upload
+    t.download_limit = download
+}

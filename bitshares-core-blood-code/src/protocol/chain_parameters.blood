@@ -54,29 +54,36 @@ pub struct ChainParameters {
 }
 
 pub fn ChainParameters.validate(p: ChainParameters) -> () fails { AssertionFailed } {
-    if p.block_interval < GRAPHENE_MIN_BLOCK_INTERVAL.to_u8() || p.block_interval > GRAPHENE_MAX_BLOCK_INTERVAL.to_u8() {
-        fail AssertionFailed.new(ERR_VALIDATION, "invalid block interval")
-    }
-    if p.maintenance_interval < p.block_interval.to_u32() { fail AssertionFailed.new(ERR_VALIDATION, "maintenance interval too short") }
-    if p.maximum_transaction_size < GRAPHENE_MIN_TRANSACTION_SIZE_LIMIT.to_u32() {
-        fail AssertionFailed.new(ERR_VALIDATION, "max transaction size too small")
-    }
-    if p.maximum_block_size < GRAPHENE_MIN_BLOCK_SIZE_LIMIT.to_u32() {
-        fail AssertionFailed.new(ERR_VALIDATION, "max block size too small")
-    }
+    FeeSchedule.validate(p.current_fees)?
     if p.reserve_percent_of_fee > GRAPHENE_100_PERCENT.to_u16()
         || p.network_percent_of_fee > GRAPHENE_100_PERCENT.to_u16()
         || p.lifetime_referrer_percent_of_fee > GRAPHENE_100_PERCENT.to_u16() {
         fail AssertionFailed.new(ERR_VALIDATION, "fee percentage out of range")
     }
-    if p.maximum_authority_membership != 0 && p.maximum_authority_membership > 1000 {
-        fail AssertionFailed.new(ERR_VALIDATION, "max authority membership too large")
+    if p.network_percent_of_fee + p.lifetime_referrer_percent_of_fee > GRAPHENE_100_PERCENT.to_u16() {
+        fail AssertionFailed.new(ERR_VALIDATION, "network and lifetime referrer fee percent sum too high")
     }
-    if p.maximum_witness_count == 0 || p.maximum_committee_count == 0 {
-        fail AssertionFailed.new(ERR_VALIDATION, "max witness/committee count must be positive")
+    if p.block_interval < GRAPHENE_MIN_BLOCK_INTERVAL.to_u8() || p.block_interval > GRAPHENE_MAX_BLOCK_INTERVAL.to_u8() {
+        fail AssertionFailed.new(ERR_VALIDATION, "invalid block interval")
+    }
+    if p.block_interval == 0 { fail AssertionFailed.new(ERR_VALIDATION, "block interval must be positive") }
+    if p.maintenance_interval <= p.block_interval.to_u32() { fail AssertionFailed.new(ERR_VALIDATION, "Maintenance interval must be longer than block interval") }
+    if p.maintenance_interval % p.block_interval.to_u32() != 0 { fail AssertionFailed.new(ERR_VALIDATION, "Maintenance interval must be a multiple of block interval") }
+    if p.maximum_transaction_size < GRAPHENE_MIN_TRANSACTION_SIZE_LIMIT.to_u32() { fail AssertionFailed.new(ERR_VALIDATION, "max transaction size too small") }
+    if p.maximum_block_size < GRAPHENE_MIN_BLOCK_SIZE_LIMIT.to_u32() { fail AssertionFailed.new(ERR_VALIDATION, "max block size too small") }
+    if p.maximum_time_until_expiration <= p.block_interval.to_u32() { fail AssertionFailed.new(ERR_VALIDATION, "maximum_time_until_expiration must be greater than block interval") }
+    if p.maximum_proposal_lifetime <= p.committee_proposal_review_period + p.block_interval.to_u32() {
+        fail AssertionFailed.new(ERR_VALIDATION, "Committee proposal review period must be less than the maximum proposal lifetime")
+    }
+    match p.extensions.market_fee_network_percent {
+        .Some(v) => { if v > 3000 { fail AssertionFailed.new(ERR_VALIDATION, "market_fee_network_percent exceeds 30%") } },
+        .None => (),
+    }
+    match p.extensions.maker_fee_discount_percent {
+        .Some(v) => { if v > GRAPHENE_100_PERCENT.to_u16() { fail AssertionFailed.new(ERR_VALIDATION, "maker_fee_discount_percent exceeds 100%") } },
+        .None => (),
     }
 }
-
 pub fn ChainParameters.get_market_fee_network_percent(p: ChainParameters) -> u16 {
     match p.extensions.market_fee_network_percent { .Some(v) => v, .None => 0 }
 }

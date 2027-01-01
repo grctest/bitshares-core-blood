@@ -1,6 +1,7 @@
 // Ported from graphene/wallet/wallet_api_impl.hpp, wallet_api_impl.cpp and reflect_util.cpp
 namespace bitshares.wallet
 
+
 pub const ENC_HEADER: str = "-----BEGIN BITSHARES SIGNED MESSAGE-----\n"
 pub const ENC_META: str = "-----BEGIN META-----\n"
 pub const ENC_SIG: str = "-----BEGIN SIGNATURE-----\n"
@@ -205,112 +206,453 @@ fn wallet_parse_hex(s: str) -> Vec<u8> {
     out
 }
 
-pub fn WalletApiImpl.encrypt_keys(mut impl: WalletApiImpl) {
-    let payload = std.bytes.Bytes.new()
-    let keys = impl.keys.keys()
-    for pk in keys {
-        let privkey = impl.keys.lookup(pk) ?? bitshares.protocol.PrivateKey {}
-        for b in pk.bytes { payload.push_byte(b) }
-        for b in privkey.bytes { payload.push_byte(b) }
-    }
-    let plain = payload.view_of().to_vec()
-    let key_stream = std.crypto.sha512(impl.password_hash)
-    let enc: Vec<u8> = []
-    let i: u64 = 0
-    while i < plain.len() {
-        enc.push(plain[i] ^ key_stream[i % 64])
-        i += 1
-    }
-    impl.wallet.cipher_keys = enc
+fn wallet_aes_key_iv(impl: WalletApiImpl) -> Option<(bitshares.protocol.AesCipher, [u8; 16])> {
+    // C++ `fc::aes_encrypt(fc::sha512 key, ...)`: AES-256-CBC with the first 32
+    // bytes of the digest as the key and the next 16 bytes as the IV. The wallet
+    // uses sha512(password) (plain_keys::checksum) directly as that digest.
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..32u64 { key[i] = impl.password_hash[i] }
+    for i in 0..16u64 { iv[i] = impl.password_hash[32 + i] }
+    let cipher = try { bitshares.protocol.AesCipher.new(key)? } catch { _ => return .None }
+    .Some((cipher, iv))
 }
 
-pub fn WalletApiImpl.decrypt_keys(mut impl: WalletApiImpl) {
-    let key_stream = std.crypto.sha512(impl.password_hash)
-    let plain: Vec<u8> = []
+fn wl_push_u32(mut payload: std.bytes.Bytes, v: u32) {
+    payload.push_byte((v & 0xff).to_u8())
+    payload.push_byte(((v >> 8) & 0xff).to_u8())
+    payload.push_byte(((v >> 16) & 0xff).to_u8())
+    payload.push_byte(((v >> 24) & 0xff).to_u8())
+}
+
+fn wl_read_u32(data: Vec<u8>, pos: u64, end: u64) -> Option<u32> {
+    if pos + 4 > end { return .None }
+    let v = data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8)
+        | (data[pos + 2].to_u32() << 16)
+        | (data[pos + 3].to_u32() << 24)
+    .Some(v)
+}
+
+fn wl_key_less(a: bitshares.protocol.PublicKey, b: bitshares.protocol.PublicKey) -> bool {
     let i: u64 = 0
-    while i < impl.wallet.cipher_keys.len() {
-        plain.push(impl.wallet.cipher_keys[i] ^ key_stream[i % 64])
+    while i < 33 {
+        if a.bytes[i] < b.bytes[i] { return true }
+        if a.bytes[i] > b.bytes[i] { return false }
         i += 1
     }
+    false
+}
+
+fn wl_sorted_keys(keys: Vec<bitshares.protocol.PublicKey>) -> Vec<bitshares.protocol.PublicKey> {
+    // fc::raw::pack(std::map<public_key_type, string>) iterates in map order,
+    // i.e. ascending compressed-key byte order.
+    let remaining = keys.clone()
+    let sorted: Vec<bitshares.protocol.PublicKey> = []
+    while remaining.len() > 0 {
+        let min_i: u64 = 0
+        let i: u64 = 1
+        while i < remaining.len() {
+            if wl_key_less(remaining[i], remaining[min_i]) { min_i = i }
+            i += 1
+        }
+        sorted.push(remaining[min_i])
+        let next: Vec<bitshares.protocol.PublicKey> = []
+        let j: u64 = 0
+        while j < remaining.len() {
+            if j != min_i { next.push(remaining[j]) }
+            j += 1
+        }
+        remaining = next
+    }
+    sorted
+}
+
+pub fn WalletApiImpl.encrypt_keys(mut impl: WalletApiImpl) {
+    // C++ wallet_api_impl::encrypt_keys(): only encrypts while unlocked; a locked
+    // wallet keeps its previously stored ciphertext.
+    if !impl.unlocked { return }
+    let sorted = wl_sorted_keys(impl.keys.keys())
+    // plain_keys = { map<public_key_type, string> keys; sha512 checksum; }
+    // packed as: u32 count, then (33-byte pubkey, u32 len + WIF text) per key in
+    // map order, then the 64-byte password checksum.
+    let payload = std.bytes.Bytes.new()
+    wl_push_u32(mut payload, sorted.len().to_u32())
+    for pk in sorted {
+        for b in pk.bytes { payload.push_byte(b) }
+        let sk = impl.keys.lookup(pk) ?? bitshares.protocol.PrivateKey {}
+        let wif = bitshares.utilities.key_to_wif(sk)
+        let wb = std.bytes.of_str(wif)
+        wl_push_u32(mut payload, wb.len().to_u32())
+        for b in wb { payload.push_byte(b) }
+    }
+    for b in impl.password_hash { payload.push_byte(b) }
+    let plain = payload.view_of().to_vec()
+    match wallet_aes_key_iv(impl.clone()) {
+        .Some(pair) => {
+            let enc = pair.0.cbc_encrypt_pkcs7(pair.1, plain.view_of())
+            impl.wallet.cipher_keys = enc
+        },
+        .None => impl.wallet.cipher_keys = [],
+    }
+}
+
+fn wl_unpack_plain_keys(impl: WalletApiImpl, plain: Vec<u8>) -> Option<Map<bitshares.protocol.PublicKey, bitshares.protocol.PrivateKey>> {
+    if plain.len() < 64 + 4 { return .None }
+    let data_end = plain.len() - 64
+    let i: u64 = 0
+    while i < 64 {
+        if plain[data_end + i] != impl.password_hash[i] { return .None }
+        i += 1
+    }
+    let loaded: Map<bitshares.protocol.PublicKey, bitshares.protocol.PrivateKey> = Map.new()
+    let count = match wl_read_u32(plain.clone(), 0, data_end) { .Some(c) => c, .None => return .None }
+    let pos: u64 = 4
+    let n: u32 = 0
+    while n < count {
+        if pos + 33 > data_end { return .None }
+        let pk = bitshares.protocol.PublicKey {}
+        for j in 0..33u64 { pk.bytes[j] = plain[pos + j] }
+        pos += 33
+        let wlen = match wl_read_u32(plain.clone(), pos, data_end) { .Some(l) => l, .None => return .None }
+        pos += 4
+        if pos + wlen.to_u64() > data_end { return .None }
+        let wif_bytes: Vec<u8> = []
+        let k: u64 = 0
+        while k < wlen.to_u64() { wif_bytes.push(plain[pos + k]); k += 1 }
+        pos += wlen.to_u64()
+        let wif = std.text.from_utf8(wif_bytes) ?? ""
+        match bitshares.utilities.wif_to_key(wif) {
+            .Some(sk) => loaded.insert(pk, sk),
+            .None => return .None,
+        }
+        n += 1
+    }
+    if pos != data_end { return .None }
+    .Some(loaded)
+}
+
+fn wl_unpack_legacy_keys(impl: WalletApiImpl, plain: Vec<u8>) -> Option<Map<bitshares.protocol.PublicKey, bitshares.protocol.PrivateKey>> {
+    // Pre-C++-parity Blood layout: 65-byte (pubkey, secret) records, then checksum.
+    if plain.len() < 64 { return .None }
+    let data_end = plain.len() - 64
+    let i: u64 = 0
+    while i < 64 {
+        if plain[data_end + i] != impl.password_hash[i] { return .None }
+        i += 1
+    }
+    if data_end % 65 != 0 { return .None }
+    let loaded: Map<bitshares.protocol.PublicKey, bitshares.protocol.PrivateKey> = Map.new()
     let pos: u64 = 0
-    while pos + 65 <= plain.len() {
+    while pos + 65 <= data_end {
         let pk = bitshares.protocol.PublicKey {}
         for j in 0..33u64 { pk.bytes[j] = plain[pos + j] }
         let sk = bitshares.protocol.PrivateKey {}
         for j in 0..32u64 { sk.bytes[j] = plain[pos + 33 + j] }
-        impl.keys.insert(pk, sk)
+        loaded.insert(pk, sk)
         pos += 65
+    }
+    .Some(loaded)
+}
+
+pub fn WalletApiImpl.decrypt_keys(mut impl: WalletApiImpl) -> bool {
+    if impl.wallet.cipher_keys.len() == 0 { return true }
+    let pair = match wallet_aes_key_iv(impl.clone()) { .Some(p) => p, .None => return false }
+    let plain = try { pair.0.cbc_decrypt_pkcs7(pair.1, impl.wallet.cipher_keys.view_of())? } catch { _ => return false }
+    match wl_unpack_plain_keys(impl.clone(), plain.clone()) {
+        .Some(loaded) => { impl.keys = loaded; return true },
+        .None => (),
+    }
+    match wl_unpack_legacy_keys(impl.clone(), plain) {
+        .Some(loaded) => { impl.keys = loaded; return true },
+        .None => false,
     }
 }
 
-pub fn WalletApiImpl.save_wallet_file(impl: WalletApiImpl) -> bool needs { std.sys.Fs } {
-    let data = std.bytes.Bytes.new()
-    data.push_str("BLOOD_WALLET_V1\n")
-    data.push_str("chain_id ${wallet_hex_str(impl.wallet.chain_id.bytes)}\n")
-    data.push_str("ws_server ${impl.wallet.ws_server}\n")
-    data.push_str("wallet_filename ${impl.wallet_filename}\n")
-    let keys = impl.keys.keys()
-    for pk in keys {
-        let sk = impl.keys.lookup(pk) ?? bitshares.protocol.PrivateKey {}
-        data.push_str("key ${wallet_hex_str(pk.bytes)} ${wallet_hex_str(sk.bytes)}\n")
+pub fn WalletApiImpl.encrypt_keys_bytes(impl: WalletApiImpl) -> WalletApiImpl {
+    let copy = impl.clone()
+    copy.encrypt_keys()
+    copy
+}
+
+fn wallet_json_escape(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if b == '"' { out.push("\\\"") }
+        else if b == '\\' { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else if b < 32u8 {
+            let hex: [u8; 16] = b"0123456789abcdef"
+            let v: Vec<u8> = [92u8, 117u8, 48u8, 48u8, hex[(b >> 4).to_u64()], hex[(b & 0xf).to_u64()]]
+            out.push(std.text.from_utf8(v) ?? "")
+        } else {
+            let one: Vec<u8> = [b]
+            out.push(std.text.from_utf8(one) ?? "")
+        }
     }
+    out
+}
+
+pub fn WalletApiImpl.wallet_to_json(impl: WalletApiImpl) -> str {
+    let out = "{\"chain_id\":\"${wallet_hex_str(impl.wallet.chain_id.bytes)}\",\"cipher_keys\":\"${wallet_hex_str(impl.wallet.cipher_keys)}\",\"ws_server\":\"${wallet_json_escape(impl.wallet.ws_server)}\",\"ws_user\":\"${wallet_json_escape(impl.wallet.ws_user)}\",\"ws_password\":\"${wallet_json_escape(impl.wallet.ws_password)}\",\"labeled_keys\":["
+    let first = true
     for kl in impl.wallet.labeled_keys {
-        data.push_str("label ${kl.label} ${wallet_hex_str(kl.key.bytes)}\n")
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"label\":\"${wallet_json_escape(kl.label)}\",\"key\":\"${wallet_hex_str(kl.key.bytes)}\"}")
     }
+    out.push("],\"extra_keys\":[")
+    first = true
+    for aid in impl.wallet.extra_keys.keys() {
+        if !first { out.push(",") }
+        first = false
+        let keys = impl.wallet.extra_keys.lookup(aid) ?? []
+        let ktext = ""
+        let kfirst = true
+        for k in keys {
+            if !kfirst { ktext.push(",") }
+            kfirst = false
+            ktext.push("\"${wallet_hex_str(k.bytes)}\"")
+        }
+        out.push("{\"account\":\"${aid.to_string()}\",\"keys\":[${ktext}]}")
+    }
+    out.push("],\"pending_account_registrations\":[")
+    first = true
+    for name in impl.wallet.pending_account_registrations.keys() {
+        if !first { out.push(",") }
+        first = false
+        let keys = impl.wallet.pending_account_registrations.lookup_str(name) ?? []
+        let ktext = ""
+        let kfirst = true
+        for k in keys {
+            if !kfirst { ktext.push(",") }
+            kfirst = false
+            ktext.push("\"${wallet_json_escape(k)}\"")
+        }
+        out.push("{\"name\":\"${wallet_json_escape(name)}\",\"keys\":[${ktext}]}")
+    }
+    out.push("],\"pending_witness_registrations\":[")
+    first = true
+    for name in impl.wallet.pending_witness_registrations.keys() {
+        if !first { out.push(",") }
+        first = false
+        let k = impl.wallet.pending_witness_registrations.lookup_str(name) ?? ""
+        out.push("{\"name\":\"${wallet_json_escape(name)}\",\"key\":\"${wallet_json_escape(k)}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+fn wallet_json_find(text: str, needle: str, from: u64) -> Option<u64> {
+    let hb = std.bytes.of_str(text)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 || hb.len() < nb.len() { return .None }
+    let i = from
+    while i + nb.len() <= hb.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < nb.len() {
+            if hb[i + j] != nb[j] { matched = false; break }
+            j += 1
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn wallet_json_hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - 48u8 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10u8 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10u8 }
+    0u8
+}
+
+fn wallet_json_slice(text: str, start: u64, end: u64) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i = start
+    while i < end && i < b.len() { out.push(b[i]); i += 1 }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn wallet_json_string_field(text: str, key: str) -> Option<str> {
+    let pat = "\"${key}\""
+    let at = match wallet_json_find(text, pat, 0) { .Some(p) => p, .None => return .None }
+    let b = std.bytes.of_str(text)
+    let i = at + std.bytes.of_str(pat).len()
+    while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t' || b[i] == ':') { i += 1 }
+    if i >= b.len() || b[i] != '"' { return .None }
+    i += 1
+    let out: Vec<u8> = []
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { return .Some(std.text.from_utf8(out) ?? "") }
+        if c == '\\' && i + 1 < b.len() {
+            i += 1
+            let e = b[i]
+            if e == 110u8 { out.push(10u8) }
+            else if e == 114u8 { out.push(13u8) }
+            else if e == 116u8 { out.push(9u8) }
+            else if e == 'b' { out.push(8u8) }
+            else if e == 'f' { out.push(12u8) }
+            else if e == '"' { out.push('"') }
+            else if e == '\\' { out.push('\\') }
+            else if e == '/' { out.push('/') }
+            else if e == 'u' && i + 4 < b.len() {
+                let code: u64 = 0
+                let k: u64 = 0
+                while k < 4 {
+                    code = code * 16 + wallet_json_hex_val(b[i + 1 + k]).to_u64()
+                    k += 1
+                }
+                i += 4
+                if code < 128 { out.push(code.to_u8()) }
+            } else { out.push(e) }
+            i += 1
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    .None
+}
+
+fn wallet_json_array_objects(text: str, field_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr_pat = "\"${field_name}\""
+    let at = match wallet_json_find(text, arr_pat, 0) { .Some(p) => p, .None => return out }
+    let b = std.bytes.of_str(text)
+    let i = at + std.bytes.of_str(arr_pat).len()
+    while i < b.len() && b[i] != '[' { i += 1 }
+    if i >= b.len() { return out }
+    i += 1
+    while i < b.len() && b[i] != ']' {
+        if b[i] == '{' {
+            let start = i
+            let depth: u64 = 0
+            while i < b.len() {
+                if b[i] == '{' { depth += 1 }
+                if b[i] == '}' { depth -= 1; if depth == 0 { i += 1; break } }
+                i += 1
+            }
+            out.push(wallet_json_slice(text, start, i))
+        } else { i += 1 }
+    }
+    out
+}
+
+fn wallet_json_string_array_field(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pat = "\"${key}\""
+    let at = match wallet_json_find(text, pat, 0) { .Some(p) => p, .None => return out }
+    let b = std.bytes.of_str(text)
+    let i = at + std.bytes.of_str(pat).len()
+    while i < b.len() && b[i] != '[' { i += 1 }
+    if i >= b.len() { return out }
+    i += 1
+    while i < b.len() && b[i] != ']' {
+        if b[i] == '"' {
+            let start = i + 1
+            let j = start
+            while j < b.len() {
+                if b[j] == '"' && b[j - 1] != '\\' { break }
+                j += 1
+            }
+            let raw = wallet_json_slice(text, start, j)
+            out.push(raw)
+            i = j + 1
+        } else { i += 1 }
+    }
+    out
+}
+
+pub fn WalletApiImpl.load_wallet_json(mut impl: WalletApiImpl, text: str) -> bool {
+    let chain_hex = match wallet_json_string_field(text, "chain_id") { .Some(v) => v, .None => return false }
+    let cipher_hex = match wallet_json_string_field(text, "cipher_keys") { .Some(v) => v, .None => "" }
+    let ws_server = match wallet_json_string_field(text, "ws_server") { .Some(v) => v, .None => "" }
+    let ws_user = match wallet_json_string_field(text, "ws_user") { .Some(v) => v, .None => "" }
+    let ws_password = match wallet_json_string_field(text, "ws_password") { .Some(v) => v, .None => "" }
+    let cid = wallet_parse_hex(chain_hex)
+    if cid.len() >= 32 {
+        let ch = bitshares.protocol.Sha256 {}
+        for i in 0..32u64 { ch.bytes[i] = cid[i] }
+        let have_chain = false
+        for b in impl.chain_id.bytes { if b != 0 { have_chain = true } }
+        if have_chain {
+            let same = true
+            for i in 0..32u64 { if impl.chain_id.bytes[i] != ch.bytes[i] { same = false } }
+            if !same { return false }
+        }
+        impl.wallet.chain_id = ch
+        impl.chain_id = ch
+    }
+    impl.wallet.cipher_keys = wallet_parse_hex(cipher_hex)
+    impl.wallet.ws_server = ws_server
+    impl.wallet.ws_user = ws_user
+    impl.wallet.ws_password = ws_password
+    let labels: Vec<KeyLabel> = []
+    for obj in wallet_json_array_objects(text, "labeled_keys") {
+        let label = match wallet_json_string_field(obj, "label") { .Some(v) => v, .None => "" }
+        let key_hex = match wallet_json_string_field(obj, "key") { .Some(v) => v, .None => "" }
+        let pk_bytes = wallet_parse_hex(key_hex)
+        if pk_bytes.len() >= 33 {
+            let pk = bitshares.protocol.PublicKey {}
+            for i in 0..33u64 { pk.bytes[i] = pk_bytes[i] }
+            labels.push(KeyLabel { label: label, key: pk })
+        }
+    }
+    impl.wallet.labeled_keys = labels
+    let extra: Map<bitshares.protocol.ObjectId, Vec<bitshares.protocol.PublicKey>> = Map.new()
+    for obj in wallet_json_array_objects(text, "extra_keys") {
+        let aid_str = match wallet_json_string_field(obj, "account") { .Some(v) => v, .None => "" }
+        let aid = try { bitshares.protocol.ObjectId.parse(aid_str)? } catch { _ => bitshares.protocol.ObjectId { number: 0 } }
+        if !aid.is_null() {
+            let pks: Vec<bitshares.protocol.PublicKey> = []
+            for kh in wallet_json_string_array_field(obj, "keys") {
+                let kb = wallet_parse_hex(kh)
+                if kb.len() >= 33 {
+                    let pk = bitshares.protocol.PublicKey {}
+                    for i in 0..33u64 { pk.bytes[i] = kb[i] }
+                    pks.push(pk)
+                }
+            }
+            extra.insert(aid, pks)
+        }
+    }
+    impl.wallet.extra_keys = extra
+    let pending_accts: Map<str, Vec<str>> = Map.new()
+    for obj in wallet_json_array_objects(text, "pending_account_registrations") {
+        let name = match wallet_json_string_field(obj, "name") { .Some(v) => v, .None => "" }
+        pending_accts.insert(name, wallet_json_string_array_field(obj, "keys"))
+    }
+    impl.wallet.pending_account_registrations = pending_accts
+    let pending_wit: Map<str, str> = Map.new()
+    for obj in wallet_json_array_objects(text, "pending_witness_registrations") {
+        let name = match wallet_json_string_field(obj, "name") { .Some(v) => v, .None => "" }
+        let key = match wallet_json_string_field(obj, "key") { .Some(v) => v, .None => "" }
+        pending_wit.insert(name, key)
+    }
+    impl.wallet.pending_witness_registrations = pending_wit
+    impl.keys = Map.new()
+    impl.unlocked = false
+    true
+}
+
+pub fn WalletApiImpl.save_wallet_file(impl: WalletApiImpl) -> bool needs { std.sys.Fs } {
+    let copy = impl.clone()
+    copy.encrypt_keys()
+    let data = copy.wallet_to_json()
     let path = impl.wallet_filename.clone()
-    try { std.sys.Fs.write(path, data.view_of().to_vec())?; true } catch { _ => false }
+    try { std.sys.Fs.write(path, std.bytes.of_str(data))?; true } catch { _ => false }
 }
 
 pub fn WalletApiImpl.load_wallet_file(mut impl: WalletApiImpl) -> bool needs { std.sys.Fs } {
     let path = impl.wallet_filename.clone()
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => return false }
-    if !text.starts_with("BLOOD_WALLET_V1") { return false }
-    let loaded_keys = Map.new()
-    let loaded_labels: Vec<KeyLabel> = []
-    for line in text.lines() {
-        let parts = line.split(" ")
-        let pvec: Vec<str> = []
-        for p in parts { pvec.push(p.clone()) }
-        if pvec.len() < 2 { continue }
-        if pvec[0] == "key" && pvec.len() >= 3 {
-            let pk_bytes = wallet_parse_hex(pvec[1])
-            let sk_bytes = wallet_parse_hex(pvec[2])
-            if pk_bytes.len() >= 33 && sk_bytes.len() >= 32 {
-                let pk = bitshares.protocol.PublicKey {}
-                for i in 0..33u64 { pk.bytes[i] = pk_bytes[i] }
-                let sk = bitshares.protocol.PrivateKey {}
-                for i in 0..32u64 { sk.bytes[i] = sk_bytes[i] }
-                loaded_keys.insert(pk, sk)
-            }
-        } else if pvec[0] == "label" && pvec.len() >= 3 {
-            let pk_bytes = wallet_parse_hex(pvec[2])
-            if pk_bytes.len() >= 33 {
-                let pk = bitshares.protocol.PublicKey {}
-                for i in 0..33u64 { pk.bytes[i] = pk_bytes[i] }
-                loaded_labels.push(KeyLabel { label: pvec[1].clone(), key: pk })
-            }
-        } else if pvec[0] == "ws_server" && pvec.len() >= 2 {
-            impl.wallet.ws_server = pvec[1].clone()
-        } else if pvec[0] == "wallet_filename" && pvec.len() >= 2 {
-            impl.wallet_filename = pvec[1].clone()
-        } else if pvec[0] == "chain_id" && pvec.len() >= 2 {
-            let cid = wallet_parse_hex(pvec[1])
-            if cid.len() >= 32 {
-                let ch = bitshares.protocol.Sha256 {}
-                for i in 0..32u64 { ch.bytes[i] = cid[i] }
-                let is_zero = true
-                for b in impl.chain_id.bytes { if b != 0 { is_zero = false } }
-                if !is_zero {
-                    let same = true
-                    for i in 0..32u64 { if impl.chain_id.bytes[i] != ch.bytes[i] { same = false } }
-                    if !same { return false }
-                }
-            }
-        }
-    }
-    impl.keys = loaded_keys
-    impl.wallet.labeled_keys = loaded_labels
-    true
+    impl.load_wallet_json(text)
 }
 
 pub fn WalletApiImpl.copy_wallet_file(impl: WalletApiImpl, destination_filename: str) -> bool needs { std.sys.Fs } {

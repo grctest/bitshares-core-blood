@@ -59,6 +59,11 @@ pub fn apply_transfer_to_blind(mut db: Database, op: bitshares.protocol.Transfer
     }
     let neg = bitshares.protocol.Asset.neg(op.amount)?
     db.adjust_balance(op.from, neg)?
+    for output in op.outputs.clone() {
+        for aid in output.owner.account_auths.keys() {
+            let _ = db.require_account(aid)?
+        }
+    }
     let dyn = db.require_dynamic(op.amount.asset_id)?
     dyn.confidential_supply += op.amount.amount
     db.asset_dynamic.insert(_asset.dynamic_asset_data_id, dyn)
@@ -75,13 +80,27 @@ pub fn apply_transfer_to_blind(mut db: Database, op: bitshares.protocol.Transfer
 
 pub fn apply_blind_transfer(mut db: Database, op: bitshares.protocol.BlindTransferOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.BlindTransferOperation.validate(op)?
+    let fee_asset = db.require_asset(op.fee.asset_id)?
+    for output in op.outputs.clone() {
+        for aid in output.owner.account_auths.keys() {
+            let _ = db.require_account(aid)?
+        }
+    }
     // Consume matching blind inputs and create outputs.
     for input in op.inputs {
         let ids = db.blinded_balances.keys()
         let matched: Option<bitshares.protocol.ObjectId> = .None
         for id in ids {
             let bbo = db.blinded_balances.lookup(id) ?? BlindedBalanceObject {}
-            if bbo.commitment == input.commitment { matched = .Some(id) }
+            if bbo.commitment == input.commitment {
+                if bbo.asset_id.instance() != op.fee.asset_id.instance() {
+                    fail ChainError.new(op_evaluate_code(40), "input asset mismatch")
+                }
+                if !bitshares.protocol.Authority.eq(bbo.owner, input.owner) {
+                    fail ChainError.new(op_evaluate_code(40), "input owner mismatch")
+                }
+                matched = .Some(id)
+            }
         }
         match matched {
             .Some(id) => { let _ = db.blinded_balances.remove(id) },
@@ -96,7 +115,6 @@ pub fn apply_blind_transfer(mut db: Database, op: bitshares.protocol.BlindTransf
         bbo.owner = output.owner.clone()
         db.blinded_balances.insert(bbo.id, bbo)
     }
-    let fee_asset = db.require_asset(op.fee.asset_id)?
     let fee_dyn = db.require_dynamic(op.fee.asset_id)?
     if fee_dyn.confidential_supply < op.fee.amount { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient confidential supply") }
     fee_dyn.confidential_supply -= op.fee.amount
@@ -106,12 +124,21 @@ pub fn apply_blind_transfer(mut db: Database, op: bitshares.protocol.BlindTransf
 
 pub fn apply_transfer_from_blind(mut db: Database, op: bitshares.protocol.TransferFromBlindOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.TransferFromBlindOperation.validate(op)?
+    let _fee_asset = db.require_asset(op.fee.asset_id)?
     for input in op.inputs {
         let ids = db.blinded_balances.keys()
         let matched: Option<bitshares.protocol.ObjectId> = .None
         for id in ids {
             let bbo = db.blinded_balances.lookup(id) ?? BlindedBalanceObject {}
-            if bbo.commitment == input.commitment { matched = .Some(id) }
+            if bbo.commitment == input.commitment {
+                if bbo.asset_id.instance() != op.fee.asset_id.instance() {
+                    fail ChainError.new(op_evaluate_code(41), "input asset mismatch")
+                }
+                if !bitshares.protocol.Authority.eq(bbo.owner, input.owner) {
+                    fail ChainError.new(op_evaluate_code(41), "input owner mismatch")
+                }
+                matched = .Some(id)
+            }
         }
         match matched {
             .Some(id) => { let _ = db.blinded_balances.remove(id) },

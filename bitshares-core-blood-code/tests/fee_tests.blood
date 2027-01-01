@@ -1,0 +1,240 @@
+// Tests for limit-order deferred fees (CORE-604, BSIP-85) and fee pool routing.
+namespace tests.fee
+
+fn fund_core(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))?
+}
+
+fn create_asset(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, symbol: str, max_supply: i64) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = max_supply
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = issuer
+    op.symbol = symbol.clone()
+    op.precision = 5
+    op.common_options = common
+    let res = db.apply_operation(.AssetCreate(op))?
+    match res {
+        .ObjectId(id) => id,
+        _ => bitshares.protocol.ObjectId { number: 0 },
+    }
+}
+
+fn issue(mut db: bitshares.chain.Database, issuer: bitshares.protocol.ObjectId, to: bitshares.protocol.ObjectId, asset: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let op = bitshares.protocol.AssetIssueOperation {}
+    op.issuer = issuer
+    op.asset_to_issue = bitshares.protocol.Asset.new(amount, asset)
+    op.issue_to_account = to
+    let _ = db.apply_operation(.AssetIssue(op))?
+}
+
+test "limit order create update stores and fill consumes deferred fee" {
+    let db = bitshares.chain.Database.new()
+    let seller = bitshares.protocol.account_id(1)
+    let taker = bitshares.protocol.account_id(2)
+    let issuer = bitshares.protocol.account_id(0)
+    let usd = create_asset(mut db, issuer, "USD", 1_000_000_000)?
+    fund_core(mut db, seller, 1_000_000)?
+    issue(mut db, issuer, taker, usd, 100_000)?
+
+    let create = bitshares.protocol.LimitOrderCreateOperation {}
+    create.seller = seller
+    create.amount_to_sell = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    create.min_to_receive = bitshares.protocol.Asset.new(200, usd)
+    create.fee = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let res = db.apply_operation(.LimitOrderCreate(create))?
+    let order_id = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let order = db.limit_orders.lookup(order_id) ?? bitshares.chain.LimitOrderObject {}
+    assert order.deferred_fee == 1000
+    assert order.deferred_paid_fee.amount == 0
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 998_000
+
+    let update = bitshares.protocol.LimitOrderUpdateOperation {}
+    update.seller = seller
+    update.order = order_id
+    update.delta_amount_to_sell = .Some(bitshares.protocol.Asset.new(500, bitshares.protocol.asset_id(0)))
+    update.fee = bitshares.protocol.Asset.new(700, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderUpdate(update))?
+    let updated = db.limit_orders.lookup(order_id) ?? bitshares.chain.LimitOrderObject {}
+    assert updated.for_sale == 1500
+    assert updated.deferred_fee == 700
+    // Old deferred fee was refunded in full (cancel fee is zero in the default schedule).
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 997_800
+
+    // Taker buys the full 1500 CORE with 300 USD.
+    let take = bitshares.protocol.LimitOrderCreateOperation {}
+    take.seller = taker
+    take.amount_to_sell = bitshares.protocol.Asset.new(300, usd)
+    take.min_to_receive = bitshares.protocol.Asset.new(1500, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderCreate(take))?
+
+    assert db.limit_orders.lookup(order_id) is .None
+    let seller_acct = db.accounts.lookup(seller) ?? bitshares.chain.AccountObject {}
+    let stat = db.account_stats.lookup(seller_acct.statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert stat.pending_vested_fees == 700
+    assert stat.lifetime_fees_paid == 700
+}
+
+test "limit order non-core deferred fee cancel restores fee pool after core-604" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_600_000_000 }
+    let seller = bitshares.protocol.account_id(1)
+    let issuer = bitshares.protocol.account_id(0)
+    let usd = create_asset(mut db, issuer, "USD", 1_000_000_000)?
+    fund_core(mut db, seller, 1_000_000)?
+    issue(mut db, issuer, seller, usd, 100_000)?
+    let dyn0 = db.require_dynamic(usd)?
+    dyn0.fee_pool = 50_000
+    db.asset_dynamic.insert(dyn0.id, dyn0)
+
+    let create = bitshares.protocol.LimitOrderCreateOperation {}
+    create.seller = seller
+    create.amount_to_sell = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    create.min_to_receive = bitshares.protocol.Asset.new(200, usd)
+    create.fee = bitshares.protocol.Asset.new(1000, usd)
+    let res = db.apply_operation(.LimitOrderCreate(create))?
+    let order_id = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let order = db.limit_orders.lookup(order_id) ?? bitshares.chain.LimitOrderObject {}
+    assert order.deferred_fee == 1000
+    assert order.deferred_paid_fee.amount == 1000
+    assert order.deferred_paid_fee.asset_id == usd
+    assert db.require_dynamic(usd)?.fee_pool == 49_000
+    assert db.get_balance(seller, usd).amount == 99_000
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 999_000
+
+    let cancel = bitshares.protocol.LimitOrderCancelOperation {}
+    cancel.order = order_id
+    cancel.fee_paying_account = seller
+    let _ = db.apply_operation(.LimitOrderCancel(cancel))?
+
+    assert db.limit_orders.len() == 0
+    assert db.get_balance(seller, usd).amount == 100_000
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 1_000_000
+    // The deferred CORE component is pushed back into the fee pool.
+    assert db.require_dynamic(usd)?.fee_pool == 50_000
+}
+
+test "limit order maker fill applies bsip85 discount and fee routing" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_600_000_000 }
+    let maker = bitshares.protocol.account_id(1)
+    let taker = bitshares.protocol.account_id(2)
+    let issuer = bitshares.protocol.account_id(0)
+    db.global_property.parameters.extensions.maker_fee_discount_percent = .Some(1000)
+    let usd = create_asset(mut db, issuer, "USD", 1_000_000_000)?
+    fund_core(mut db, maker, 1_000_000)?
+    issue(mut db, issuer, maker, usd, 100_000)?
+    issue(mut db, issuer, taker, usd, 100_000)?
+    let dyn0 = db.require_dynamic(usd)?
+    dyn0.fee_pool = 50_000
+    db.asset_dynamic.insert(dyn0.id, dyn0)
+
+    let create = bitshares.protocol.LimitOrderCreateOperation {}
+    create.seller = maker
+    create.amount_to_sell = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    create.min_to_receive = bitshares.protocol.Asset.new(200, usd)
+    create.fee = bitshares.protocol.Asset.new(1000, usd)
+    let res = db.apply_operation(.LimitOrderCreate(create))?
+    let order_id = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    assert db.require_dynamic(usd)?.fee_pool == 49_000
+
+    let take = bitshares.protocol.LimitOrderCreateOperation {}
+    take.seller = taker
+    take.amount_to_sell = bitshares.protocol.Asset.new(200, usd)
+    take.min_to_receive = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderCreate(take))?
+
+    assert db.limit_orders.lookup(order_id) is .None
+    // 10% of the 1000 USD paid fee is refunded to the maker, and the matching
+    // 10% of the deferred CORE fee goes to the asset fee pool.
+    assert db.get_balance(maker, usd).amount == 99_300
+    assert db.get_balance(maker, bitshares.protocol.asset_id(0)).amount == 999_000
+    let dyn = db.require_dynamic(usd)?
+    assert dyn.fee_pool == 49_100
+    assert dyn.accumulated_fees == 900
+    let maker_acct = db.accounts.lookup(maker) ?? bitshares.chain.AccountObject {}
+    let stat = db.account_stats.lookup(maker_acct.statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert stat.pending_vested_fees == 900
+}
+
+test "price update refunds old deferred fee less scaled cancel fee then cancel refunds new fee" {
+    let db = bitshares.chain.Database.new()
+    let seller = bitshares.protocol.account_id(1)
+    let issuer = bitshares.protocol.account_id(0)
+    let usd = create_asset(mut db, issuer, "USD", 1_000_000_000)?
+    fund_core(mut db, seller, 1_000_000)?
+
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.parameters.insert(1, bitshares.protocol.FeeParameters { tag: 1, fee: 1000 })
+    fees.parameters.insert(2, bitshares.protocol.FeeParameters { tag: 2, fee: 500 })
+    fees.parameters.insert(77, bitshares.protocol.FeeParameters { tag: 77, fee: 700 })
+    db.global_property.parameters.current_fees = fees
+
+    let create = bitshares.protocol.LimitOrderCreateOperation {}
+    create.seller = seller
+    create.amount_to_sell = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    create.min_to_receive = bitshares.protocol.Asset.new(200, usd)
+    create.fee = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let res = db.apply_operation(.LimitOrderCreate(create))?
+    let order_id = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+
+    let update = bitshares.protocol.LimitOrderUpdateOperation {}
+    update.seller = seller
+    update.order = order_id
+    update.new_price = .Some(bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(250, usd),
+    })
+    update.fee = bitshares.protocol.Asset.new(700, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderUpdate(update))?
+
+    let updated = db.limit_orders.lookup(order_id) ?? bitshares.chain.LimitOrderObject {}
+    assert updated.deferred_fee == 700
+    // Old deferred 1000: scaled cancel fee = 500 * 700 / 1000 = 350 paid to
+    // statistics, 650 refunded. New 700 fee charged.
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 997_950
+    let acct = db.accounts.lookup(seller) ?? bitshares.chain.AccountObject {}
+    let stat = db.account_stats.lookup(acct.statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert stat.pending_vested_fees == 350
+
+    let cancel = bitshares.protocol.LimitOrderCancelOperation {}
+    cancel.order = order_id
+    cancel.fee_paying_account = seller
+    let _ = db.apply_operation(.LimitOrderCancel(cancel))?
+    assert db.limit_orders.len() == 0
+    // Escrow 1000 + deferred update fee 700 refunded on cancel.
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 999_650
+}
+
+test "expired limit order charges cancel fee from deferred fee" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_600_000_000 }
+    let seller = bitshares.protocol.account_id(1)
+    let issuer = bitshares.protocol.account_id(0)
+    let usd = create_asset(mut db, issuer, "USD", 1_000_000_000)?
+    fund_core(mut db, seller, 1_000_000)?
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.parameters.insert(1, bitshares.protocol.FeeParameters { tag: 1, fee: 1000 })
+    fees.parameters.insert(2, bitshares.protocol.FeeParameters { tag: 2, fee: 500 })
+    db.global_property.parameters.current_fees = fees
+
+    let create = bitshares.protocol.LimitOrderCreateOperation {}
+    create.seller = seller
+    create.amount_to_sell = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    create.min_to_receive = bitshares.protocol.Asset.new(200, usd)
+    create.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 1_600_000_000 }
+    create.fee = bitshares.protocol.Asset.new(1000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderCreate(create))?
+    assert db.limit_orders.len() == 1
+
+    db.clear_expired_orders()?
+    assert db.limit_orders.len() == 0
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 999_500
+    let acct = db.accounts.lookup(seller) ?? bitshares.chain.AccountObject {}
+    let stat = db.account_stats.lookup(acct.statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert stat.pending_vested_fees == 500
+}

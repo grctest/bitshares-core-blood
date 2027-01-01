@@ -22,6 +22,12 @@ pub fn adjust_core_in_orders(mut db: Database, acct_id: bitshares.protocol.Objec
     }
 }
 
+fn add_asset(mut db: Database, asset_id: bitshares.protocol.ObjectId, amount: i64) -> () fails { ChainError } {
+    if amount == 0 { return }
+    let asset_obj = db.require_asset(asset_id)?
+    add_supply(mut db, asset_obj, amount)?
+}
+
 pub fn pay_market_fees(
     mut db: Database,
     seller_id: bitshares.protocol.ObjectId,
@@ -122,20 +128,73 @@ pub fn pay_market_fees(
     fee
 }
 
-pub fn Database.cancel_limit_order_refund(mut db: Database, order_id: bitshares.protocol.ObjectId) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    match db.limit_orders.lookup(order_id) {
-        .Some(order) => {
-            let seller = order.seller
-            let for_sale = order.for_sale
-            let base_asset = order.sell_price.base.asset_id
-            if for_sale > 0 {
-                db.adjust_balance(seller, bitshares.protocol.Asset.new(for_sale, base_asset))?
-                if base_asset == bitshares.protocol.asset_id(0) { adjust_core_in_orders(mut db, seller, -for_sale) }
+/// Mirrors `limit_order_update_evaluator::process_deferred_fee`: deduct the
+/// update-scaled cancellation fee from a previously deferred limit-order fee
+/// and refund the remainder to the seller (or the asset's fee pool for a
+/// non-CORE fee paid after CORE-604).
+pub fn Database.process_limit_order_update_deferred_fee(
+    mut db: Database,
+    order: LimitOrderObject
+) -> () fails { ChainError, std.Overflow, bitshares.protocol.AssertionFailed, std.DivByZero } {
+    if order.deferred_fee <= 0 { return }
+    let old_deferred_fee = order.deferred_fee
+    let deferred_fee = order.deferred_fee
+    let paid_fee = order.deferred_paid_fee
+    let fees = db.current_fee_schedule()
+    let cancel_fee = fees.calculate_fee_core(2, fees.parameter(2).fee)?
+    let core_cancel_fee = cancel_fee.amount
+    let fee_deducted = 0
+    if core_cancel_fee > 0 {
+        // maybe-discounted cancel_fee = cancel * update / create
+        let create_fee = fees.calculate_fee_core(1, fees.parameter(1).fee)?
+        if create_fee.amount > 0 {
+            let update_fee = fees.calculate_fee_core(77, fees.parameter(77).fee)?
+            let prod = bitshares.protocol.mul_u128(core_cancel_fee.to_u64(), update_fee.amount.to_u64())
+            let (q, _) = bitshares.protocol.divmod_u128(prod, create_fee.amount.to_u64())
+            let cap = old_deferred_fee.to_u64()
+            if q.hi != 0 || q.lo >= cap {
+                fee_deducted = old_deferred_fee
+            } else {
+                fee_deducted = q.lo.to_i64()
             }
-            let _ = db.limit_orders.remove(order_id)
-        },
-        .None => (),
+        } else {
+            fee_deducted = core_cancel_fee
+        }
+        if fee_deducted > old_deferred_fee { fee_deducted = old_deferred_fee }
     }
+    let mut_paid_fee = paid_fee
+    if fee_deducted > 0 {
+        db.pay_fee_statistics(order.seller, fee_deducted)?
+        deferred_fee = old_deferred_fee - fee_deducted
+        if mut_paid_fee.amount > 0 {
+            let cancel_fee_amount = bitshares.protocol.mul_div_ceil(
+                mut_paid_fee.amount.to_u64(), fee_deducted.to_u64(), old_deferred_fee.to_u64()
+            )?.to_i64()
+            let capped_cancel = if cancel_fee_amount > mut_paid_fee.amount { mut_paid_fee.amount } else { cancel_fee_amount }
+            if capped_cancel > 0 {
+                let dyn = db.require_dynamic(mut_paid_fee.asset_id)?
+                dyn.accumulated_fees += capped_cancel
+                db.asset_dynamic.insert(dyn.id, dyn)
+                mut_paid_fee.amount -= capped_cancel
+            }
+        }
+    }
+    if order.deferred_paid_fee.amount == 0 {
+        if deferred_fee > 0 {
+            db.adjust_balance(order.seller, bitshares.protocol.Asset.new(deferred_fee, bitshares.protocol.asset_id(0)))?
+        }
+    } else {
+        if mut_paid_fee.amount > 0 { db.adjust_balance(order.seller, mut_paid_fee)? }
+        if deferred_fee > 0 {
+            let dyn = db.require_dynamic(order.deferred_paid_fee.asset_id)?
+            dyn.fee_pool += deferred_fee
+            db.asset_dynamic.insert(dyn.id, dyn)
+        }
+    }
+}
+
+pub fn Database.cancel_limit_order_refund(mut db: Database, order_id: bitshares.protocol.ObjectId) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.cancel_limit_order(order_id, false, false)?
 }
 
 fn limit_fill_order(
@@ -160,7 +219,7 @@ fn limit_fill_order(
     if pays.asset_id == bitshares.protocol.asset_id(0) {
         adjust_core_in_orders(mut db, seller_id, -pays.amount)
     }
-    let updated = order
+    let updated = order.clone()
     updated.for_sale -= pays.amount
     if updated.for_sale < 0 { updated.for_sale = 0 }
     let fill = bitshares.protocol.FillOrderOperation {}
@@ -172,9 +231,65 @@ fn limit_fill_order(
     fill.fill_price = fill_price
     fill.is_maker = is_maker
     db.record_virtual_operation(.FillOrder(fill), bitshares.protocol.OperationResult.VoidResult)
+
+    // BSIP85: charge the order's deferred creation/update fee on its first
+    // fill, applying the maker fee discount refund when this order is maker.
+    let maker_discount = db.global_property.parameters.get_maker_fee_discount_percent()
+    let deferred_paid_fee = order.deferred_paid_fee
+    let deferred_paid_amount = deferred_paid_fee.amount
+    let deferred_remaining = order.deferred_fee
+    let fee_pool_refund: i64 = 0
+    if deferred_paid_amount > 0 {
+        if is_maker && maker_discount > 0 {
+            let refund = market_calculate_percent(deferred_paid_amount, maker_discount)
+            if refund > 0 && refund <= deferred_paid_amount {
+                db.adjust_balance(seller_id, bitshares.protocol.Asset.new(refund, deferred_paid_fee.asset_id))?
+                deferred_paid_amount -= refund
+                if deferred_remaining > 0 {
+                    let core_refund = market_calculate_percent(deferred_remaining, maker_discount)
+                    if core_refund > 0 && core_refund <= deferred_remaining {
+                        fee_pool_refund = core_refund
+                        deferred_remaining -= core_refund
+                    }
+                }
+            }
+        }
+        let dyn = db.require_dynamic(deferred_paid_fee.asset_id)?
+        dyn.accumulated_fees += deferred_paid_amount
+        dyn.fee_pool += fee_pool_refund
+        db.asset_dynamic.insert(dyn.id, dyn)
+    }
+    if order.deferred_fee > 0 {
+        if order.deferred_paid_fee.amount <= 0 && is_maker && maker_discount > 0 {
+            let refund = market_calculate_percent(order.deferred_fee, maker_discount)
+            if refund > 0 && refund <= deferred_remaining {
+                db.adjust_balance(seller_id, bitshares.protocol.Asset.new(refund, bitshares.protocol.asset_id(0)))?
+                deferred_remaining -= refund
+            }
+        }
+        if deferred_remaining > 0 {
+            db.pay_fee_statistics(seller_id, deferred_remaining)?
+        }
+    }
+
+    let order_receives = bitshares.protocol.Asset.new(receives.amount - fee.amount, receives.asset_id)
+    let new_take_profit_id = db.process_limit_order_on_fill(order_id, order_receives)
     if updated.for_sale <= 0 {
         let _ = db.limit_orders.remove(order_id)
         return true
+    }
+    match new_take_profit_id {
+        .Some(tp_id) => {
+            match db.limit_orders.lookup(tp_id) {
+                .Some(tpo) => {
+                    let linked = tpo.clone()
+                    linked.take_profit_order_id = .Some(order_id)
+                    db.limit_orders.insert(tp_id, linked)
+                },
+                .None => (),
+            }
+        },
+        .None => (),
     }
     let remainder_value = LimitOrderObject.amount_to_receive(updated)
     if remainder_value.amount == 0 {
@@ -187,6 +302,10 @@ fn limit_fill_order(
         let _ = db.limit_orders.remove(order_id)
         return true
     }
+    // The deferred fee is consumed by the first (partial) fill.
+    updated.deferred_fee = 0
+    let paid_asset_id = updated.deferred_paid_fee.asset_id
+    updated.deferred_paid_fee = bitshares.protocol.Asset.new(0, paid_asset_id)
     db.limit_orders.insert(order_id, updated)
     false
 }
@@ -236,6 +355,121 @@ pub fn Database.match_new_limit_order(mut db: Database, order_id: bitshares.prot
     false
 }
 
+fn limit_order_better_price(a: LimitOrderObject, b: LimitOrderObject) -> bool {
+    let c = bitshares.protocol.Price.cmp_price(a.sell_price, b.sell_price)
+    if c == .Greater { return true }
+    if c == .Less { return false }
+    a.id.number < b.id.number
+}
+
+fn call_order_less(a: CallOrderObject, b: CallOrderObject) -> bool {
+    let c = bitshares.protocol.Price.cmp_price(a.collateralization(), b.collateralization())
+    if c == .Less { return true }
+    if c == .Greater { return false }
+    a.id.number < b.id.number
+}
+
+fn call_order_less_call_price(a: CallOrderObject, b: CallOrderObject) -> bool {
+    let c = bitshares.protocol.Price.cmp_price(a.call_price, b.call_price)
+    if c == .Less { return true }
+    if c == .Greater { return false }
+    a.id.number < b.id.number
+}
+
+fn force_settle_less(a: ForceSettlementObject, b: ForceSettlementObject) -> bool {
+    if a.settlement_date.sec_since_epoch != b.settlement_date.sec_since_epoch {
+        return a.settlement_date.sec_since_epoch < b.settlement_date.sec_since_epoch
+    }
+    a.id.number < b.id.number
+}
+
+fn find_least_collateralized_short_for(
+    db: Database,
+    bitasset: AssetBitassetDataObject,
+    force_by_collateral: bool
+) -> Option<CallOrderObject> {
+    let find_by_collateral = true
+    if !force_by_collateral {
+        find_by_collateral = db.dynamic_global_property.next_maintenance_time.sec_since_epoch > HARDFORK_CORE_1270_TIME
+    }
+    let best: Option<CallOrderObject> = .None
+    let ids = db.call_orders.keys()
+    for id in ids {
+        let c = db.call_orders.lookup(id) ?? CallOrderObject {}
+        if c.debt <= 0 || c.collateral <= 0 { continue }
+        if c.debt_type() != bitasset.asset_id { continue }
+        match best {
+            .Some(b) => {
+                let better = if find_by_collateral {
+                    call_order_less(c, b)
+                } else {
+                    call_order_less_call_price(c, b)
+                }
+                if better { best = .Some(c) }
+            },
+            .None => best = .Some(c),
+        }
+    }
+    best
+}
+
+fn find_best_limit_order(
+    db: Database,
+    debt_id: bitshares.protocol.ObjectId,
+    collateral_id: bitshares.protocol.ObjectId,
+    min_price: bitshares.protocol.Price,
+    skip_settled_debt: bool
+) -> Option<LimitOrderObject> {
+    let best: Option<LimitOrderObject> = .None
+    let ids = db.limit_orders.keys()
+    for id in ids {
+        let o = db.limit_orders.lookup(id) ?? LimitOrderObject {}
+        if o.for_sale <= 0 { continue }
+        if o.sell_price.base.asset_id != debt_id || o.sell_price.quote.asset_id != collateral_id { continue }
+        if skip_settled_debt && o.is_settled_debt { continue }
+        if !bitshares.protocol.Price.is_null(min_price)
+            && bitshares.protocol.Price.lt_price(o.sell_price, min_price) { continue }
+        match best {
+            .Some(b) => { if limit_order_better_price(o, b) { best = .Some(o) } },
+            .None => best = .Some(o),
+        }
+    }
+    best
+}
+
+fn collect_call_orders_for_asset(db: Database, asset_id: bitshares.protocol.ObjectId, before_1270: bool) -> Vec<CallOrderObject> {
+    let result: Vec<CallOrderObject> = []
+    let ids = db.call_orders.keys()
+    for id in ids {
+        let c = db.call_orders.lookup(id) ?? CallOrderObject {}
+        if c.debt <= 0 || c.collateral <= 0 { continue }
+        if c.debt_type() != asset_id { continue }
+        result.push(c)
+    }
+    if before_1270 {
+        result.sort_by { a, b => if call_order_less_call_price(a, b) { .Less } else if call_order_less_call_price(b, a) { .Greater } else { .Equal } }
+    } else {
+        result.sort_by { a, b => if call_order_less(a, b) { .Less } else if call_order_less(b, a) { .Greater } else { .Equal } }
+    }
+    result
+}
+
+fn collect_force_settlements_for_asset(db: Database, asset_id: bitshares.protocol.ObjectId) -> Vec<ForceSettlementObject> {
+    let result: Vec<ForceSettlementObject> = []
+    let ids = db.force_settlements.keys()
+    for id in ids {
+        let f = db.force_settlements.lookup(id) ?? ForceSettlementObject {}
+        if f.balance.asset_id != asset_id { continue }
+        if f.balance.amount <= 0 { continue }
+        result.push(f)
+    }
+    result.sort_by { a, b => if force_settle_less(a, b) { .Less } else if force_settle_less(b, a) { .Greater } else { .Equal } }
+    result
+}
+
+/// Globally settles an MIA. `check_margin_calls` mirrors the C++ flag: when
+/// true, orders at/below the maintenance collateralization are closed paying
+/// MSSR premium + margin call fee; the remaining orders are closed at MSSR.
 fn find_least_collateralized_call(
     db: Database,
     debt_asset_id: bitshares.protocol.ObjectId,
@@ -248,211 +482,126 @@ fn find_least_collateralized_call(
         let c = db.call_orders.lookup(id) ?? CallOrderObject {}
         if c.debt <= 0 || c.collateral <= 0 { continue }
         if c.debt_type() != debt_asset_id { continue }
-        if need_margin_call {
-            let coll = c.collateralization()
-            if bitshares.protocol.Price.gt_price(coll, maint_coll) { continue }
-        }
+        if need_margin_call && bitshares.protocol.Price.gt_price(c.collateralization(), maint_coll) { continue }
         match best {
-            .Some(b) => {
-                if bitshares.protocol.Price.lt_price(c.collateralization(), b.collateralization()) { best = .Some(c) }
-            },
+            .Some(b) => { if bitshares.protocol.Price.lt_price(c.collateralization(), b.collateralization()) { best = .Some(c) } },
             .None => best = .Some(c),
         }
     }
     best
 }
 
-/// Globally settles an MIA: gathers call collateral into the settlement fund,
-/// sets the settlement price, and cancels associated orders.
 pub fn Database.globally_settle_asset(
     mut db: Database,
     asset_obj: AssetObject,
     bad: AssetBitassetDataObject,
     settle_price: bitshares.protocol.Price
 ) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let updated_bad = bad.clone()
-    updated_bad.settlement_price = settle_price
-    let collateral_id = updated_bad.options.short_backing_asset
-    let call_ids = db.call_orders.keys()
-    for cid in call_ids {
-        let call = db.call_orders.lookup(cid) ?? CallOrderObject {}
-        if call.debt_type() == asset_obj.id {
-            updated_bad.settlement_fund += call.collateral
-            if collateral_id == bitshares.protocol.asset_id(0) {
-                adjust_core_in_orders(mut db, call.borrower, -call.collateral)
-            }
-            let _ = db.call_orders.remove(cid)
+    let _ = bad
+    db.globally_settle_asset_impl(asset_obj.id, settle_price, false)?
+}
+
+pub fn Database.globally_settle_asset_impl(
+    mut db: Database,
+    asset_id: bitshares.protocol.ObjectId,
+    settle_price: bitshares.protocol.Price,
+    check_margin_calls: bool
+) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let asset_obj = match db.assets.lookup(asset_id) {
+        .Some(a) => a,
+        .None => return (),
+    }
+    if !asset_obj.is_market_issued() { return () }
+    let bad_id = match asset_obj.bitasset_data_id {
+        .Some(id) => id,
+        .None => return (),
+    }
+    let bad = match db.asset_bitasset.lookup(bad_id) {
+        .Some(b) => b,
+        .None => return (),
+    }
+    if bad.is_globally_settled() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "black swan already occurred, it should not happen again")
+    }
+    let collateral_id = bad.options.short_backing_asset
+    let debt_id = bad.asset_id
+    let mia_dyn = db.require_dynamic(debt_id)?
+    let original_mia_supply = mia_dyn.current_supply
+    let maint_time = db.dynamic_global_property.next_maintenance_time
+    let before_342 = maint_time.sec_since_epoch <= HARDFORK_CORE_342_TIME
+    let before_1669 = maint_time.sec_since_epoch <= HARDFORK_CORE_1669_TIME
+
+    let calls = collect_call_orders_for_asset(db, debt_id, before_1669)
+    let fund_receives_price: bitshares.protocol.Price = if check_margin_calls {
+        bitshares.protocol.Price.mul_ratio(
+            settle_price,
+            bad.current_feed.feed.maximum_short_squeeze_ratio.to_i64(),
+            bitshares.protocol.GRAPHENE_COLLATERAL_RATIO_DENOM.to_i64()
+        )?
+    } else {
+        settle_price
+    }
+
+    let mut_collateral_gathered: i64 = 0
+    let mut_collateral_gathered_asset = bitshares.protocol.Asset.new(0, collateral_id)
+    let mut_position: u64 = 0
+    let total_calls = calls.len()
+    while mut_position < total_calls {
+        let call = calls[mut_position]
+        mut_position += 1
+        let is_margin_call = check_margin_calls
+            && !before_1669
+            && bitshares.protocol.Price.le_price(call.collateralization(), bad.current_maintenance_collateralization)
+        let call_pays_price = if is_margin_call { settle_price } else if check_margin_calls { fund_receives_price } else { settle_price }
+        let order_debt = bitshares.protocol.Asset.new(call.debt, debt_id)
+        let mut_pays: bitshares.protocol.Asset = if before_342 {
+            bitshares.protocol.Price.mul_asset(call_pays_price, order_debt)?
+        } else {
+            bitshares.protocol.Asset.mul_price_round_up(order_debt, call_pays_price)?
+        }
+        if mut_pays.amount > call.collateral { mut_pays.amount = call.collateral }
+        let margin_call_fee = bitshares.protocol.Asset.new(0, collateral_id)
+        if is_margin_call {
+            let fund_receives = bitshares.protocol.Asset.mul_price_round_up(order_debt, fund_receives_price)?
+            let mut_fund_receives = fund_receives
+            if mut_fund_receives.amount > mut_pays.amount { mut_fund_receives.amount = mut_pays.amount }
+            margin_call_fee.amount = mut_pays.amount - mut_fund_receives.amount
+            mut_collateral_gathered_asset.amount += mut_fund_receives.amount
+        } else {
+            margin_call_fee.amount = 0
+            mut_collateral_gathered_asset.amount += mut_pays.amount
+        }
+        let filled = db.fill_call_order(call.id, mut_pays.clone(), order_debt.clone(), fund_receives_price, true, margin_call_fee, false)?
+        if !filled {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Internal error: unable to close margin call")
         }
     }
-    // Cancel pending force settlements and refund their escrowed debt.
-    let fs_ids = db.force_settlements.keys()
-    for fid in fs_ids {
-        let fs = db.force_settlements.lookup(fid) ?? ForceSettlementObject {}
-        if fs.balance.asset_id == asset_obj.id {
-            db.adjust_balance(fs.owner, fs.balance)?
-            let _ = db.force_settlements.remove(fid)
-        }
+
+    // Remove the individual settlement order, if any.
+    match db.find_settled_debt_order(debt_id) {
+        .Some(lim) => { let _ = db.limit_orders.remove(lim.id) },
+        .None => (),
     }
-    // Cancel limit orders involving the settled asset.
-    let lim_ids = db.limit_orders.keys()
-    for lid in lim_ids {
-        let lim = db.limit_orders.lookup(lid) ?? LimitOrderObject {}
-        if lim.sell_price.base.asset_id == asset_obj.id || lim.sell_price.quote.asset_id == asset_obj.id {
-            db.cancel_limit_order_refund(lid)?
-        }
-    }
-    db.asset_bitasset.insert(updated_bad.id, updated_bad)
+
+    // Move individual settlement fund into the global settlement fund.
+    mut_collateral_gathered_asset.amount += bad.individual_settlement_fund
+    mut_collateral_gathered = mut_collateral_gathered_asset.amount
+
+    let upd = bad.clone()
+    upd.options.extensions.black_swan_response_method = .None
+    upd.current_feed = upd.median_feed.clone()
+    upd.individual_settlement_debt = 0
+    upd.individual_settlement_fund = 0
+    upd.settlement_price = bitshares.protocol.Price.from_assets(
+        bitshares.protocol.Asset.new(original_mia_supply, debt_id),
+        bitshares.protocol.Asset.new(mut_collateral_gathered, collateral_id)
+    )?
+    upd.settlement_fund = mut_collateral_gathered
+    db.asset_bitasset.insert(bad_id, upd)
 }
 
 pub fn Database.check_call_orders_for_asset(mut db: Database, debt_asset_id: bitshares.protocol.ObjectId) -> bool fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let asset_obj = match db.assets.lookup(debt_asset_id) {
-        .Some(a) => a,
-        .None => return false,
-    }
-    if !asset_obj.is_market_issued() { return false }
-    let bad_id = match asset_obj.bitasset_data_id {
-        .Some(id) => id,
-        .None => return false,
-    }
-    let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
-    if bad.is_globally_settled() { return false }
-    if bitshares.protocol.Price.is_null(bad.current_feed.feed.settlement_price) { return false }
-    let collateral_id = bad.options.short_backing_asset
-    let mut_maint = bad.current_maintenance_collateralization
-    if bitshares.protocol.Price.is_null(mut_maint) {
-        mut_maint = bitshares.protocol.PriceFeed.maintenance_collateralization(bad.current_feed.feed) ?? bitshares.protocol.Price {}
-    }
-    if bitshares.protocol.Price.is_null(mut_maint) { return false }
-    let mut_called = false
-    let rounds: u64 = 0
-    while rounds < 1000 {
-        rounds += 1
-        let call_opt = find_least_collateralized_call(db, debt_asset_id, true, mut_maint)
-        let call = match call_opt {
-            .Some(c) => c,
-            .None => break,
-        }
-        let margin_price_ratio = bitshares.protocol.PriceFeed.margin_call_order_price(bad.current_feed.feed, bad.options.extensions.margin_call_fee_ratio)?
-        let call_match_price = bitshares.protocol.Price.invert(margin_price_ratio)
-        let call_pays_price = bitshares.protocol.PriceFeed.max_short_squeeze_price(bad.current_feed.feed)?
-        let mut_limit: Option<LimitOrderObject> = .None
-        let limit_ids = db.limit_orders.keys()
-        for lid in limit_ids {
-            let lim = db.limit_orders.lookup(lid) ?? LimitOrderObject {}
-            if lim.for_sale <= 0 { continue }
-            if lim.sell_price.base.asset_id != debt_asset_id || lim.sell_price.quote.asset_id != collateral_id { continue }
-            let inv_limit = bitshares.protocol.Price.invert(lim.sell_price)
-            if bitshares.protocol.Price.gt_price(inv_limit, call_match_price) { continue }
-            match mut_limit {
-                .Some(b) => {
-                    if bitshares.protocol.Price.gt_price(lim.sell_price, b.sell_price) { mut_limit = .Some(lim) }
-                },
-                .None => mut_limit = .Some(lim),
-            }
-        }
-        let limit = match mut_limit {
-            .Some(l) => l,
-            .None => break,
-        }
-        let match_price = limit.sell_price
-        let max_debt_i64: i64 = if call.target_collateral_ratio is .Some(_) {
-            call.get_max_debt_to_cover(match_price, bad.current_feed.feed.settlement_price, bad.current_feed.feed.maintenance_collateral_ratio, .Some(mut_maint))
-        } else {
-            call.debt
-        }
-        if max_debt_i64 <= 0 { break }
-        let debt_to_buy = bitshares.protocol.Asset.new(max_debt_i64, debt_asset_id)
-        let limit_for_sale = bitshares.protocol.Asset.new(limit.for_sale, debt_asset_id)
-        let call_pays = bitshares.protocol.Asset.new(0, collateral_id)
-        let call_receives = bitshares.protocol.Asset.new(0, debt_asset_id)
-        let order_pays = bitshares.protocol.Asset.new(0, debt_asset_id)
-        let order_receives = bitshares.protocol.Asset.new(0, collateral_id)
-        if debt_to_buy.amount > limit_for_sale.amount {
-            order_receives = bitshares.protocol.Price.mul_asset(match_price, limit_for_sale)?
-            if order_receives.amount <= 0 {
-                db.cancel_limit_order_refund(limit.id)?
-                continue
-            }
-            call_receives = bitshares.protocol.Asset.mul_price_round_up(order_receives, match_price)?
-            if call_receives.amount > limit_for_sale.amount { call_receives.amount = limit_for_sale.amount }
-            order_pays = call_receives
-            call_pays = bitshares.protocol.Price.mul_asset(call_pays_price, call_receives)?
-            if call_pays.amount < order_receives.amount { call_pays = order_receives }
-        } else {
-            call_receives = debt_to_buy
-            order_receives = bitshares.protocol.Asset.mul_price_round_up(call_receives, match_price)?
-            call_pays = bitshares.protocol.Asset.mul_price_round_up(call_receives, call_pays_price)?
-            if call_pays.amount < order_receives.amount { call_pays = order_receives }
-            order_pays = call_receives
-        }
-        if call_pays.amount > call.collateral {
-            let bsrm = bad.options.get_black_swan_response_method()
-            if bsrm == 0 {
-                // No settlement: refuse to close this call order.
-                break
-            }
-            if bsrm == 2 {
-                // Individual settlement: move the bad call into the settlement pool
-                // and continue processing the remaining call orders.
-                let updated_bad = bad.clone()
-                updated_bad.individual_settlement_debt += call.debt
-                updated_bad.individual_settlement_fund += call.collateral
-                if collateral_id == bitshares.protocol.asset_id(0) {
-                    adjust_core_in_orders(mut db, call.borrower, -call.collateral)
-                }
-                let _ = db.call_orders.remove(call.id)
-                db.asset_bitasset.insert(updated_bad.id, updated_bad.clone())
-                bad = updated_bad
-                mut_called = true
-                continue
-            }
-            // Global settlement: the least collateralized call cannot cover its debt at MSSP.
-            db.globally_settle_asset(asset_obj.clone(), bad.clone(), bad.current_feed.feed.settlement_price)?
-            return true
-        }
-        if order_receives.amount > call.collateral { order_receives.amount = call.collateral }
-        if order_pays.amount > limit.for_sale { order_pays.amount = limit.for_sale }
-        if call_receives.amount <= 0 || call_pays.amount <= 0 || order_pays.amount <= 0 || order_receives.amount <= 0 {
-            break
-        }
-        let _limit_filled = limit_fill_order(mut db, limit.id, order_pays, order_receives, false, match_price)?
-        let margin_fee_amt = call_pays.amount - order_receives.amount
-        if margin_fee_amt > 0 {
-            let dyn = db.require_dynamic(debt_asset_id)?
-            dyn.accumulated_collateral_fees += margin_fee_amt
-            db.asset_dynamic.insert(dyn.id, dyn)
-        }
-        let call_id = call.id
-        let borrower = call.borrower
-        let updated = call
-        updated.collateral -= call_pays.amount
-        updated.debt -= call_receives.amount
-        // Filled limit pays debt that is burned to repay the short.
-        add_supply(mut db, asset_obj.clone(), -order_pays.amount)?
-        let fill = bitshares.protocol.FillOrderOperation {}
-        fill.fee = bitshares.protocol.Asset.new(margin_fee_amt, collateral_id)
-        fill.order_id = call_id
-        fill.account_id = borrower
-        fill.pays = call_pays
-        fill.receives = call_receives
-        fill.fill_price = match_price
-        fill.is_maker = true
-        db.record_virtual_operation(.FillOrder(fill), bitshares.protocol.OperationResult.VoidResult)
-        if updated.debt <= 0 {
-            if updated.collateral > 0 {
-                db.adjust_balance(borrower, bitshares.protocol.Asset.new(updated.collateral, collateral_id))?
-            }
-            let _ = db.call_orders.remove(call_id)
-        } else {
-            updated.call_price = bitshares.protocol.Price.from_assets(
-                bitshares.protocol.Asset.new(updated.collateral, collateral_id),
-                bitshares.protocol.Asset.new(updated.debt, debt_asset_id)
-            )?
-            db.call_orders.insert(call_id, updated)
-        }
-        mut_called = true
-    }
-    mut_called
+    db.check_call_orders(debt_asset_id, true, false, false, false)?
 }
 
 pub fn Database.check_all_call_orders(mut db: Database) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
@@ -695,6 +844,33 @@ pub fn Database.pay_force_settle_fees(
 }
 
 pub fn Database.revive_bitasset(mut db: Database, asset_id: bitshares.protocol.ObjectId, bad_id: bitshares.protocol.ObjectId) {
+    let asset_obj = match db.assets.lookup(asset_id) {
+        .Some(a) => a,
+        .None => return,
+    }
+    if !asset_obj.is_market_issued() { return }
+    let bad = match db.asset_bitasset.lookup(bad_id) {
+        .Some(b) => b,
+        .None => return,
+    }
+    if bad.asset_id != asset_id || !bad.is_globally_settled() || bad.is_prediction_market { return }
+    if bitshares.protocol.Price.is_null(bad.current_feed.feed.settlement_price) { return }
+    let bdd = match db.asset_dynamic.lookup(asset_obj.dynamic_asset_data_id) {
+        .Some(d) => d,
+        .None => return,
+    }
+    if bdd.current_supply > 0 {
+        let bid = CollateralBidObject {}
+        bid.id = db.next_id(2, IMPL_COLLATERAL_BID_TYPE)
+        bid.bidder = asset_obj.issuer
+        bid.inv_swan_price = bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(0, bad.options.short_backing_asset),
+            quote: bitshares.protocol.Asset.new(bdd.current_supply, bad.asset_id),
+        }
+        let bid_id = bid.id
+        db.collateral_bids.insert(bid_id, bid)
+        db.execute_bid(bid_id, bdd.current_supply, bad.settlement_fund)
+    }
     db.cancel_bids_and_revive_mpa(asset_id, bad_id)
 }
 
@@ -704,9 +880,65 @@ pub fn Database.cancel_limit_order(
     create_virtual_op: bool,
     skip_cancel_fee: bool
 ) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = create_virtual_op
-    let _ = skip_cancel_fee
-    db.cancel_limit_order_refund(order_id)?
+    let order = match db.limit_orders.lookup(order_id) {
+        .Some(o) => o,
+        .None => return (),
+    }
+    let seller = order.seller
+    let for_sale = order.for_sale
+    let base_asset = order.sell_price.base.asset_id
+    let original_deferred_fee = order.deferred_fee
+    let deferred_fee = order.deferred_fee
+    let mut_paid_fee = order.deferred_paid_fee
+    let fee_deducted = 0
+    // Expiry / cull cancellations are virtual operations and deduct a
+    // cancellation fee from the deferred fee. Explicit cancels pass
+    // `create_virtual_op = false` and refund the full deferred fee (the
+    // cancellation operation fee is charged separately).
+    if create_virtual_op && !skip_cancel_fee && original_deferred_fee > 0 {
+        let fees = db.current_fee_schedule()
+        let cancel_fee = fees.calculate_fee_core(2, fees.parameter(2).fee)?
+        if cancel_fee.amount > 0 {
+            fee_deducted = if cancel_fee.amount > original_deferred_fee { original_deferred_fee } else { cancel_fee.amount }
+            if fee_deducted > 0 {
+                db.pay_fee_statistics(seller, fee_deducted)?
+                if mut_paid_fee.amount > 0 {
+                    let cancel_fee_amount = bitshares.protocol.mul_div_ceil(
+                        mut_paid_fee.amount.to_u64(), fee_deducted.to_u64(), original_deferred_fee.to_u64()
+                    )?.to_i64()
+                    let capped_cancel = if cancel_fee_amount > mut_paid_fee.amount { mut_paid_fee.amount } else { cancel_fee_amount }
+                    if capped_cancel > 0 {
+                        let dyn = db.require_dynamic(mut_paid_fee.asset_id)?
+                        dyn.accumulated_fees += capped_cancel
+                        db.asset_dynamic.insert(dyn.id, dyn)
+                        mut_paid_fee.amount -= capped_cancel
+                    }
+                }
+            }
+        }
+    }
+    let refunded_deferred_fee = deferred_fee - fee_deducted
+    // Refund funds locked in the order.
+    if for_sale > 0 {
+        db.adjust_balance(seller, bitshares.protocol.Asset.new(for_sale, base_asset))?
+        if base_asset == bitshares.protocol.asset_id(0) { adjust_core_in_orders(mut db, seller, -for_sale) }
+    }
+    // Refund the deferred fee. If the original fee was paid in CORE (or before
+    // CORE-604) it returns to the owner in CORE; otherwise the original asset
+    // portion returns to the owner and the CORE portion returns to the fee pool.
+    if order.deferred_paid_fee.amount == 0 {
+        if refunded_deferred_fee > 0 {
+            db.adjust_balance(seller, bitshares.protocol.Asset.new(refunded_deferred_fee, bitshares.protocol.asset_id(0)))?
+        }
+    } else {
+        if mut_paid_fee.amount > 0 { db.adjust_balance(seller, mut_paid_fee)? }
+        if refunded_deferred_fee > 0 {
+            let dyn = db.require_dynamic(order.deferred_paid_fee.asset_id)?
+            dyn.fee_pool += refunded_deferred_fee
+            db.asset_dynamic.insert(dyn.id, dyn)
+        }
+    }
+    let _ = db.limit_orders.remove(order_id)
 }
 
 pub fn Database.cancel_settle_order(mut db: Database, order_id: bitshares.protocol.ObjectId) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
@@ -718,6 +950,251 @@ pub fn Database.cancel_settle_order(mut db: Database, order_id: bitshares.protoc
     db.adjust_balance(so.owner, so.balance.clone())?
 }
 
+fn match_settle_call_impl(
+    mut db: Database,
+    settle_id: bitshares.protocol.ObjectId,
+    call_id: bitshares.protocol.ObjectId,
+    p_match_price: bitshares.protocol.Price,
+    bad_id: bitshares.protocol.ObjectId,
+    max_settlement: bitshares.protocol.Asset,
+    p_fill_price: bitshares.protocol.Price,
+    is_margin_call: bool,
+    settle_is_taker: bool
+) -> bitshares.protocol.Asset fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let settle = match db.force_settlements.lookup(settle_id) {
+        .Some(o) => o,
+        .None => return bitshares.protocol.Asset { amount: 0, asset_id: bitshares.protocol.ObjectId { number: 0 } },
+    }
+    let call = match db.call_orders.lookup(call_id) {
+        .Some(o) => o,
+        .None => return bitshares.protocol.Asset { amount: 0, asset_id: settle.balance.asset_id },
+    }
+    let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+    let debt_id = call.debt_type()
+    let coll_id = call.collateral_type()
+    if debt_id != settle.balance.asset_id {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "call and settle asset mismatch")
+    }
+    if call.debt <= 0 || call.collateral <= 0 || settle.balance.amount <= 0 {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "invalid order amounts")
+    }
+    let maint_time = db.dynamic_global_property.next_maintenance_time
+    let before_342 = maint_time.sec_since_epoch <= HARDFORK_CORE_342_TIME
+    let settle_for_sale = if settle.balance.amount < max_settlement.amount {
+        settle.balance.clone()
+    } else {
+        max_settlement.clone()
+    }
+    let call_debt = bitshares.protocol.Asset.new(call.debt, debt_id)
+    let call_collateral = bitshares.protocol.Asset.new(call.collateral, coll_id)
+    let mut_match_price = p_match_price
+    let mut_fill_price = p_fill_price
+    let call_receives_amount = if settle_for_sale.amount < call.debt { settle_for_sale.amount } else { call.debt }
+    let mut_call_receives = bitshares.protocol.Asset.new(call_receives_amount, debt_id)
+    let mut_call_pays = bitshares.protocol.Price.mul_asset(mut_match_price, mut_call_receives)?
+    let mut_settle_receives = mut_call_pays.clone()
+    let mut_settle_pays = mut_call_receives.clone()
+    let cull_settle_order = false
+
+    if maint_time.sec_since_epoch > HARDFORK_CORE_184_TIME && mut_call_pays.amount == 0 {
+        if mut_call_receives.amount == call.debt {
+            mut_call_pays.amount = 1
+            mut_settle_receives.amount = 1
+        } else if mut_call_receives.amount == settle.balance.amount {
+            db.cancel_settle_order(settle.id)?
+            return bitshares.protocol.Asset.new(0, debt_id)
+        } else if !is_margin_call {
+            return bitshares.protocol.Asset.new(0, debt_id)
+        } else {
+            mut_call_pays.amount = 1
+            mut_settle_receives.amount = 1
+        }
+    } else if !before_342 && mut_call_pays.amount != 0 {
+        let ratio = bad.get_margin_call_pays_ratio()
+        if mut_call_receives.amount == call.debt {
+            mut_call_pays = bitshares.protocol.Asset.mul_price_round_up(mut_call_receives, mut_match_price)?
+            if is_margin_call {
+                if mut_call_pays.amount > call.collateral {
+                    mut_call_pays.amount = call.collateral
+                    mut_match_price = bitshares.protocol.Price.from_assets(call_debt.clone(), call_collateral.clone())?
+                    mut_fill_price = bitshares.protocol.Price.div_ratio(mut_match_price, ratio.numerator, ratio.denominator)?
+                }
+                mut_settle_receives = bitshares.protocol.Asset.mul_price_round_up(mut_call_receives, mut_fill_price)?
+            } else {
+                mut_settle_receives = mut_call_pays.clone()
+            }
+        } else {
+            if !is_margin_call {
+                mut_call_receives = bitshares.protocol.Asset.mul_price_round_up(mut_call_pays, mut_match_price)?
+            } else if mut_settle_pays.amount == max_settlement.amount {
+                mut_call_pays = bitshares.protocol.Asset.mul_price_round_up(mut_call_receives, mut_match_price)?
+                mut_settle_receives = bitshares.protocol.Asset.mul_price_round_up(mut_call_receives, mut_fill_price)?
+            } else {
+                mut_settle_receives = bitshares.protocol.Price.mul_asset(mut_fill_price, mut_settle_pays)?
+                if mut_settle_receives.amount != 0 {
+                    mut_call_receives = bitshares.protocol.Asset.mul_price_round_up(mut_settle_receives, mut_fill_price)?
+                    mut_call_pays = bitshares.protocol.Price.mul_asset(mut_match_price, mut_call_receives)?
+                }
+                if mut_settle_receives.amount == 0 {
+                    db.cancel_settle_order(settle.id)?
+                    return bitshares.protocol.Asset.new(0, debt_id)
+                }
+                let cap_price = false
+                if mut_call_pays.amount >= call.collateral {
+                    cap_price = true
+                } else {
+                    let new_collateral = call.collateral - mut_call_pays.amount
+                    let new_debt = call.debt - mut_call_receives.amount
+                    if new_debt <= 0 {
+                        cap_price = true
+                    } else {
+                        let new_coll = bitshares.protocol.Price.from_assets(
+                            bitshares.protocol.Asset.new(new_collateral, coll_id),
+                            bitshares.protocol.Asset.new(new_debt, debt_id)
+                        )?
+                        if bitshares.protocol.Price.lt_price(new_coll, call.collateralization()) { cap_price = true }
+                    }
+                }
+                if cap_price {
+                    mut_match_price = bitshares.protocol.Price.from_assets(call_debt.clone(), call_collateral.clone())?
+                    mut_fill_price = bitshares.protocol.Price.div_ratio(mut_match_price, ratio.numerator, ratio.denominator)?
+                    mut_settle_receives = bitshares.protocol.Price.mul_asset(mut_fill_price, mut_settle_pays)?
+                    if mut_settle_receives.amount != 0 {
+                        mut_call_receives = bitshares.protocol.Asset.mul_price_round_up(mut_settle_receives, mut_fill_price)?
+                        mut_call_pays = bitshares.protocol.Price.mul_asset(mut_match_price, mut_call_receives)?
+                    }
+                    if mut_settle_receives.amount == 0 {
+                        db.cancel_settle_order(settle.id)?
+                        return bitshares.protocol.Asset.new(0, debt_id)
+                    }
+                }
+            }
+            if mut_settle_pays.amount == settle.balance.amount && mut_call_receives.amount != settle.balance.amount {
+                cull_settle_order = true
+            }
+            mut_settle_pays = mut_call_receives.clone()
+        }
+    }
+    if mut_call_pays.amount < mut_settle_receives.amount {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "call pays less than settle receives")
+    }
+    let margin_call_fee = bitshares.protocol.Asset.sub(mut_call_pays.clone(), mut_settle_receives.clone())?
+    let _ = db.fill_call_order(call.id, mut_call_pays.clone(), mut_call_receives.clone(), mut_fill_price, settle_is_taker, margin_call_fee, true)?
+    let _ = db.fill_settle_order(settle.id, mut_settle_pays.clone(), mut_settle_receives.clone(), mut_fill_price, !settle_is_taker, !is_margin_call)?
+    if bad.options.get_black_swan_response_method() == bitshares.protocol.BSRM_NO_SETTLEMENT {
+        db.update_bitasset_current_feed(bad_id, true)
+    }
+    if cull_settle_order { db.cancel_settle_order(settle.id)? }
+    mut_call_receives
+}
+
+fn check_for_blackswan_impl(
+    mut db: Database,
+    debt_asset_id: bitshares.protocol.ObjectId,
+    enable_black_swan: bool
+) -> bool fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let mia = match db.assets.lookup(debt_asset_id) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    if !mia.is_market_issued() { return false }
+    let bad_id = match mia.bitasset_data_id {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let mut_bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+    if mut_bad.is_globally_settled() { return true }
+    let settle_price = mut_bad.current_feed.feed.settlement_price
+    if bitshares.protocol.Price.is_null(settle_price) { return false }
+    let debt_id = mut_bad.asset_id
+    let collateral_id = mut_bad.options.short_backing_asset
+    let maint_time = db.dynamic_global_property.next_maintenance_time
+    let before_1270 = maint_time.sec_since_epoch <= HARDFORK_CORE_1270_TIME
+    let after_2481 = maint_time.sec_since_epoch > HARDFORK_CORE_2481_TIME
+    if after_2481 {
+        let settlements = collect_force_settlements_for_asset(db, debt_id)
+        if settlements.len() > 0 { return false }
+    }
+    let mut_call = match find_least_collateralized_short_for(db, mut_bad.clone(), false) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let limit_opt = find_best_limit_order(db, debt_id, collateral_id, bitshares.protocol.Price {}, false)
+    let call_pays_price = bitshares.protocol.Price {}
+    let mut_call_pays_price = call_pays_price
+    if limit_opt is .Some(_) {
+        let lim = limit_opt ?? LimitOrderObject {}
+        mut_call_pays_price = lim.sell_price
+        if after_2481 {
+            let ratio = mut_bad.get_margin_call_pays_ratio()
+            mut_call_pays_price = bitshares.protocol.Price.mul_ratio(mut_call_pays_price, ratio.numerator, ratio.denominator)?
+        }
+    }
+    let bsrm = mut_bad.options.get_black_swan_response_method()
+    let settled_some = false
+    let loop_count: u64 = 0
+    while loop_count < 10000 {
+        loop_count += 1
+        let cur_bad = db.asset_bitasset.lookup(bad_id) ?? mut_bad
+        mut_bad = cur_bad.clone()
+        let settle_price_now = mut_bad.current_feed.feed.settlement_price
+        let highest = settle_price_now
+        let mut_highest = highest
+        if bsrm == bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND {
+            mut_highest = bitshares.protocol.PriceFeed.max_short_squeeze_price(mut_bad.median_feed.feed)?
+        } else if !before_1270 {
+            mut_highest = bitshares.protocol.PriceFeed.max_short_squeeze_price(mut_bad.current_feed.feed)?
+        } else if maint_time.sec_since_epoch > HARDFORK_CORE_338_TIME {
+            mut_highest = bitshares.protocol.PriceFeed.max_short_squeeze_price_before_hf_1270(mut_bad.current_feed.feed)?
+        }
+        if limit_opt is .Some(_) {
+            if bsrm != bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND {
+                if bitshares.protocol.Price.gt_price(mut_call_pays_price, mut_highest) {
+                    mut_highest = mut_call_pays_price
+                }
+            } else {
+                let mssp = bitshares.protocol.PriceFeed.max_short_squeeze_price(mut_bad.current_feed.feed)?
+                if bitshares.protocol.Price.ge_price(mut_call_pays_price, mssp) {
+                    mut_highest = mut_call_pays_price
+                }
+            }
+        }
+        let least_collateral = mut_call.collateralization()
+        let least_collateral_inv = bitshares.protocol.Price.invert(least_collateral)
+        let is_blackswan = if after_2481 {
+            bitshares.protocol.Price.gt_price(least_collateral_inv, mut_highest)
+        } else {
+            bitshares.protocol.Price.ge_price(least_collateral_inv, mut_highest)
+        }
+        if !is_blackswan { return settled_some }
+        if !enable_black_swan {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Black swan was detected during a margin update which is not allowed to trigger a blackswan")
+        }
+        if bsrm == bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND
+            || bsrm == bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_ORDER {
+            db.individually_settle_impl(bad_id, mut_call.id)?
+            match find_least_collateralized_short_for(db, mut_bad.clone(), true) {
+                .Some(c) => {
+                    mut_call = c
+                    settled_some = true
+                    continue
+                },
+                .None => return true,
+            }
+        } else if after_2481 {
+            let inverted = bitshares.protocol.Price.invert(least_collateral)
+            db.globally_settle_asset_impl(mia.id, inverted, true)?
+        } else if maint_time.sec_since_epoch > HARDFORK_CORE_338_TIME
+            && bitshares.protocol.Price.le_price(bitshares.protocol.Price.invert(least_collateral), settle_price_now) {
+            db.globally_settle_asset_impl(mia.id, settle_price_now, false)?
+        } else {
+            db.globally_settle_asset_impl(mia.id, bitshares.protocol.Price.invert(least_collateral), false)?
+        }
+        return true
+    }
+    settled_some
+}
+
 pub fn Database.check_call_orders(
     mut db: Database,
     debt_asset_id: bitshares.protocol.ObjectId,
@@ -726,21 +1203,272 @@ pub fn Database.check_call_orders(
     mute_exceptions: bool,
     skip_matching_settle_orders: bool
 ) -> bool fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = enable_black_swan
+    let dyn_prop = db.dynamic_global_property.clone()
+    let maint_time = dyn_prop.next_maintenance_time
     let _ = for_new_limit_order
-    let _ = mute_exceptions
-    let _ = skip_matching_settle_orders
-    db.check_call_orders_for_asset(debt_asset_id)?
+    let mia = match db.assets.lookup(debt_asset_id) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    if !mia.is_market_issued() { return false }
+    let bad_id = match mia.bitasset_data_id {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let mut_bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+    if maint_time.sec_since_epoch >= HARDFORK_CORE_460_TIME && mut_bad.is_prediction_market { return false }
+    let bsrm = mut_bad.options.get_black_swan_response_method()
+    if bsrm != bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND
+        && bsrm != bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_ORDER {
+        let black_swan = if enable_black_swan {
+            db.check_for_blackswan(debt_asset_id)?
+        } else {
+            check_for_blackswan_impl(mut db, debt_asset_id, false)?
+        }
+        if black_swan { return false }
+    }
+    mut_bad = db.asset_bitasset.lookup(bad_id) ?? mut_bad
+    if mut_bad.is_prediction_market { return false }
+    if bitshares.protocol.Price.is_null(mut_bad.current_feed.feed.settlement_price) { return false }
+    let collateral_id = mut_bad.options.short_backing_asset
+    let before_1270 = maint_time.sec_since_epoch <= HARDFORK_CORE_1270_TIME
+    let after_2481 = maint_time.sec_since_epoch > HARDFORK_CORE_2481_TIME
+    let head_time = db.head_block_time()
+    let after_2582 = head_time.sec_since_epoch >= HARDFORK_CORE_2582_TIME
+    let mut_min_price = if before_1270 {
+        bitshares.protocol.PriceFeed.max_short_squeeze_price_before_hf_1270(mut_bad.current_feed.feed)?
+    } else {
+        mut_bad.get_margin_call_order_price()
+    }
+    let after_436 = head_time.sec_since_epoch > HARDFORK_436_TIME
+    let before_342 = maint_time.sec_since_epoch <= HARDFORK_CORE_342_TIME
+    let before_606 = maint_time.sec_since_epoch <= HARDFORK_CORE_606_TIME
+    let before_834 = maint_time.sec_since_epoch <= HARDFORK_CORE_834_TIME
+    let margin_called = false
+
+    let loop_count: u64 = 0
+    while loop_count < 5000 {
+        loop_count += 1
+        // Collect current call orders for this asset.
+        let calls = collect_call_orders_for_asset(db, debt_asset_id, before_1270)
+        if calls.len() == 0 {
+            db.check_settled_debt_order(bad_id)?
+            return margin_called
+        }
+        let settled_some = if enable_black_swan {
+            db.check_for_blackswan(debt_asset_id)?
+        } else {
+            check_for_blackswan_impl(mut db, debt_asset_id, false)?
+        }
+        mut_bad = db.asset_bitasset.lookup(bad_id) ?? mut_bad
+        if mut_bad.is_globally_settled() { return margin_called }
+        if settled_some {
+            let calls2 = collect_call_orders_for_asset(db, debt_asset_id, before_1270)
+            if calls2.len() == 0 {
+                db.check_settled_debt_order(bad_id)?
+                return true
+            }
+            margin_called = true
+            if bsrm == bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_FUND {
+                mut_bad = db.asset_bitasset.lookup(bad_id) ?? mut_bad
+                mut_min_price = mut_bad.get_margin_call_order_price()
+            }
+        }
+        let calls_now = collect_call_orders_for_asset(db, debt_asset_id, before_1270)
+        if calls_now.len() == 0 {
+            db.check_settled_debt_order(bad_id)?
+            return margin_called
+        }
+        let call = calls_now[0]
+        mut_bad = db.asset_bitasset.lookup(bad_id) ?? mut_bad
+        let feed_protected = if before_1270 {
+            after_436 && bitshares.protocol.Price.gt_price(mut_bad.current_feed.feed.settlement_price, bitshares.protocol.Price.invert(call.call_price))
+        } else {
+            bitshares.protocol.Price.lt_price(mut_bad.current_maintenance_collateralization, call.collateralization())
+        }
+        if feed_protected {
+            db.check_settled_debt_order(bad_id)?
+            return margin_called
+        }
+        let limit_opt = find_best_limit_order(db, debt_asset_id, collateral_id, mut_min_price, true)
+        if limit_opt is .Some(_) {
+            let limit = limit_opt ?? LimitOrderObject {}
+            let match_price = limit.sell_price
+            if before_606 && bitshares.protocol.Price.gt_price(match_price, bitshares.protocol.Price.invert(call.call_price)) {
+                return margin_called
+            }
+            margin_called = true
+            let pays_ratio = mut_bad.get_margin_call_pays_ratio()
+            let call_pays_price = bitshares.protocol.Price.mul_ratio(match_price, pays_ratio.numerator, pays_ratio.denominator)?
+            let usd_to_buy_amt = call.debt
+            if !after_2481 {
+                let checkout = bitshares.protocol.Price.mul_asset(call_pays_price, bitshares.protocol.Asset.new(call.debt, debt_asset_id))?
+                if checkout.amount > call.collateral {
+                    if !enable_black_swan {
+                        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Black swan was detected during a margin update which is not allowed to trigger a blackswan")
+                    }
+                    db.globally_settle_asset_impl(mia.id, mut_bad.current_feed.feed.settlement_price, false)?
+                    return true
+                }
+            }
+            let usd_to_buy_amt2 = if !before_1270 {
+                let settle_price = if after_2582 { mut_bad.median_feed.feed.settlement_price } else { mut_bad.current_feed.feed.settlement_price }
+                call.get_max_debt_to_cover(
+                    call_pays_price, settle_price,
+                    mut_bad.current_feed.feed.maintenance_collateral_ratio,
+                    .Some(mut_bad.current_maintenance_collateralization)
+                )
+            } else if !before_834 {
+                call.get_max_debt_to_cover(
+                    call_pays_price, mut_bad.current_feed.feed.settlement_price,
+                    mut_bad.current_feed.feed.maintenance_collateral_ratio, .None
+                )
+            } else {
+                usd_to_buy_amt
+            }
+            let usd_to_buy = bitshares.protocol.Asset.new(usd_to_buy_amt2, debt_asset_id)
+            let usd_for_sale = limit.amount_for_sale()
+            let call_pays = bitshares.protocol.Asset.new(0, collateral_id)
+            let call_receives = bitshares.protocol.Asset.new(0, debt_asset_id)
+            let limit_pays = bitshares.protocol.Asset.new(0, debt_asset_id)
+            let limit_receives = bitshares.protocol.Asset.new(0, collateral_id)
+            let under = false
+            if usd_to_buy.amount > usd_for_sale.amount {
+                limit_receives = bitshares.protocol.Price.mul_asset(match_price, usd_for_sale)?
+                if before_342 {
+                    call_receives = usd_for_sale.clone()
+                } else {
+                    call_receives = bitshares.protocol.Asset.mul_price_round_up(limit_receives, match_price)?
+                }
+                if !after_2481 {
+                    call_pays = bitshares.protocol.Price.mul_asset(call_pays_price, usd_for_sale)?
+                } else {
+                    call_pays = bitshares.protocol.Price.mul_asset(call_pays_price, call_receives)?
+                    if call_pays.amount >= call.collateral {
+                        under = true
+                    } else {
+                        let new_collateral = call.collateral - call_pays.amount
+                        let new_debt = call.debt - call_receives.amount
+                        if new_debt <= 0 {
+                            under = true
+                        } else {
+                            let new_coll = bitshares.protocol.Price.from_assets(
+                                bitshares.protocol.Asset.new(new_collateral, collateral_id),
+                                bitshares.protocol.Asset.new(new_debt, debt_asset_id)
+                            )?
+                            if bitshares.protocol.Price.lt_price(new_coll, call.collateralization()) { under = true }
+                        }
+                    }
+                }
+            } else {
+                call_receives = usd_to_buy
+                if before_342 {
+                    limit_receives = bitshares.protocol.Price.mul_asset(match_price, usd_to_buy)?
+                    call_pays = limit_receives.clone()
+                } else {
+                    call_pays = bitshares.protocol.Asset.mul_price_round_up(usd_to_buy, call_pays_price)?
+                    if call_pays.amount > call.collateral {
+                        if after_2481 {
+                            under = true
+                        } else if mute_exceptions {
+                            call_pays.amount = call.collateral
+                        }
+                    }
+                    limit_receives = bitshares.protocol.Asset.mul_price_round_up(usd_to_buy, match_price)?
+                    if limit_receives.amount > call.collateral { limit_receives.amount = call.collateral }
+                }
+            }
+            if !under {
+                limit_pays = call_receives.clone()
+                if call_pays.amount < limit_receives.amount {
+                    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "call pays less than limit receives")
+                }
+                let margin_call_fee = bitshares.protocol.Asset.sub(call_pays.clone(), limit_receives.clone())?
+                let _ = db.fill_call_order(call.id, call_pays.clone(), call_receives.clone(), match_price, for_new_limit_order, margin_call_fee, true)?
+                if bsrm == bitshares.protocol.BSRM_NO_SETTLEMENT && mut_bad.is_current_feed_price_capped() {
+                    db.update_bitasset_current_feed(bad_id, true)
+                    mut_bad = db.asset_bitasset.lookup(bad_id) ?? mut_bad
+                    mut_min_price = mut_bad.get_margin_call_order_price()
+                }
+                let _ = limit_fill_order(mut db, limit.id, limit_pays.clone(), limit_receives.clone(), !for_new_limit_order, match_price)?
+                continue
+            }
+        }
+        // No limit order matched. Try force settlements.
+        if skip_matching_settle_orders || !after_2481 { return margin_called }
+        let settlements = collect_force_settlements_for_asset(db, debt_asset_id)
+        if settlements.len() == 0 { return margin_called }
+        if db.match_force_settlements(debt_asset_id)? {
+            margin_called = true
+            if bsrm == bitshares.protocol.BSRM_NO_SETTLEMENT {
+                mut_bad = db.asset_bitasset.lookup(bad_id) ?? mut_bad
+                if mut_bad.is_current_feed_price_capped() {
+                    mut_min_price = mut_bad.get_margin_call_order_price()
+                }
+            }
+            continue
+        }
+        // match_force_settlements changed state or feed protected; loop will exit.
+        let calls_after = collect_call_orders_for_asset(db, debt_asset_id, before_1270)
+        if calls_after.len() == 0 {
+            db.check_settled_debt_order(bad_id)?
+            return margin_called
+        }
+    }
+    margin_called
 }
 
 pub fn Database.check_for_blackswan(mut db: Database, debt_asset_id: bitshares.protocol.ObjectId) -> bool fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = db.check_call_orders_for_asset(debt_asset_id)?
-    false
+    check_for_blackswan_impl(mut db, debt_asset_id, true)?
 }
 
 pub fn Database.match_force_settlements(mut db: Database, asset_id: bitshares.protocol.ObjectId) -> bool fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = asset_id
-    db.process_force_settlements()?
+    let maint_time = db.dynamic_global_property.next_maintenance_time
+    if maint_time.sec_since_epoch <= HARDFORK_CORE_2481_TIME {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Internal error: hard fork core-2481 not passed")
+    }
+    let asset_obj = match db.assets.lookup(asset_id) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let bad_id = match asset_obj.bitasset_data_id {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+    if bad.is_prediction_market
+        || bad.is_globally_settled()
+        || bitshares.protocol.Price.is_null(bad.current_feed.feed.settlement_price) {
+        return false
+    }
+    let head_time = db.head_block_time()
+    let after_2582 = head_time.sec_since_epoch >= HARDFORK_CORE_2582_TIME
+    let call_match_price = bad.get_margin_call_order_price()
+    let call_pays_price = bitshares.protocol.PriceFeed.max_short_squeeze_price(bad.current_feed.feed)?
+    let loop_count: u64 = 0
+    while loop_count < 1000 {
+        loop_count += 1
+        let settle_list = collect_force_settlements_for_asset(db, asset_id)
+        let calls = collect_call_orders_for_asset(db, asset_id, false)
+        if settle_list.len() == 0 || calls.len() == 0 { return false }
+        let settle_order = settle_list[0]
+        let call_order = calls[0]
+        let cur_bad = db.asset_bitasset.lookup(bad_id) ?? bad
+        if bitshares.protocol.Price.lt_price(cur_bad.current_maintenance_collateralization, call_order.collateralization()) {
+            return false
+        }
+        let settle_price = if after_2582 { cur_bad.median_feed.feed.settlement_price } else { cur_bad.current_feed.feed.settlement_price }
+        let max_cover = call_order.get_max_debt_to_cover(
+            call_pays_price, settle_price,
+            cur_bad.current_feed.feed.maintenance_collateral_ratio,
+            .Some(cur_bad.current_maintenance_collateralization)
+        )
+        let result = match_settle_call_impl(
+            mut db, settle_order.id, call_order.id, call_pays_price, bad_id,
+            bitshares.protocol.Asset.new(max_cover, asset_id), call_match_price, true, false
+        )?
+        if result.amount > 0 { return true }
+    }
     false
 }
 
@@ -750,10 +1478,62 @@ pub fn Database.apply_force_settlement(
     bitasset_id: bitshares.protocol.ObjectId,
     asset_id: bitshares.protocol.ObjectId
 ) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = new_settlement_id
-    let _ = bitasset_id
-    let _ = asset_id
-    db.process_force_settlements()?
+    let maint_time = db.dynamic_global_property.next_maintenance_time
+    if maint_time.sec_since_epoch <= HARDFORK_CORE_2481_TIME {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Internal error: hard fork core-2481 not passed")
+    }
+    let settle = match db.force_settlements.lookup(new_settlement_id) {
+        .Some(s) => s,
+        .None => return (),
+    }
+    let bad = match db.asset_bitasset.lookup(bitasset_id) {
+        .Some(b) => b,
+        .None => return (),
+    }
+    if settle.balance.asset_id != bad.asset_id
+        || bad.is_prediction_market
+        || bad.is_globally_settled()
+        || bitshares.protocol.Price.is_null(bad.current_feed.feed.settlement_price) {
+        return ()
+    }
+    let head_time = db.head_block_time()
+    let after_2582 = head_time.sec_since_epoch >= HARDFORK_CORE_2582_TIME
+    let call_match_price = bad.get_margin_call_order_price()
+    let call_pays_price = bitshares.protocol.PriceFeed.max_short_squeeze_price(bad.current_feed.feed)?
+    let bsrm = bad.options.get_black_swan_response_method()
+    let update_call_price = bsrm == bitshares.protocol.BSRM_NO_SETTLEMENT && bad.is_current_feed_price_capped()
+    let finished = false
+    let loop_count: u64 = 0
+    while !finished && loop_count < 1000 {
+        loop_count += 1
+        let calls = collect_call_orders_for_asset(db, asset_id, false)
+        if calls.len() == 0 { break }
+        let call_order = calls[0]
+        let cur_bad = db.asset_bitasset.lookup(bitasset_id) ?? bad
+        if bitshares.protocol.Price.gt_price(call_order.collateralization(), cur_bad.current_maintenance_collateralization) {
+            break
+        }
+        let settle_price = if after_2582 { cur_bad.median_feed.feed.settlement_price } else { cur_bad.current_feed.feed.settlement_price }
+        let max_cover = call_order.get_max_debt_to_cover(
+            call_pays_price, settle_price,
+            cur_bad.current_feed.feed.maintenance_collateral_ratio,
+            .Some(cur_bad.current_maintenance_collateralization)
+        )
+        let _ = match_settle_call_impl(
+            mut db, new_settlement_id, call_order.id, call_pays_price, bitasset_id,
+            bitshares.protocol.Asset.new(max_cover, settle.balance.asset_id), call_match_price, true, true
+        )?
+        finished = db.force_settlements.lookup(new_settlement_id) is .None
+        if update_call_price {
+            let _ = db.check_call_orders(asset_id, true, false, false, true)?
+            if !finished {
+                let cur_bad2 = db.asset_bitasset.lookup(bitasset_id) ?? cur_bad
+                call_match_price = cur_bad2.get_margin_call_order_price()
+                call_pays_price = bitshares.protocol.PriceFeed.max_short_squeeze_price(cur_bad2.current_feed.feed)?
+                update_call_price = bsrm == bitshares.protocol.BSRM_NO_SETTLEMENT && cur_bad2.is_current_feed_price_capped()
+            }
+        }
+    }
 }
 
 pub fn Database.apply_order(mut db: Database, order_id: bitshares.protocol.ObjectId) -> bool fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
@@ -768,32 +1548,107 @@ pub fn Database.cleanup_and_remove_limit_order(mut db: Database, order_id: bitsh
     db.cancel_limit_order_refund(order_id)?
 }
 
-pub fn Database.process_limit_order_on_fill(mut db: Database, order_id: bitshares.protocol.ObjectId, order_receives: bitshares.protocol.Asset) -> Option<bitshares.protocol.ObjectId> {
-    let _ = db
-    let _ = order_id
-    let _ = order_receives
-    .None
+fn process_limit_order_on_fill_impl(
+    mut db: Database,
+    order_id: bitshares.protocol.ObjectId,
+    order_receives: bitshares.protocol.Asset
+) -> Option<bitshares.protocol.ObjectId> fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let order = match db.limit_orders.lookup(order_id) {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    let action = match order.get_take_profit_action() {
+        .Some(a) => a,
+        .None => return .None,
+    }
+    let amount128 = bitshares.protocol.mul_u128(order_receives.amount.to_u64(), action.size_percent.to_u64())
+    let rounded = bitshares.protocol.U128.add(amount128, bitshares.protocol.U128.from_u64(bitshares.protocol.GRAPHENE_100_PERCENT - 1))
+    let (divided, _rem) = bitshares.protocol.divmod_u128(rounded, bitshares.protocol.GRAPHENE_100_PERCENT)
+    let amount = match bitshares.protocol.U128.to_u64_checked(divided) { .Some(v) => v, .None => return .None }
+    if amount == 0 { return .None }
+    let for_sale = bitshares.protocol.Asset.new(amount.to_i64(), order_receives.asset_id)
+    let head_time = db.dynamic_global_property.time.sec_since_epoch
+    let max_sec = 0xffffffffu32
+    let expiration = if action.expiration_seconds < max_sec - head_time {
+        bitshares.protocol.TimePointSec { sec_since_epoch: head_time + action.expiration_seconds }
+    } else {
+        bitshares.protocol.TimePointSec.maximum()
+    }
+    let fee_schedule = db.global_property.parameters.current_fees
+    match order.take_profit_order_id {
+        .Some(tp_id) => {
+            let op = bitshares.protocol.LimitOrderUpdateOperation {}
+            op.seller = order.seller
+            op.order = tp_id
+            op.delta_amount_to_sell = .Some(for_sale.clone())
+            op.new_expiration = .Some(expiration)
+            let op_enum = bitshares.protocol.Operation.LimitOrderUpdate(op.clone())
+            if action.fee_asset_id == bitshares.protocol.asset_id(0) {
+                op.fee = fee_schedule.calculate_fee(op_enum)?
+            } else {
+                let fee_asset = match db.assets.lookup(action.fee_asset_id) {
+                    .Some(a) => a,
+                    .None => return .None,
+                }
+                op.fee = fee_schedule.calculate_fee_asset_for_operation(op_enum, fee_asset.options.core_exchange_rate)?
+            }
+            if tp_id.number > order_id.number {
+                match db.limit_orders.lookup(tp_id) {
+                    .Some(tp_order) => {
+                        let mut_sale = for_sale.clone()
+                        mut_sale.amount += tp_order.for_sale
+                        let sell_price = bitshares.protocol.Price.mul_ratio(
+                            bitshares.protocol.Price.invert(order.sell_price),
+                            bitshares.protocol.GRAPHENE_100_PERCENT.to_i64(),
+                            bitshares.protocol.GRAPHENE_100_PERCENT.to_i64() + action.spread_percent.to_i64()
+                        )?
+                        let min_recv = bitshares.protocol.Asset.multiply_and_round_up(mut_sale.clone(), sell_price)?
+                        op.new_price = .Some(bitshares.protocol.Price.from_assets(mut_sale, min_recv)?)
+                    },
+                    .None => (),
+                }
+            }
+            let applied = try { let _ = apply_limit_order_update(mut db, op)?; true } catch { _ => false }
+            let _ = applied
+            .None
+        },
+        .None => {
+            let op = bitshares.protocol.LimitOrderCreateOperation {}
+            op.seller = order.seller
+            op.amount_to_sell = for_sale.clone()
+            op.expiration = expiration
+            if action.repeat {
+                let actions: Vec<bitshares.protocol.LimitOrderAutoAction> = []
+                for a in order.on_fill { actions.push(a.clone()) }
+                op.on_fill = .Some(actions)
+            }
+            let op_enum = bitshares.protocol.Operation.LimitOrderCreate(op.clone())
+            if action.fee_asset_id == bitshares.protocol.asset_id(0) {
+                op.fee = fee_schedule.calculate_fee(op_enum)?
+            } else {
+                let fee_asset = match db.assets.lookup(action.fee_asset_id) {
+                    .Some(a) => a,
+                    .None => return .None,
+                }
+                op.fee = fee_schedule.calculate_fee_asset_for_operation(op_enum, fee_asset.options.core_exchange_rate)?
+            }
+            let sell_price = bitshares.protocol.Price.mul_ratio(
+                bitshares.protocol.Price.invert(order.sell_price),
+                bitshares.protocol.GRAPHENE_100_PERCENT.to_i64(),
+                bitshares.protocol.GRAPHENE_100_PERCENT.to_i64() + action.spread_percent.to_i64()
+            )?
+            op.min_to_receive = bitshares.protocol.Asset.multiply_and_round_up(for_sale, sell_price)?
+            match try { apply_limit_order_create(mut db, op)? } catch { _ => bitshares.protocol.OperationResult.VoidResult } {
+                .ObjectId(id) => .Some(id),
+                _ => .None,
+            }
+        },
+    }
 }
 
-pub fn Database.globally_settle_asset_impl(
-    mut db: Database,
-    asset_id: bitshares.protocol.ObjectId,
-    settle_price: bitshares.protocol.Price,
-    check_margin_calls: bool
-) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = check_margin_calls
-    let asset_obj = match db.assets.lookup(asset_id) {
-        .Some(a) => a,
-        .None => return (),
-    }
-    let bad = match asset_obj.bitasset_data_id {
-        .Some(id) => match db.asset_bitasset.lookup(id) {
-            .Some(b) => b,
-            .None => return (),
-        },
-        .None => return (),
-    }
-    db.globally_settle_asset(asset_obj, bad, settle_price)?
+pub fn Database.process_limit_order_on_fill(mut db: Database, order_id: bitshares.protocol.ObjectId, order_receives: bitshares.protocol.Asset) -> Option<bitshares.protocol.ObjectId> {
+    let result = try { process_limit_order_on_fill_impl(mut db, order_id, order_receives)? } catch { _ => .None }
+    result
 }
 
 pub fn Database.individually_settle(mut db: Database, bitasset_id: bitshares.protocol.ObjectId, call_order_id: bitshares.protocol.ObjectId) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
@@ -820,7 +1675,19 @@ pub fn Database.pay_order(
     receives: bitshares.protocol.Asset,
     pays: bitshares.protocol.Asset
 ) -> () fails { ChainError, std.Overflow } {
-    let _ = pays
+    if pays.asset_id == bitshares.protocol.asset_id(0) {
+        match db.accounts.lookup(receiver) {
+            .Some(acct) => match db.account_stats.lookup(acct.statistics) {
+                .Some(stat) => {
+                    let s = stat.clone()
+                    s.total_core_in_orders -= pays.amount
+                    db.account_stats.insert(s.id, s)
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
     if receives.amount > 0 { db.adjust_balance(receiver, receives.clone())? }
 }
 
@@ -848,10 +1715,12 @@ pub fn Database.fill_call_order(
     updated.collateral -= pays.amount
     updated.debt -= receives.amount
     let collateral_freed: i64 = 0
+    let filled = false
     if updated.debt <= 0 {
         collateral_freed = updated.collateral
         updated.debt = 0
         updated.collateral = 0
+        filled = true
     } else {
         let maint_time = db.dynamic_global_property.next_maintenance_time
         if maint_time.sec_since_epoch <= HARDFORK_CORE_1270_TIME && maint_time.sec_since_epoch > HARDFORK_CORE_343_TIME {
@@ -864,7 +1733,7 @@ pub fn Database.fill_call_order(
         mia_ddo.current_supply -= receives.amount
         db.asset_dynamic.insert(mia_ddo.id, mia_ddo)
     }
-    if collateral_freed > 0 {
+    if filled && collateral_freed > 0 {
         db.adjust_balance(borrower, bitshares.protocol.Asset.new(collateral_freed, collateral_id))?
     }
     if collateral_id == bitshares.protocol.asset_id(0) {
@@ -883,7 +1752,7 @@ pub fn Database.fill_call_order(
     fill.fill_price = fill_price
     fill.is_maker = is_maker
     db.record_virtual_operation(.FillOrder(fill), bitshares.protocol.OperationResult.VoidResult)
-    if collateral_freed > 0 {
+    if filled {
         let _ = db.call_orders.remove(call_id)
         true
     } else {
@@ -971,8 +1840,53 @@ pub fn Database.fill_settle_order(
 }
 
 pub fn Database.check_settled_debt_order(mut db: Database, bitasset_id: bitshares.protocol.ObjectId) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    match db.asset_bitasset.lookup(bitasset_id) {
-        .Some(b) => { let _ = db.check_call_orders_for_asset(b.asset_id)? },
-        .None => (),
+    let head_time = db.head_block_time()
+    if head_time.sec_since_epoch < HARDFORK_CORE_2591_TIME { return }
+    let bad = match db.asset_bitasset.lookup(bitasset_id) {
+        .Some(b) => b,
+        .None => return,
+    }
+    if bad.options.get_black_swan_response_method() != bitshares.protocol.BSRM_INDIVIDUAL_SETTLEMENT_TO_ORDER {
+        return
+    }
+    let mut_limit = match db.find_settled_debt_order(bad.asset_id) {
+        .Some(o) => o,
+        .None => return,
+    }
+    let attempted: Vec<bitshares.protocol.ObjectId> = []
+    let finished = false
+    let loop_count: u64 = 0
+    while !finished && loop_count < 1000 {
+        loop_count += 1
+        let cur_limit = match db.limit_orders.lookup(mut_limit.id) {
+            .Some(o) => o,
+            .None => return,
+        }
+        let cur_min = bitshares.protocol.Price.invert(cur_limit.sell_price)
+        let candidates: Vec<LimitOrderObject> = []
+        let ids = db.limit_orders.keys()
+        for id in ids {
+            if id == cur_limit.id { continue }
+            let o = db.limit_orders.lookup(id) ?? LimitOrderObject {}
+            if o.is_settled_debt || o.for_sale <= 0 { continue }
+            if o.sell_price.base.asset_id != bad.asset_id || o.sell_price.quote.asset_id != bad.options.short_backing_asset { continue }
+            if bitshares.protocol.Price.lt_price(o.sell_price, cur_min) { continue }
+            if attempted.contains(id) { continue }
+            candidates.push(o)
+        }
+        if candidates.len() == 0 { break }
+        candidates.sort_by { a, b => if limit_order_better_price(a, b) { .Less } else if limit_order_better_price(b, a) { .Greater } else { .Equal } }
+        let maker = candidates[0]
+        attempted.push(maker.id)
+        let old_price = cur_limit.sell_price
+        let result = db.match_settled_debt_limit(cur_limit.id, maker.id, maker.sell_price)?
+        finished = !(result is .OnlyMakerFilled)
+        if !finished {
+            let new_limit = db.limit_orders.lookup(cur_limit.id) ?? cur_limit
+            if !bitshares.protocol.Price.eq_price(old_price, new_limit.sell_price) {
+                // Reflect updated limit order price in subsequent iterations.
+                mut_limit = new_limit
+            }
+        }
     }
 }

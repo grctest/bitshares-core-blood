@@ -44,12 +44,16 @@ pub fn Database.deposit_lazy_vesting(
     vbo.owner = req_owner
     vbo.balance = bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0))
     vbo.balance_type = balance_type
-    let earned: i64 = if require_vesting { 0 } else { amount * req_vesting_seconds.to_i64() }
+    let earned_u = if require_vesting {
+        bitshares.protocol.U128.from_u64(0)
+    } else {
+        bitshares.protocol.mul_u128(amount.to_u64(), req_vesting_seconds.to_u64())
+    }
     vbo.policy = .Cdd(CddVestingPolicy {
         vesting_seconds: req_vesting_seconds,
-        coin_seconds_earned_hi: 0,
-        coin_seconds_earned_lo: earned.to_u64(),
-        start_claim: now,
+        coin_seconds_earned_hi: earned_u.hi,
+        coin_seconds_earned_lo: earned_u.lo,
+        start_claim: bitshares.protocol.TimePointSec {},
         coin_seconds_earned_last_update: now,
     })
     let new_id = vbo.id

@@ -2,13 +2,32 @@
 namespace bitshares.chain
 
 pub fn FbaAccumulatorObject.is_configured(fba: FbaAccumulatorObject, db: Database) -> bool {
-    match fba.designated_asset {
-        .Some(asset_id) => match db.assets.lookup(asset_id) {
-            .Some(_) => true,
-            .None => false,
-        },
-        .None => fba.id.number != 0,
+    let designated = match fba.designated_asset {
+        .Some(a) => a,
+        .None => return false,
     }
+    let asset = match db.assets.lookup(designated) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    if asset.is_market_issued() { return false }
+    let allowed_flags = bitshares.protocol.ASSET_FLAG_CHARGE_MARKET_FEE
+    if (asset.options.issuer_permissions & ~allowed_flags) != 0 { return false }
+    if (asset.options.flags & ~allowed_flags) != 0 { return false }
+    let buyback = match asset.buyback_account { .Some(a) => a, .None => return false }
+    let issuer = match db.accounts.lookup(asset.issuer) { .Some(a) => a, .None => return false }
+    let owner_asset = match issuer.owner_special_authority {
+        .TopHolders(t) => t.asset,
+        _ => return false,
+    }
+    let active_asset = match issuer.active_special_authority {
+        .TopHolders(t) => t.asset,
+        _ => return false,
+    }
+    if owner_asset != designated || active_asset != designated { return false }
+    if issuer.top_n_control_flags != (TOP_N_CONTROL_OWNER | TOP_N_CONTROL_ACTIVE) { return false }
+    let _ = buyback
+    true
 }
 
 pub fn Database.pay_fba_fee(mut db: Database, fba_id: bitshares.protocol.ObjectId, fee: i64) {

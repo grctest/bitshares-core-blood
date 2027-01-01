@@ -30,6 +30,13 @@ pub fn LimitOrderObject.amount_to_receive(o: LimitOrderObject) -> bitshares.prot
     bitshares.protocol.Price.mul_asset(o.sell_price, o.amount_for_sale()) ?? bitshares.protocol.Asset {}
 }
 
+pub fn LimitOrderObject.get_take_profit_action(o: LimitOrderObject) -> Option<bitshares.protocol.CreateTakeProfitOrderAction> {
+    if o.on_fill.len() == 0 { return .None }
+    match o.on_fill[0] {
+        .CreateTakeProfit(a) => .Some(a),
+    }
+}
+
 pub fn LimitOrderObject.sell_asset_id(o: LimitOrderObject) -> bitshares.protocol.ObjectId {
     o.sell_price.base.asset_id
 }

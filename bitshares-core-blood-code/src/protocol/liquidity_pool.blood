@@ -13,7 +13,8 @@ pub struct LiquidityPoolCreateOperation {
 pub fn LiquidityPoolCreateOperation.fee_payer(op: LiquidityPoolCreateOperation) -> ObjectId { op.account }
 pub fn LiquidityPoolCreateOperation.validate(op: LiquidityPoolCreateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
-    if op.asset_a == op.asset_b { fail AssertionFailed.new(ERR_VALIDATION, "pool assets must differ") }
+    if op.asset_a.number >= op.asset_b.number { fail AssertionFailed.new(ERR_VALIDATION, "asset_a id must be smaller than asset_b id") }
+    if op.asset_a == op.share_asset || op.asset_b == op.share_asset { fail AssertionFailed.new(ERR_VALIDATION, "share asset must differ from pool assets") }
     if op.taker_fee_percent > GRAPHENE_100_PERCENT.to_u16() || op.withdrawal_fee_percent > GRAPHENE_100_PERCENT.to_u16() {
         fail AssertionFailed.new(ERR_VALIDATION, "fee percent too high")
     }

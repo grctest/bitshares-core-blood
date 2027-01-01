@@ -89,4 +89,13 @@ pub fn EsObjectsPlugin.enqueue_object(mut p: EsObjectsPlugin, id: bitshares.prot
 
 pub fn EsObjectsPlugin.plugin_set_program_options(p: EsObjectsPlugin) -> Map<str, str> { let _ = p; let m: Map<str, str> = Map.new(); m.insert("elasticsearch-objects", "".clone()); m.insert("elasticsearch-url", "".clone()); m }
 pub fn EsObjectsPlugin.cleanup(p: EsObjectsPlugin) -> () { let _ = p }
-pub fn EsObjectsPlugin.on_applied_block(p: EsObjectsPlugin, db: bitshares.chain.Database) { let _ = p; let _ = db }
+pub fn EsObjectsPlugin.on_applied_block(mut p: EsObjectsPlugin, db: bitshares.chain.Database) {
+    for id in db.changed_objects {
+        if p.start_es_after_block == 0 || db.current_block_num > p.start_es_after_block {
+            p.enqueue_object(id)
+        }
+    }
+    for id in db.removed_objects {
+        p.enqueue_object(id)
+    }
+}

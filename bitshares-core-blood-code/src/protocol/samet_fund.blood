@@ -12,7 +12,6 @@ pub fn SametFundCreateOperation.fee_payer(op: SametFundCreateOperation) -> Objec
 pub fn SametFundCreateOperation.validate(op: SametFundCreateOperation) -> () fails { AssertionFailed } {
     if op.fee.amount < 0 { fail AssertionFailed.new(ERR_FEE, "fee must be nonnegative") }
     if op.balance <= 0 { fail AssertionFailed.new(ERR_VALIDATION, "balance must be positive") }
-    if op.fee_rate > GRAPHENE_FEE_RATE_DENOM { fail AssertionFailed.new(ERR_VALIDATION, "fee rate too high") }
 }
 
 pub struct SametFundDeleteOperation {

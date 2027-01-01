@@ -46,7 +46,32 @@ pub fn EsClient.new(base_url: str, auth: str) -> EsClient {
 
 pub fn EsClient.check_status(c: EsClient) -> bool { c.connected && c.base_url.len() > 0 }
 
-pub fn EsClient.get_version(c: EsClient) -> str { c.version.clone() }
+pub fn EsClient.get_version(c: EsClient) -> str {
+    let resp = c.responses.lookup_str("/") ?? c.responses.lookup_str("") ?? ""
+    let marker = "\"number\":\""
+    let b = std.bytes.of_str(resp)
+    let m = std.bytes.of_str(marker)
+    let i: u64 = 0
+    while i + m.len() <= b.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < m.len() {
+            if b[i + j] != m[j] { ok = false; break }
+            j += 1
+        }
+        if ok {
+            let start = i + m.len()
+            let end = start
+            while end < b.len() && b[end] != '"' { end += 1 }
+            let out: Vec<u8> = []
+            let k = start
+            while k < end { out.push(b[k]); k += 1 }
+            return std.text.from_utf8(out) ?? c.version.clone()
+        }
+        i += 1
+    }
+    c.version.clone()
+}
 
 pub fn EsClient.check_version_7_or_above(c: EsClient) -> bool {
     let v = c.get_version()

@@ -175,7 +175,8 @@ pub fn DatabaseApi.get_objects_by_ids(api: DatabaseApi, ids: Vec<bitshares.proto
 }
 
 pub fn DatabaseApi.lookup_asset_symbols(api: DatabaseApi, symbols: Vec<str>) -> Vec<Option<ExtendedAssetObject>> {
-    api.get_assets(symbols)
+    let owned = api.clone()
+    owned.get_assets(symbols)
 }
 
 pub fn DatabaseApi.get_key_references(api: DatabaseApi, keys: Vec<bitshares.protocol.PublicKey>) -> Vec<Vec<bitshares.protocol.ObjectId>> {

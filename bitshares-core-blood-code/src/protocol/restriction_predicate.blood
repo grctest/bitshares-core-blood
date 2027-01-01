@@ -1,4 +1,5 @@
-// Ported from graphene/protocol/restriction_predicate.hpp and restriction_predicate.cpp
+// Ported from graphene/protocol/restriction_predicate.hpp, restriction_predicate.cpp
+// and custom_authorities/restriction_predicate.hxx.
 namespace bitshares.protocol
 
 @derive(Eq)
@@ -10,68 +11,1634 @@ pub struct PredicateResult {
 pub fn PredicateResult.ok() -> PredicateResult { PredicateResult { success: true, message: "" } }
 pub fn PredicateResult.fail(msg: str) -> PredicateResult { PredicateResult { success: false, message: msg.clone() } }
 
-pub fn evaluate_restriction(op: Operation, r: Restriction) -> PredicateResult {
-    // A restriction of function type eq/ne/lt/le/gt/ge compares one operation
-    // member to a constant; in/not_in/has_all/has_none compare sets; attr and
-    // logical_or/variant_assert recursively combine restrictions.
-    match r.restriction_type {
-        FUNC_EQ | FUNC_NE | FUNC_LT | FUNC_LE | FUNC_GT | FUNC_GE => {
-            let value: i64 = match r.argument {
-                .IntArg(v) => v,
-                .BoolArg(b) => if b { 1 } else { 0 },
-                .IdArg(id) => id.number.to_i64(),
-                _ => 0,
-            }
-            let field_value: i64 = match op {
-                .Transfer(o) => if r.member_index == 0 { o.from.number.to_i64() } else if r.member_index == 1 { o.to.number.to_i64() } else { o.amount.amount },
-                .LimitOrderCreate(o) => if r.member_index == 0 { o.seller.number.to_i64() } else { o.amount_to_sell.amount },
-                .AccountCreate(o) => o.registrar.number.to_i64(),
-                _ => 0,
-            }
-            let ok = match r.restriction_type {
-                FUNC_EQ => field_value == value,
-                FUNC_NE => field_value != value,
-                FUNC_LT => field_value < value,
-                FUNC_LE => field_value <= value,
-                FUNC_GT => field_value > value,
-                FUNC_GE => field_value >= value,
-                _ => false,
-            }
-            PredicateResult { success: ok, message: if ok { "" } else { "restriction comparison failed" } }
-        },
-        FUNC_IN | FUNC_NOT_IN => {
-            let field_id: u64 = match op {
-                .Transfer(o) => o.to.number,
-                .LimitOrderCreate(o) => o.seller.number,
-                .AccountCreate(o) => o.registrar.number,
-                _ => 0,
-            }
-            let mut_contains = false
-            match r.argument {
-                .AccountIdSet(ids) => {
-                    for id in ids { if id.number == field_id { mut_contains = true } }
-                },
-                .IntSet(vals) => {
-                    for v in vals { if v == field_id.to_i64() { mut_contains = true } }
-                },
-                _ => (),
-            }
-            let ok = if r.restriction_type == FUNC_IN { mut_contains } else { !mut_contains }
-            PredicateResult { success: ok, message: "" }
-        },
-        FUNC_HAS_ALL | FUNC_HAS_NONE => PredicateResult.ok(),
-        FUNC_ATTR => PredicateResult.ok(),
-        FUNC_LOGICAL_OR => PredicateResult.ok(),
-        FUNC_VARIANT_ASSERT => PredicateResult.ok(),
-        _ => PredicateResult.ok(),
+/// Runtime field value used by the custom-authority restriction evaluator.
+pub enum FieldValue {
+    VoidVal
+    NullVal
+    PresentVal
+    BoolVal(bool)
+    IntVal(i64)
+    StrVal(str)
+    TimeVal(u32)
+    KeyVal(PublicKey)
+    ShaVal(Sha256)
+    IdVal(ObjectId)
+    BytesVal(Vec<u8>)
+    AssetVal(Asset)
+    PriceVal(Price)
+    MemoVal(MemoData)
+    AccountOptionsVal(AccountOptions)
+    AssetOptionsVal(AssetOptions)
+    PriceFeedVal(PriceFeed)
+    BitassetOptionsVal(BitassetOptions)
+    AuthorityVal(Authority)
+    AccountUpdateExtVal(bool, bool)
+    AccountCreateExtVal(bool, bool, bool)
+    U16OptionExtVal(Option<u16>)
+    AdditionalAssetOptionsVal(AdditionalAssetOptions)
+    BitassetOptionsExtVal(BitassetOptionsExt)
+    VestingPolicyVal(VestingPolicyInitializer)
+    VestingLinearVal(LinearVestingPolicyInitializer)
+    VestingCddVal(CddVestingPolicyInitializer)
+    ListIds(Vec<ObjectId>)
+    ListInts(Vec<i64>)
+    ListStrs(Vec<str>)
+    ListTimes(Vec<u32>)
+    ListBools(Vec<bool>)
+    ListKeys(Vec<PublicKey>)
+    ListShas(Vec<Sha256>)
+}
+
+fn cmp_str(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < n {
+        if ab[i] < bb[i] { return -1 }
+        if ab[i] > bb[i] { return 1 }
+        i += 1
+    }
+    if ab.len() < bb.len() { return -1 }
+    if ab.len() > bb.len() { return 1 }
+    0
+}
+
+fn arg_id(a: RestrictionArgument) -> Option<ObjectId> {
+    match a {
+        .IdArg(v) => .Some(v),
+        .AccountIdArg(v) => .Some(v),
+        .AssetIdArg(v) => .Some(v),
+        .ForceSettlementIdArg(v) => .Some(v),
+        .CommitteeMemberIdArg(v) => .Some(v),
+        .WitnessIdArg(v) => .Some(v),
+        .LimitOrderIdArg(v) => .Some(v),
+        .CallOrderIdArg(v) => .Some(v),
+        .CustomIdArg(v) => .Some(v),
+        .ProposalIdArg(v) => .Some(v),
+        .WithdrawPermissionIdArg(v) => .Some(v),
+        .VestingBalanceIdArg(v) => .Some(v),
+        .WorkerIdArg(v) => .Some(v),
+        .BalanceIdArg(v) => .Some(v),
+        _ => .None,
     }
 }
 
-pub fn get_restriction_predicate(restrictions: Vec<Restriction>, operation_type: u32, op: Operation) -> PredicateResult {
-    let _ = operation_type
+fn is_set_arg(a: RestrictionArgument) -> bool {
+    match a {
+        .BoolSet(_) | .IntSet(_) | .StrSet(_) | .TimeSet(_) | .KeySet(_) | .ShaSet(_)
+        | .AccountIdSet(_) | .AssetIdSet(_) | .ForceSettlementIdSet(_)
+        | .CommitteeMemberIdSet(_) | .WitnessIdSet(_) | .LimitOrderIdSet(_)
+        | .CallOrderIdSet(_) | .CustomIdSet(_) | .ProposalIdSet(_)
+        | .WithdrawPermissionIdSet(_) | .VestingBalanceIdSet(_)
+        | .WorkerIdSet(_) | .BalanceIdSet(_) => true,
+        _ => false,
+    }
+}
+
+fn id_in_vec(xs: Vec<ObjectId>, id: ObjectId) -> bool {
+    for x in xs {
+        if x.instance() == id.instance() { return true }
+    }
+    return false
+}
+
+fn id_set_contains(a: RestrictionArgument, id: ObjectId) -> bool {
+    match a {
+        .AccountIdSet(vs) => return id_in_vec(vs, id),
+        .AssetIdSet(vs) => return id_in_vec(vs, id),
+        .ForceSettlementIdSet(vs) => return id_in_vec(vs, id),
+        .CommitteeMemberIdSet(vs) => return id_in_vec(vs, id),
+        .WitnessIdSet(vs) => return id_in_vec(vs, id),
+        .LimitOrderIdSet(vs) => return id_in_vec(vs, id),
+        .CallOrderIdSet(vs) => return id_in_vec(vs, id),
+        .CustomIdSet(vs) => return id_in_vec(vs, id),
+        .ProposalIdSet(vs) => return id_in_vec(vs, id),
+        .WithdrawPermissionIdSet(vs) => return id_in_vec(vs, id),
+        .VestingBalanceIdSet(vs) => return id_in_vec(vs, id),
+        .WorkerIdSet(vs) => return id_in_vec(vs, id),
+        .BalanceIdSet(vs) => return id_in_vec(vs, id),
+        .IntSet(vs) => {
+            let inst = id.instance()
+            if inst > 0x7fffffffffffffffu64 { return false }
+            let x = inst.to_i64()
+            for v in vs {
+                if v == x { return true }
+            }
+            return false
+        },
+        _ => return false,
+    }
+}
+
+fn id_set_elements_count(a: RestrictionArgument) -> u64 {
+    match a {
+        .AccountIdSet(vs) => vs.len(),
+        .AssetIdSet(vs) => vs.len(),
+        .ForceSettlementIdSet(vs) => vs.len(),
+        .CommitteeMemberIdSet(vs) => vs.len(),
+        .WitnessIdSet(vs) => vs.len(),
+        .LimitOrderIdSet(vs) => vs.len(),
+        .CallOrderIdSet(vs) => vs.len(),
+        .CustomIdSet(vs) => vs.len(),
+        .ProposalIdSet(vs) => vs.len(),
+        .WithdrawPermissionIdSet(vs) => vs.len(),
+        .VestingBalanceIdSet(vs) => vs.len(),
+        .WorkerIdSet(vs) => vs.len(),
+        .BalanceIdSet(vs) => vs.len(),
+        .IntSet(vs) => vs.len(),
+        _ => 0,
+    }
+}
+
+fn id_set_all_in(a: RestrictionArgument, field: Vec<ObjectId>) -> bool {
+    // Every element of argument id set must be in field.
+    match a {
+        .AccountIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .AssetIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .ForceSettlementIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .CommitteeMemberIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .WitnessIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .LimitOrderIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .CallOrderIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .CustomIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .ProposalIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .WithdrawPermissionIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .VestingBalanceIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .WorkerIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        .BalanceIdSet(vs) => {
+            for v in vs { if !id_in_vec(field.clone(), v) { return false } }
+            return true
+        },
+        _ => return false,
+    }
+}
+
+fn i64_in_list(xs: Vec<i64>, v: i64) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    return false
+}
+
+fn u32_in_list(xs: Vec<u32>, v: u32) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    return false
+}
+
+fn bool_in_list(xs: Vec<bool>, v: bool) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    return false
+}
+
+fn key_in_list(xs: Vec<PublicKey>, v: PublicKey) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    return false
+}
+
+fn sha_in_list(xs: Vec<Sha256>, v: Sha256) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    return false
+}
+
+fn str_in_list(xs: Vec<str>, v: str) -> bool {
+    for x in xs {
+        if cmp_str(x, v) == 0 { return true }
+    }
+    return false
+}
+
+fn field_eq_arg(fv: FieldValue, arg: RestrictionArgument) -> bool {
+    match fv {
+        .NullVal => return match arg { .VoidArg => true, _ => false },
+        .PresentVal => return match arg { .VoidArg => false, _ => false },
+        .VoidVal => return match arg { .VoidArg => true, _ => false },
+        .BoolVal(v) => {
+            match arg {
+                .BoolArg(a) => return v == a,
+                .IntArg(a) => return (if v { 1i64 } else { 0i64 }) == a,
+                _ => return false,
+            }
+        },
+        .IntVal(v) => {
+            match arg {
+                .IntArg(a) => return v == a,
+                .BoolArg(a) => return (if v != 0 { 1i64 } else { 0i64 }) == (if a { 1i64 } else { 0i64 }),
+                _ => return false,
+            }
+        },
+        .TimeVal(v) => {
+            match arg {
+                .TimeArg(a) => return v == a.sec_since_epoch,
+                .IntArg(a) => return v.to_i64() == a,
+                _ => return false,
+            }
+        },
+        .StrVal(v) => {
+            match arg {
+                .StrArg(a) => return cmp_str(v, a) == 0,
+                .IntArg(a) => return v.len().to_i64() == a,
+                .StrSet(vs) => return str_in_list(vs, v),
+                _ => return false,
+            }
+        },
+        .KeyVal(v) => return match arg { .KeyArg(a) => v == a, _ => false },
+        .ShaVal(v) => return match arg { .ShaArg(a) => v == a, _ => false },
+        .IdVal(v) => return match arg_id(arg) { .Some(a) => v.instance() == a.instance(), .None => false },
+        .BytesVal(v) => {
+            match arg {
+                .IntArg(a) => return v.len().to_i64() == a,
+                .StrArg(a) => return v.len() == a.len(),
+                _ => return false,
+            }
+        },
+        .ListIds(vs) => {
+            match arg {
+                .IntArg(a) => return vs.len().to_i64() == a,
+                _ => (),
+            }
+            if !is_set_arg(arg) { return false }
+            for v in vs {
+                if !id_set_contains(arg, v) { return false }
+            }
+            return id_set_elements_count(arg) == vs.len()
+        },
+        .ListInts(vs) => {
+            match arg {
+                .IntArg(a) => return vs.len().to_i64() == a,
+                .IntSet(a) => {
+                    if a.len() != vs.len() { return false }
+                    for v in vs {
+                        if !i64_in_list(a.clone(), v) { return false }
+                    }
+                    return true
+                },
+                _ => return false,
+            }
+        },
+        .ListStrs(vs) => {
+            match arg {
+                .IntArg(a) => return vs.len().to_i64() == a,
+                .StrSet(a) => {
+                    if a.len() != vs.len() { return false }
+                    for v in vs {
+                        if !str_in_list(a.clone(), v) { return false }
+                    }
+                    return true
+                },
+                _ => return false,
+            }
+        },
+        .ListTimes(vs) => {
+            match arg {
+                .IntArg(a) => return vs.len().to_i64() == a,
+                .TimeSet(a) => {
+                    if a.len() != vs.len() { return false }
+                    for v in vs {
+                        let ok = false
+                        for x in a {
+                            if x.sec_since_epoch == v { ok = true }
+                        }
+                        if !ok { return false }
+                    }
+                    return true
+                },
+                _ => return false,
+            }
+        },
+        .ListBools(vs) => {
+            match arg {
+                .IntArg(a) => return vs.len().to_i64() == a,
+                .BoolSet(a) => {
+                    if a.len() != vs.len() { return false }
+                    for v in vs {
+                        if !bool_in_list(a.clone(), v) { return false }
+                    }
+                    return true
+                },
+                _ => return false,
+            }
+        },
+        .ListKeys(vs) => {
+            match arg {
+                .IntArg(a) => return vs.len().to_i64() == a,
+                .KeySet(a) => {
+                    if a.len() != vs.len() { return false }
+                    for v in vs {
+                        if !key_in_list(a.clone(), v) { return false }
+                    }
+                    return true
+                },
+                _ => return false,
+            }
+        },
+        .ListShas(vs) => {
+            match arg {
+                .IntArg(a) => return vs.len().to_i64() == a,
+                .ShaSet(a) => {
+                    if a.len() != vs.len() { return false }
+                    for v in vs {
+                        if !sha_in_list(a.clone(), v) { return false }
+                    }
+                    return true
+                },
+                _ => return false,
+            }
+        },
+        .AssetVal(_) | .PriceVal(_) | .MemoVal(_) | .AccountOptionsVal(_) | .AssetOptionsVal(_)
+        | .PriceFeedVal(_) | .BitassetOptionsVal(_) | .AuthorityVal(_)
+        | .AccountUpdateExtVal(_, _) | .AccountCreateExtVal(_, _, _) | .U16OptionExtVal(_)
+        | .AdditionalAssetOptionsVal(_) | .BitassetOptionsExtVal(_)
+        | .VestingPolicyVal(_) | .VestingLinearVal(_) | .VestingCddVal(_) => return false,
+    }
+}
+
+fn field_cmp_arg(fv: FieldValue, arg: RestrictionArgument) -> Option<i32> {
+    match fv {
+        .IntVal(v) => match arg {
+            .IntArg(a) => if v < a { .Some(-1) } else if v > a { .Some(1) } else { .Some(0) },
+            _ => .None,
+        },
+        .TimeVal(v) => match arg {
+            .TimeArg(a) => if v < a.sec_since_epoch { .Some(-1) } else if v > a.sec_since_epoch { .Some(1) } else { .Some(0) },
+            .IntArg(a) => { let vi = v.to_i64(); if vi < a { .Some(-1) } else if vi > a { .Some(1) } else { .Some(0) } },
+            _ => .None,
+        },
+        .StrVal(v) => match arg {
+            .StrArg(a) => { let c = cmp_str(v, a); .Some(c) },
+            _ => .None,
+        },
+        .IdVal(v) => match arg_id(arg) {
+            .Some(a) => if v.instance() < a.instance() { .Some(-1) } else if v.instance() > a.instance() { .Some(1) } else { .Some(0) },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn field_in_arg(fv: FieldValue, arg: RestrictionArgument, mode: u32) -> bool {
+    // mode: 0=in, 1=not_in, 2=has_all, 3=has_none
+    match fv {
+        .ListIds(vs) => {
+            if mode == 2 { return id_set_all_in(arg, vs) }
+            let mut_any = false
+            for v in vs {
+                if id_set_contains(arg, v) { mut_any = true }
+            }
+            if mode == 0 {
+                for v in vs {
+                    if !id_set_contains(arg, v) { return false }
+                }
+                return true
+            }
+            return !mut_any
+        },
+        .ListInts(vs) => {
+            match arg { .IntSet(a) => {
+                if mode == 0 {
+                    for y in vs { if !i64_in_list(a.clone(), y) { return false } }
+                    return true
+                }
+                if mode == 2 {
+                    for x in a { if !i64_in_list(vs.clone(), x) { return false } }
+                    return true
+                }
+                for y in vs {
+                    if i64_in_list(a.clone(), y) { return false }
+                }
+                return true
+            }, _ => return false }
+        },
+        .ListStrs(vs) => {
+            match arg { .StrSet(a) => {
+                if mode == 0 {
+                    for y in vs { if !str_in_list(a.clone(), y) { return false } }
+                    return true
+                }
+                if mode == 2 {
+                    for x in a { if !str_in_list(vs.clone(), x) { return false } }
+                    return true
+                }
+                for y in vs { if str_in_list(a.clone(), y) { return false } }
+                return true
+            }, _ => return false }
+        },
+        .ListTimes(vs) => {
+            match arg { .TimeSet(a) => {
+                if mode == 0 {
+                    for y in vs {
+                        let found = false
+                        for x in a { if x.sec_since_epoch == y { found = true } }
+                        if !found { return false }
+                    }
+                    return true
+                }
+                if mode == 2 {
+                    for x in a {
+                        if !u32_in_list(vs.clone(), x.sec_since_epoch) { return false }
+                    }
+                    return true
+                }
+                for y in vs {
+                    for x in a { if x.sec_since_epoch == y { return false } }
+                }
+                return true
+            }, _ => return false }
+        },
+        .ListBools(vs) => {
+            match arg { .BoolSet(a) => {
+                if mode == 0 {
+                    for y in vs { if !bool_in_list(a.clone(), y) { return false } }
+                    return true
+                }
+                if mode == 2 {
+                    for x in a { if !bool_in_list(vs.clone(), x) { return false } }
+                    return true
+                }
+                for y in vs { if bool_in_list(a.clone(), y) { return false } }
+                return true
+            }, _ => return false }
+        },
+        .ListKeys(vs) => {
+            match arg { .KeySet(a) => {
+                if mode == 0 {
+                    for y in vs { if !key_in_list(a.clone(), y) { return false } }
+                    return true
+                }
+                if mode == 2 {
+                    for x in a { if !key_in_list(vs.clone(), x) { return false } }
+                    return true
+                }
+                for y in vs { if key_in_list(a.clone(), y) { return false } }
+                return true
+            }, _ => return false }
+        },
+        .ListShas(vs) => {
+            match arg { .ShaSet(a) => {
+                if mode == 0 {
+                    for y in vs { if !sha_in_list(a.clone(), y) { return false } }
+                    return true
+                }
+                if mode == 2 {
+                    for x in a { if !sha_in_list(vs.clone(), x) { return false } }
+                    return true
+                }
+                for y in vs { if sha_in_list(a.clone(), y) { return false } }
+                return true
+            }, _ => return false }
+        },
+        .IdVal(v) => {
+            if mode >= 2 { return false }
+            let has = id_set_contains(arg, v)
+            if mode == 0 { return has }
+            return !has
+        },
+        .IntVal(v) => {
+            if mode >= 2 { return false }
+            let has = match arg {
+                .IntSet(a) => i64_in_list(a, v),
+                _ => false,
+            }
+            if mode == 0 { return has }
+            return !has
+        },
+        .StrVal(v) => {
+            if mode >= 2 { return false }
+            let has = match arg {
+                .StrSet(a) => str_in_list(a, v),
+                _ => false,
+            }
+            if mode == 0 { return has }
+            return !has
+        },
+        .TimeVal(v) => {
+            if mode >= 2 { return false }
+            let has = match arg {
+                .TimeSet(a) => {
+                    for x in a {
+                        if x.sec_since_epoch == v { return true }
+                    }
+                    return false
+                },
+                _ => false,
+            }
+            if mode == 0 { return has }
+            return !has
+        },
+        .BoolVal(v) => {
+            if mode >= 2 { return false }
+            let has = match arg {
+                .BoolSet(a) => bool_in_list(a, v),
+                _ => false,
+            }
+            if mode == 0 { return has }
+            return !has
+        },
+        .KeyVal(v) => {
+            if mode >= 2 { return false }
+            let has = match arg {
+                .KeySet(a) => key_in_list(a, v),
+                _ => false,
+            }
+            if mode == 0 { return has }
+            return !has
+        },
+        .ShaVal(v) => {
+            if mode >= 2 { return false }
+            let has = match arg {
+                .ShaSet(a) => sha_in_list(a, v),
+                _ => false,
+            }
+            if mode == 0 { return has }
+            return !has
+        },
+        .NullVal => {
+            if mode == 1 { return true }
+            return false
+        },
+        _ => return false,
+    }
+}
+
+pub fn operation_member_count(op_type: u32) -> u32 {
+    if op_type == 0 { return 6 }      // transfer
+    if op_type == 1 { return 7 }      // limit_order_create
+    if op_type == 2 { return 4 }      // limit_order_cancel
+    if op_type == 3 { return 5 }      // call_order_update
+    if op_type == 5 { return 9 }      // account_create
+    if op_type == 6 { return 6 }      // account_update
+    if op_type == 10 { return 8 }     // asset_create
+    if op_type == 13 { return 5 }     // asset_update_feed_producers
+    if op_type == 14 { return 6 }     // asset_issue
+    if op_type == 15 { return 4 }     // asset_reserve
+    if op_type == 19 { return 5 }     // asset_publish_feed
+    if op_type == 21 { return 5 }     // witness_update
+    if op_type == 32 { return 5 }     // vesting_balance_create
+    if op_type == 33 { return 4 }     // vesting_balance_withdraw
+    if op_type == 38 { return 7 }     // override_transfer
+    if op_type == 49 { return 8 }     // htlc_create
+    if op_type == 50 { return 5 }     // htlc_redeem
+    if op_type == 52 { return 5 }     // htlc_extend
+    0
+}
+
+fn asset_field(a: Asset, idx: u32) -> Option<FieldValue> {
+    if idx == 0 { return .Some(.IntVal(a.amount)) }
+    if idx == 1 { return .Some(.IdVal(a.asset_id)) }
+    .None
+}
+
+fn memo_field(m: MemoData, idx: u32) -> Option<FieldValue> {
+    if idx == 0 { return .Some(.KeyVal(m.from)) }
+    if idx == 1 { return .Some(.KeyVal(m.to)) }
+    if idx == 2 { return .Some(.IntVal(m.nonce.to_i64())) }
+    if idx == 3 { return .Some(.BytesVal(m.message.clone())) }
+    .None
+}
+
+fn account_options_field(o: AccountOptions, idx: u32) -> Option<FieldValue> {
+    if idx == 0 { return .Some(.KeyVal(o.memo_key)) }
+    if idx == 1 { return .Some(.IdVal(o.voting_account)) }
+    if idx == 2 { return .Some(.IntVal(o.num_witness.to_i64())) }
+    if idx == 3 { return .Some(.IntVal(o.num_committee.to_i64())) }
+    if idx == 4 {
+        let vs: Vec<i64> = []
+        for v in o.votes { vs.push(v.content.to_i64()) }
+        return .Some(.ListInts(vs))
+    }
+    if idx == 5 {
+        let vs: Vec<i64> = []
+        for _ in o.extensions { vs.push(0i64) }
+        return .Some(.ListInts(vs))
+    }
+    .None
+}
+
+fn asset_options_field(o: AssetOptions, idx: u32) -> Option<FieldValue> {
+    if idx == 0 { return .Some(.IntVal(o.max_supply)) }
+    if idx == 1 { return .Some(.IntVal(o.market_fee_percent.to_i64())) }
+    if idx == 2 { return .Some(.IntVal(o.max_market_fee)) }
+    if idx == 3 { return .Some(.IntVal(o.issuer_permissions.to_i64())) }
+    if idx == 4 { return .Some(.IntVal(o.flags.to_i64())) }
+    if idx == 5 { return .Some(.PriceVal(o.core_exchange_rate)) }
+    if idx == 6 { return .Some(.ListIds(o.whitelist_authorities.clone())) }
+    if idx == 7 { return .Some(.ListIds(o.blacklist_authorities.clone())) }
+    if idx == 8 { return .Some(.ListIds(o.whitelist_markets.clone())) }
+    if idx == 9 { return .Some(.ListIds(o.blacklist_markets.clone())) }
+    if idx == 10 { return .Some(.StrVal(o.description.clone())) }
+    if idx == 11 { return .Some(.AdditionalAssetOptionsVal(o.extensions.clone())) }
+    .None
+}
+
+fn price_field(p: Price, idx: u32) -> Option<FieldValue> {
+    if idx == 0 { return .Some(.AssetVal(p.base)) }
+    if idx == 1 { return .Some(.AssetVal(p.quote)) }
+    .None
+}
+
+fn price_feed_field(p: PriceFeed, idx: u32) -> Option<FieldValue> {
+    if idx == 0 { return .Some(.PriceVal(p.settlement_price)) }
+    if idx == 1 { return .Some(.PriceVal(p.core_exchange_rate)) }
+    if idx == 2 { return .Some(.IntVal(p.maintenance_collateral_ratio.to_i64())) }
+    if idx == 3 { return .Some(.IntVal(p.maximum_short_squeeze_ratio.to_i64())) }
+    .None
+}
+
+fn bitasset_options_field(o: BitassetOptions, idx: u32) -> Option<FieldValue> {
+    if idx == 0 { return .Some(.IntVal(o.feed_lifetime_sec.to_i64())) }
+    if idx == 1 { return .Some(.IntVal(o.minimum_feeds.to_i64())) }
+    if idx == 2 { return .Some(.IntVal(o.force_settlement_delay_sec.to_i64())) }
+    if idx == 3 { return .Some(.IntVal(o.force_settlement_offset_percent.to_i64())) }
+    if idx == 4 { return .Some(.IntVal(o.maximum_force_settlement_volume.to_i64())) }
+    if idx == 5 { return .Some(.IdVal(o.short_backing_asset)) }
+    if idx == 6 { return .Some(.BitassetOptionsExtVal(o.extensions.clone())) }
+    .None
+}
+
+fn field_value_field(fv: FieldValue, idx: u32) -> Option<FieldValue> {
+    match fv {
+        .AssetVal(a) => asset_field(a, idx),
+        .MemoVal(m) => memo_field(m, idx),
+        .AccountOptionsVal(o) => account_options_field(o, idx),
+        .AssetOptionsVal(o) => asset_options_field(o, idx),
+        .PriceVal(p) => price_field(p, idx),
+        .PriceFeedVal(p) => price_feed_field(p, idx),
+        .BitassetOptionsVal(o) => bitasset_options_field(o, idx),
+        .AccountUpdateExtVal(has_owner, has_active) => {
+            if idx == 0 { return .Some(.NullVal) }
+            if idx == 1 { return .Some(if has_owner { .PresentVal } else { .NullVal }) }
+            if idx == 2 { return .Some(if has_active { .PresentVal } else { .NullVal }) }
+            .None
+        },
+        .AccountCreateExtVal(has_owner, has_active, has_buyback) => {
+            if idx == 0 { return .Some(.NullVal) }
+            if idx == 1 { return .Some(if has_owner { .PresentVal } else { .NullVal }) }
+            if idx == 2 { return .Some(if has_active { .PresentVal } else { .NullVal }) }
+            if idx == 3 { return .Some(if has_buyback { .PresentVal } else { .NullVal }) }
+            .None
+        },
+        .U16OptionExtVal(opt) => {
+            if idx == 0 {
+                match opt {
+                    .Some(v) => return .Some(.IntVal(v.to_i64())),
+                    .None => return .Some(.NullVal),
+                }
+            }
+            .None
+        },
+        .AuthorityVal(a) => {
+            if idx == 0 { return .Some(.IntVal(a.weight_threshold.to_i64())) }
+            if idx == 1 {
+                let ids: Vec<ObjectId> = []
+                for k in a.account_auths.keys() { ids.push(k) }
+                return .Some(.ListIds(ids))
+            }
+            if idx == 2 {
+                let ks: Vec<PublicKey> = []
+                for k in a.key_auths.keys() { ks.push(k) }
+                return .Some(.ListKeys(ks))
+            }
+            if idx == 3 {
+                let ids: Vec<ObjectId> = []
+                for k in a.address_auths.keys() { ids.push(ObjectId { number: 0 }) }
+                return .Some(.ListIds(ids))
+            }
+            .None
+        },
+        .AdditionalAssetOptionsVal(o) => {
+            if idx == 0 {
+                match o.reward_percent { .Some(v) => return .Some(.IntVal(v.to_i64())), .None => return .Some(.NullVal) }
+            }
+            if idx == 1 {
+                match o.whitelist_market_fee_sharing {
+                    .Some(v) => return .Some(.ListIds(v.clone())),
+                    .None => return .Some(.NullVal),
+                }
+            }
+            if idx == 2 {
+                match o.taker_fee_percent { .Some(v) => return .Some(.IntVal(v.to_i64())), .None => return .Some(.NullVal) }
+            }
+            .None
+        },
+        .BitassetOptionsExtVal(o) => {
+            if idx == 0 {
+                match o.initial_collateral_ratio { .Some(v) => return .Some(.IntVal(v.to_i64())), .None => return .Some(.NullVal) }
+            }
+            if idx == 1 {
+                match o.maintenance_collateral_ratio { .Some(v) => return .Some(.IntVal(v.to_i64())), .None => return .Some(.NullVal) }
+            }
+            if idx == 2 {
+                match o.maximum_short_squeeze_ratio { .Some(v) => return .Some(.IntVal(v.to_i64())), .None => return .Some(.NullVal) }
+            }
+            if idx == 3 {
+                match o.margin_call_fee_ratio { .Some(v) => return .Some(.IntVal(v.to_i64())), .None => return .Some(.NullVal) }
+            }
+            if idx == 4 {
+                match o.force_settle_fee_percent { .Some(v) => return .Some(.IntVal(v.to_i64())), .None => return .Some(.NullVal) }
+            }
+            if idx == 5 {
+                match o.black_swan_response_method { .Some(v) => return .Some(.IntVal(v.to_i64())), .None => return .Some(.NullVal) }
+            }
+            .None
+        },
+        .VestingLinearVal(p) => {
+            if idx == 0 { return .Some(.TimeVal(p.begin_timestamp.sec_since_epoch)) }
+            if idx == 1 { return .Some(.IntVal(p.vesting_cliff_seconds.to_i64())) }
+            if idx == 2 { return .Some(.IntVal(p.vesting_duration_seconds.to_i64())) }
+            .None
+        },
+        .VestingCddVal(p) => {
+            if idx == 0 { return .Some(.TimeVal(p.start_claim.sec_since_epoch)) }
+            if idx == 1 { return .Some(.IntVal(p.vesting_seconds.to_i64())) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn opt_field(has: bool, fv: FieldValue) -> FieldValue {
+    if has { fv } else { .NullVal }
+}
+
+fn operation_field(op: Operation, idx: u32) -> Option<FieldValue> {
+    if idx == 0 {
+        // Every operation's first reflected member is its fee asset.
+        return .Some(.AssetVal(op.fee()))
+    }
+    match op {
+        .Transfer(o) => {
+            if idx == 1 { return .Some(.IdVal(o.from)) }
+            if idx == 2 { return .Some(.IdVal(o.to)) }
+            if idx == 3 { return .Some(.AssetVal(o.amount)) }
+            if idx == 4 { return match o.memo { .Some(m) => .Some(.MemoVal(m.clone())), .None => .Some(.NullVal) } }
+            if idx == 5 { return .Some(.NullVal) }
+            .None
+        },
+        .LimitOrderCreate(o) => {
+            if idx == 1 { return .Some(.IdVal(o.seller)) }
+            if idx == 2 { return .Some(.AssetVal(o.amount_to_sell)) }
+            if idx == 3 { return .Some(.AssetVal(o.min_to_receive)) }
+            if idx == 4 { return .Some(.TimeVal(o.expiration.sec_since_epoch)) }
+            if idx == 5 { return .Some(.BoolVal(o.fill_or_kill)) }
+            if idx == 6 { return .Some(if o.on_fill is .Some(_) { .PresentVal } else { .NullVal }) }
+            .None
+        },
+        .LimitOrderCancel(o) => {
+            if idx == 1 { return .Some(.IdVal(o.order)) }
+            if idx == 2 { return .Some(.IdVal(o.fee_paying_account)) }
+            if idx == 3 { return .Some(.NullVal) }
+            .None
+        },
+        .CallOrderUpdate(o) => {
+            if idx == 1 { return .Some(.IdVal(o.funding_account)) }
+            if idx == 2 { return .Some(.AssetVal(o.delta_collateral)) }
+            if idx == 3 { return .Some(.AssetVal(o.delta_debt)) }
+            if idx == 4 { return .Some(.U16OptionExtVal(o.target_collateral_ratio)) }
+            .None
+        },
+        .AccountCreate(o) => {
+            if idx == 1 { return .Some(.IdVal(o.registrar)) }
+            if idx == 2 { return .Some(.IdVal(o.referrer)) }
+            if idx == 3 { return .Some(.IntVal(o.referrer_percent.to_i64())) }
+            if idx == 4 { return .Some(.StrVal(o.name.clone())) }
+            if idx == 5 { return .Some(.AuthorityVal(o.owner.clone())) }
+            if idx == 6 { return .Some(.AuthorityVal(o.active.clone())) }
+            if idx == 7 { return .Some(.AccountOptionsVal(o.options.clone())) }
+            if idx == 8 { return .Some(.AccountCreateExtVal(o.owner_special_authority is .Some(_), o.active_special_authority is .Some(_), o.buyback_options is .Some(_))) }
+            .None
+        },
+        .AccountUpdate(o) => {
+            if idx == 1 { return .Some(.IdVal(o.account)) }
+            if idx == 2 { return match o.owner { .Some(v) => .Some(.AuthorityVal(v.clone())), .None => .Some(.NullVal) } }
+            if idx == 3 { return match o.active { .Some(v) => .Some(.AuthorityVal(v.clone())), .None => .Some(.NullVal) } }
+            if idx == 4 { return match o.new_options { .Some(v) => .Some(.AccountOptionsVal(v.clone())), .None => .Some(.NullVal) } }
+            if idx == 5 { return .Some(.AccountUpdateExtVal(o.owner_special_authority is .Some(_), o.active_special_authority is .Some(_))) }
+            .None
+        },
+        .AssetCreate(o) => {
+            if idx == 1 { return .Some(.IdVal(o.issuer)) }
+            if idx == 2 { return .Some(.StrVal(o.symbol.clone())) }
+            if idx == 3 { return .Some(.IntVal(o.precision.to_i64())) }
+            if idx == 4 { return .Some(.AssetOptionsVal(o.common_options.clone())) }
+            if idx == 5 { return match o.bitasset_opts { .Some(v) => .Some(.BitassetOptionsVal(v.clone())), .None => .Some(.NullVal) } }
+            if idx == 6 { return .Some(.BoolVal(o.is_prediction_market)) }
+            if idx == 7 { return .Some(.NullVal) }
+            .None
+        },
+        .AssetUpdateFeedProducers(o) => {
+            if idx == 1 { return .Some(.IdVal(o.issuer)) }
+            if idx == 2 { return .Some(.IdVal(o.asset_to_update)) }
+            if idx == 3 { return .Some(.ListIds(o.new_feed_producers.clone())) }
+            if idx == 4 { return .Some(.NullVal) }
+            .None
+        },
+        .AssetIssue(o) => {
+            if idx == 1 { return .Some(.IdVal(o.issuer)) }
+            if idx == 2 { return .Some(.AssetVal(o.asset_to_issue)) }
+            if idx == 3 { return .Some(.IdVal(o.issue_to_account)) }
+            if idx == 4 { return match o.memo { .Some(m) => .Some(.MemoVal(m.clone())), .None => .Some(.NullVal) } }
+            if idx == 5 { return .Some(.NullVal) }
+            .None
+        },
+        .AssetReserve(o) => {
+            if idx == 1 { return .Some(.IdVal(o.payer)) }
+            if idx == 2 { return .Some(.AssetVal(o.amount_to_reserve)) }
+            if idx == 3 { return .Some(.NullVal) }
+            .None
+        },
+        .AssetPublishFeed(o) => {
+            if idx == 1 { return .Some(.IdVal(o.publisher)) }
+            if idx == 2 { return .Some(.IdVal(o.asset_id)) }
+            if idx == 3 { return .Some(.PriceFeedVal(o.feed)) }
+            if idx == 4 { return .Some(.U16OptionExtVal(o.initial_collateral_ratio)) }
+            .None
+        },
+        .WitnessUpdate(o) => {
+            if idx == 1 { return .Some(.IdVal(o.witness)) }
+            if idx == 2 { return .Some(.IdVal(o.witness_account)) }
+            if idx == 3 { return match o.new_url { .Some(u) => .Some(.StrVal(u.clone())), .None => .Some(.NullVal) } }
+            if idx == 4 { return match o.new_signing_key { .Some(k) => .Some(.KeyVal(k)), .None => .Some(.NullVal) } }
+            .None
+        },
+        .VestingBalanceCreate(o) => {
+            if idx == 1 { return .Some(.IdVal(o.creator)) }
+            if idx == 2 { return .Some(.IdVal(o.owner)) }
+            if idx == 3 { return .Some(.AssetVal(o.amount)) }
+            if idx == 4 { return .Some(.VestingPolicyVal(o.policy.clone())) }
+            .None
+        },
+        .VestingBalanceWithdraw(o) => {
+            if idx == 1 { return .Some(.IdVal(o.vesting_balance)) }
+            if idx == 2 { return .Some(.IdVal(o.owner)) }
+            if idx == 3 { return .Some(.AssetVal(o.amount)) }
+            .None
+        },
+        .OverrideTransfer(o) => {
+            if idx == 1 { return .Some(.IdVal(o.issuer)) }
+            if idx == 2 { return .Some(.IdVal(o.from)) }
+            if idx == 3 { return .Some(.IdVal(o.to)) }
+            if idx == 4 { return .Some(.AssetVal(o.amount)) }
+            if idx == 5 { return match o.memo { .Some(m) => .Some(.MemoVal(m.clone())), .None => .Some(.NullVal) } }
+            if idx == 6 { return .Some(.NullVal) }
+            .None
+        },
+        .HtlcCreate(o) => {
+            if idx == 1 { return .Some(.IdVal(o.from)) }
+            if idx == 2 { return .Some(.IdVal(o.to)) }
+            if idx == 3 { return .Some(.AssetVal(o.amount)) }
+            if idx == 4 { return .Some(.PresentVal) }
+            if idx == 5 { return .Some(.IntVal(o.preimage_size.to_i64())) }
+            if idx == 6 { return .Some(.IntVal(o.claim_period_seconds.to_i64())) }
+            if idx == 7 { return match o.memo { .Some(m) => .Some(.MemoVal(m.clone())), .None => .Some(.NullVal) } }
+            .None
+        },
+        .HtlcRedeem(o) => {
+            if idx == 1 { return .Some(.IdVal(o.htlc_id)) }
+            if idx == 2 { return .Some(.IdVal(o.redeemer)) }
+            if idx == 3 { return .Some(.BytesVal(o.preimage.clone())) }
+            if idx == 4 { return .Some(.NullVal) }
+            .None
+        },
+        .HtlcExtend(o) => {
+            if idx == 1 { return .Some(.IdVal(o.htlc_id)) }
+            if idx == 2 { return .Some(.IdVal(o.update_issuer)) }
+            if idx == 3 { return .Some(.IntVal(o.seconds_to_add.to_i64())) }
+            if idx == 4 { return .Some(.NullVal) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn match_value_restrictions(fv: FieldValue, restrictions: Vec<Restriction>) -> PredicateResult {
     for r in restrictions {
-        let res = evaluate_restriction(op, r)
+        let res = evaluate_value_restriction(fv.clone(), r)
         if !res.success { return res }
     }
     PredicateResult.ok()
+}
+
+fn match_op_restrictions(op: Operation, restrictions: Vec<Restriction>) -> PredicateResult {
+    for r in restrictions {
+        let res = evaluate_op_restriction(op.clone(), r)
+        if !res.success { return res }
+    }
+    PredicateResult.ok()
+}
+
+fn evaluate_variant_restriction(fv: FieldValue, tag: i64, restrictions: Vec<Restriction>) -> PredicateResult {
+    match fv {
+        .VestingPolicyVal(policy) => {
+            match policy {
+                .Linear(p) => {
+                    if tag != 0 { return PredicateResult.fail("incorrect variant type") }
+                    return match_value_restrictions(.VestingLinearVal(p), restrictions)
+                },
+                .Cdd(p) => {
+                    if tag != 1 { return PredicateResult.fail("incorrect variant type") }
+                    return match_value_restrictions(.VestingCddVal(p), restrictions)
+                },
+                .Instant(_) => {
+                    if tag != 2 { return PredicateResult.fail("incorrect variant type") }
+                    return PredicateResult.ok()
+                },
+            }
+        },
+        _ => return PredicateResult.fail("invalid variant assertion on non-variant field"),
+    }
+}
+
+fn apply_function(sub: FieldValue, r: Restriction) -> PredicateResult {
+    if r.restriction_type == FUNC_ATTR {
+        match r.argument {
+            .RestrictionList(inner) => {
+                if inner.len() == 0 { return PredicateResult.fail("empty attribute restriction") }
+                return match_value_restrictions(sub, inner)
+            },
+            _ => return PredicateResult.fail("argument type for attribute assertion must be restriction list"),
+        }
+    }
+    if r.restriction_type == FUNC_VARIANT_ASSERT {
+        match r.argument {
+            .VariantAssert { tag, restrictions } => return evaluate_variant_restriction(sub, tag, restrictions),
+            _ => return PredicateResult.fail("invalid argument for variant assert"),
+        }
+    }
+    match r.restriction_type {
+        FUNC_EQ => {
+            if field_eq_arg(sub, r.argument) { PredicateResult.ok() }
+            else { PredicateResult.fail("restriction comparison failed") }
+        },
+        FUNC_NE => {
+            if !field_eq_arg(sub, r.argument) { PredicateResult.ok() }
+            else { PredicateResult.fail("restriction comparison failed") }
+        },
+        FUNC_LT | FUNC_LE | FUNC_GT | FUNC_GE => {
+            let cmp = match field_cmp_arg(sub, r.argument) {
+                .Some(c) => c,
+                .None => return PredicateResult.fail("invalid types for predicate"),
+            }
+            let ok = if r.restriction_type == FUNC_LT { cmp < 0 }
+                else if r.restriction_type == FUNC_LE { cmp <= 0 }
+                else if r.restriction_type == FUNC_GT { cmp > 0 }
+                else { cmp >= 0 }
+            if ok { PredicateResult.ok() } else { PredicateResult.fail("restriction comparison failed") }
+        },
+        FUNC_IN => {
+            if !is_set_arg(r.argument) { return PredicateResult.fail("invalid argument for IN") }
+            if field_in_arg(sub, r.argument, 0) { PredicateResult.ok() } else { PredicateResult.fail("IN restriction failed") }
+        },
+        FUNC_NOT_IN => {
+            if !is_set_arg(r.argument) { return PredicateResult.fail("invalid argument for NOT IN") }
+            if field_in_arg(sub, r.argument, 1) { PredicateResult.ok() } else { PredicateResult.fail("NOT IN restriction failed") }
+        },
+        FUNC_HAS_ALL => {
+            if !is_set_arg(r.argument) { return PredicateResult.fail("invalid argument for HAS_ALL") }
+            if field_in_arg(sub, r.argument, 2) { PredicateResult.ok() } else { PredicateResult.fail("HAS_ALL restriction failed") }
+        },
+        FUNC_HAS_NONE => {
+            if !is_set_arg(r.argument) { return PredicateResult.fail("invalid argument for HAS_NONE") }
+            if field_in_arg(sub, r.argument, 3) { PredicateResult.ok() } else { PredicateResult.fail("HAS_NONE restriction failed") }
+        },
+        _ => PredicateResult.fail("invalid restriction function type"),
+    }
+}
+
+fn evaluate_op_restriction(op: Operation, r: Restriction) -> PredicateResult {
+    if r.restriction_type >= FUNCTION_TYPE_COUNT {
+        return PredicateResult.fail("invalid restriction function type")
+    }
+    if r.restriction_type == FUNC_LOGICAL_OR {
+        match r.argument {
+            .RestrictionListList(branches) => {
+                if branches.len() <= 1 { return PredicateResult.fail("logical OR must have at least two branches") }
+                for branch in branches {
+                    if branch.len() == 0 { return PredicateResult.fail("empty logical OR branch") }
+                    let res = match_op_restrictions(op.clone(), branch)
+                    if res.success { return PredicateResult.ok() }
+                }
+                return PredicateResult.fail("all logical OR branches failed")
+            },
+            _ => return PredicateResult.fail("invalid argument for logical OR"),
+        }
+    }
+    let fv = match operation_field(op, r.member_index) {
+        .Some(v) => v,
+        .None => return PredicateResult.fail("invalid member index"),
+    }
+    apply_function(fv, r)
+}
+
+fn evaluate_value_restriction(fv: FieldValue, r: Restriction) -> PredicateResult {
+    if r.restriction_type >= FUNCTION_TYPE_COUNT {
+        return PredicateResult.fail("invalid restriction function type")
+    }
+    if r.restriction_type == FUNC_LOGICAL_OR {
+        match r.argument {
+            .RestrictionListList(branches) => {
+                if branches.len() <= 1 { return PredicateResult.fail("logical OR must have at least two branches") }
+                for branch in branches {
+                    if branch.len() == 0 { return PredicateResult.fail("empty logical OR branch") }
+                    let res = match_value_restrictions(fv.clone(), branch)
+                    if res.success { return PredicateResult.ok() }
+                }
+                return PredicateResult.fail("all logical OR branches failed")
+            },
+            _ => return PredicateResult.fail("invalid argument for logical OR"),
+        }
+    }
+    let sub = match field_value_field(fv, r.member_index) {
+        .Some(v) => v,
+        .None => return PredicateResult.fail("invalid member index"),
+    }
+    apply_function(sub, r)
+}
+
+pub fn evaluate_restriction(op: Operation, r: Restriction) -> PredicateResult {
+    evaluate_op_restriction(op, r)
+}
+
+pub fn evaluate_restrictions(op: Operation, restrictions: Vec<Restriction>) -> PredicateResult {
+    match_op_restrictions(op, restrictions)
+}
+
+pub fn get_restriction_predicate(restrictions: Vec<Restriction>, operation_type: u32, op: Operation) -> PredicateResult {
+    if op.tag().to_u32() != operation_type {
+        return PredicateResult.fail("operation type mismatch")
+    }
+    evaluate_restrictions(op, restrictions)
+}
+
+const FK_VOID: u32 = 0
+const FK_BOOL: u32 = 1
+const FK_INT: u32 = 2
+const FK_STR: u32 = 3
+const FK_TIME: u32 = 4
+const FK_KEY: u32 = 5
+const FK_SHA: u32 = 6
+const FK_ACCOUNT: u32 = 7
+const FK_ASSET_ID: u32 = 8
+const FK_FORCE: u32 = 9
+const FK_COMMITTEE: u32 = 10
+const FK_WITNESS: u32 = 11
+const FK_LIMIT_ORDER: u32 = 12
+const FK_CALL_ORDER: u32 = 13
+const FK_CUSTOM: u32 = 14
+const FK_PROPOSAL: u32 = 15
+const FK_WITHDRAW_PERM: u32 = 16
+const FK_VESTING: u32 = 17
+const FK_WORKER: u32 = 18
+const FK_BALANCE: u32 = 19
+const FK_ASSET: u32 = 100
+const FK_PRICE: u32 = 101
+const FK_MEMO: u32 = 102
+const FK_AUTHORITY: u32 = 103
+const FK_ACCOUNT_OPTIONS: u32 = 104
+const FK_ASSET_OPTIONS: u32 = 105
+const FK_PRICE_FEED: u32 = 106
+const FK_BITASSET_OPTIONS: u32 = 107
+const FK_POLICY: u32 = 108
+const FK_ACCOUNT_CREATE_EXT: u32 = 109
+const FK_ACCOUNT_UPDATE_EXT: u32 = 110
+const FK_ASSET_OPTIONS_EXT: u32 = 111
+const FK_BITASSET_OPTIONS_EXT: u32 = 112
+const FK_U16_OPT_EXT: u32 = 113
+const FK_LIMIT_ORDER_EXT: u32 = 114
+const FK_HTLC_HASH: u32 = 115
+const FK_HTLC_CREATE_EXT: u32 = 116
+const FK_SPECIAL_AUTH: u32 = 117
+const FK_BUYBACK: u32 = 118
+const FK_LINEAR: u32 = 122
+const FK_CDD: u32 = 123
+const FK_INSTANT: u32 = 124
+const FK_MAP_SPECIAL: u32 = 125
+const FK_VOTE_SET: u32 = 126
+const FK_AUTO_FILL: u32 = 127
+
+pub struct FieldSpec {
+    pub kind: u32 = 0
+    pub optional: bool = false
+    pub container: bool = false
+    pub elem: u32 = 0
+}
+
+fn fs(kind: u32, optional: bool, container: bool, elem: u32) -> FieldSpec {
+    FieldSpec { kind: kind, optional: optional, container: container, elem: elem }
+}
+fn fs_scalar(kind: u32) -> FieldSpec { fs(kind, false, false, 0) }
+fn fs_opt(kind: u32) -> FieldSpec { fs(kind, true, false, 0) }
+fn fs_obj(kind: u32) -> FieldSpec { fs(kind, false, false, 0) }
+fn fs_opt_obj(kind: u32) -> FieldSpec { fs(kind, true, false, 0) }
+fn fs_container(elem: u32) -> FieldSpec { fs(0, false, true, elem) }
+fn fs_opt_container(elem: u32) -> FieldSpec { fs(0, true, true, elem) }
+
+fn arg_kind(a: RestrictionArgument) -> u32 {
+    match a {
+        .VoidArg => 0,
+        .BoolArg(_) | .BoolSet(_) => 1,
+        .IntArg(_) | .IntSet(_) => 2,
+        .StrArg(_) | .StrSet(_) => 3,
+        .TimeArg(_) | .TimeSet(_) => 4,
+        .KeyArg(_) | .KeySet(_) => 5,
+        .ShaArg(_) | .ShaSet(_) => 6,
+        .IdArg(_) | .AccountIdArg(_) | .AccountIdSet(_) => 7,
+        .AssetIdArg(_) | .AssetIdSet(_) => 8,
+        .ForceSettlementIdArg(_) | .ForceSettlementIdSet(_) => 9,
+        .CommitteeMemberIdArg(_) | .CommitteeMemberIdSet(_) => 10,
+        .WitnessIdArg(_) | .WitnessIdSet(_) => 11,
+        .LimitOrderIdArg(_) | .LimitOrderIdSet(_) => 12,
+        .CallOrderIdArg(_) | .CallOrderIdSet(_) => 13,
+        .CustomIdArg(_) | .CustomIdSet(_) => 14,
+        .ProposalIdArg(_) | .ProposalIdSet(_) => 15,
+        .WithdrawPermissionIdArg(_) | .WithdrawPermissionIdSet(_) => 16,
+        .VestingBalanceIdArg(_) | .VestingBalanceIdSet(_) => 17,
+        .WorkerIdArg(_) | .WorkerIdSet(_) => 18,
+        .BalanceIdArg(_) | .BalanceIdSet(_) => 19,
+        .RestrictionList(_) => 39,
+        .RestrictionListList(_) => 40,
+        .VariantAssert { .. } => 41,
+    }
+}
+
+fn is_comparable_arg_kind(k: u32) -> bool {
+    k == 2 || k == 3 || k == 4 || (k >= 7 && k <= 19)
+}
+fn is_list_arg_kind(k: u32) -> bool {
+    k >= 1 && k <= 19
+}
+
+fn object_field_spec(kind: u32, idx: u32) -> Option<FieldSpec> {
+    if kind == FK_ASSET {
+        if idx == 0 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 1 { return .Some(fs_scalar(FK_ASSET_ID)) }
+        return .None
+    }
+    if kind == FK_PRICE {
+        if idx == 0 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 1 { return .Some(fs_obj(FK_ASSET)) }
+        return .None
+    }
+    if kind == FK_MEMO {
+        if idx == 0 { return .Some(fs_scalar(FK_KEY)) }
+        if idx == 1 { return .Some(fs_scalar(FK_KEY)) }
+        if idx == 2 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 3 { return .Some(fs_container(FK_INT)) }
+        return .None
+    }
+    if kind == FK_AUTHORITY {
+        if idx == 0 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 1 { return .Some(fs_container(FK_MAP_SPECIAL)) }
+        if idx == 2 { return .Some(fs_container(FK_MAP_SPECIAL)) }
+        if idx == 3 { return .Some(fs_container(FK_MAP_SPECIAL)) }
+        return .None
+    }
+    if kind == FK_ACCOUNT_OPTIONS {
+        if idx == 0 { return .Some(fs_scalar(FK_KEY)) }
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 3 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 4 { return .Some(fs_container(FK_VOTE_SET)) }
+        if idx == 5 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if kind == FK_ASSET_OPTIONS {
+        if idx == 0 || idx == 1 || idx == 2 || idx == 3 || idx == 4 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 5 { return .Some(fs_obj(FK_PRICE)) }
+        if idx == 6 || idx == 7 { return .Some(fs_container(FK_ACCOUNT)) }
+        if idx == 8 || idx == 9 { return .Some(fs_container(FK_ASSET_ID)) }
+        if idx == 10 { return .Some(fs_scalar(FK_STR)) }
+        if idx == 11 { return .Some(fs_obj(FK_ASSET_OPTIONS_EXT)) }
+        return .None
+    }
+    if kind == FK_PRICE_FEED {
+        if idx == 0 || idx == 1 { return .Some(fs_obj(FK_PRICE)) }
+        if idx == 2 || idx == 3 { return .Some(fs_scalar(FK_INT)) }
+        return .None
+    }
+    if kind == FK_BITASSET_OPTIONS {
+        if idx == 0 || idx == 1 || idx == 2 || idx == 3 || idx == 4 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 5 { return .Some(fs_scalar(FK_ASSET_ID)) }
+        if idx == 6 { return .Some(fs_obj(FK_BITASSET_OPTIONS_EXT)) }
+        return .None
+    }
+    if kind == FK_ACCOUNT_CREATE_EXT {
+        if idx == 0 { return .Some(fs_opt(FK_VOID)) }
+        if idx == 1 || idx == 2 { return .Some(fs_opt_obj(FK_SPECIAL_AUTH)) }
+        if idx == 3 { return .Some(fs_opt_obj(FK_BUYBACK)) }
+        return .None
+    }
+    if kind == FK_ACCOUNT_UPDATE_EXT {
+        if idx == 0 { return .Some(fs_opt(FK_VOID)) }
+        if idx == 1 || idx == 2 { return .Some(fs_opt_obj(FK_SPECIAL_AUTH)) }
+        return .None
+    }
+    if kind == FK_ASSET_OPTIONS_EXT {
+        if idx == 0 || idx == 2 { return .Some(fs_opt(FK_INT)) }
+        if idx == 1 { return .Some(fs_opt_container(FK_ACCOUNT)) }
+        return .None
+    }
+    if kind == FK_BITASSET_OPTIONS_EXT {
+        if idx <= 5 { return .Some(fs_opt(FK_INT)) }
+        return .None
+    }
+    if kind == FK_U16_OPT_EXT {
+        if idx == 0 { return .Some(fs_opt(FK_INT)) }
+        return .None
+    }
+    if kind == FK_LIMIT_ORDER_EXT {
+        if idx == 0 { return .Some(fs_opt_container(FK_AUTO_FILL)) }
+        return .None
+    }
+    if kind == FK_HTLC_CREATE_EXT {
+        if idx == 0 { return .Some(fs_opt_obj(FK_MEMO)) }
+        return .None
+    }
+    if kind == FK_BUYBACK {
+        if idx == 0 { return .Some(fs_scalar(FK_ASSET_ID)) }
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 { return .Some(fs_container(FK_ASSET_ID)) }
+        return .None
+    }
+    if kind == FK_LINEAR {
+        if idx == 0 { return .Some(fs_scalar(FK_TIME)) }
+        if idx == 1 || idx == 2 { return .Some(fs_scalar(FK_INT)) }
+        return .None
+    }
+    if kind == FK_CDD {
+        if idx == 0 { return .Some(fs_scalar(FK_TIME)) }
+        if idx == 1 { return .Some(fs_scalar(FK_INT)) }
+        return .None
+    }
+    if kind == FK_INSTANT {
+        return .None
+    }
+    .None
+}
+
+fn operation_field_spec(op_type: u32, idx: u32) -> Option<FieldSpec> {
+    if idx == 0 {
+        if operation_member_count(op_type) == 0 { return .None }
+        return .Some(fs_obj(FK_ASSET))
+    }
+    if op_type == 0 {
+        if idx == 1 || idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 4 { return .Some(fs_opt_obj(FK_MEMO)) }
+        if idx == 5 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if op_type == 1 {
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 || idx == 3 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 4 { return .Some(fs_scalar(FK_TIME)) }
+        if idx == 5 { return .Some(fs_scalar(FK_BOOL)) }
+        if idx == 6 { return .Some(fs_obj(FK_LIMIT_ORDER_EXT)) }
+        return .None
+    }
+    if op_type == 2 {
+        if idx == 1 { return .Some(fs_scalar(FK_LIMIT_ORDER)) }
+        if idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if op_type == 3 {
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 || idx == 3 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 4 { return .Some(fs_obj(FK_U16_OPT_EXT)) }
+        return .None
+    }
+    if op_type == 5 {
+        if idx == 1 || idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 4 { return .Some(fs_scalar(FK_STR)) }
+        if idx == 5 || idx == 6 { return .Some(fs_obj(FK_AUTHORITY)) }
+        if idx == 7 { return .Some(fs_obj(FK_ACCOUNT_OPTIONS)) }
+        if idx == 8 { return .Some(fs_obj(FK_ACCOUNT_CREATE_EXT)) }
+        return .None
+    }
+    if op_type == 6 {
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 || idx == 3 { return .Some(fs_opt_obj(FK_AUTHORITY)) }
+        if idx == 4 { return .Some(fs_opt_obj(FK_ACCOUNT_OPTIONS)) }
+        if idx == 5 { return .Some(fs_obj(FK_ACCOUNT_UPDATE_EXT)) }
+        return .None
+    }
+    if op_type == 10 {
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 { return .Some(fs_scalar(FK_STR)) }
+        if idx == 3 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 4 { return .Some(fs_obj(FK_ASSET_OPTIONS)) }
+        if idx == 5 { return .Some(fs_opt_obj(FK_BITASSET_OPTIONS)) }
+        if idx == 6 { return .Some(fs_scalar(FK_BOOL)) }
+        if idx == 7 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if op_type == 13 {
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 { return .Some(fs_scalar(FK_ASSET_ID)) }
+        if idx == 3 { return .Some(fs_container(FK_ACCOUNT)) }
+        if idx == 4 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if op_type == 14 {
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 3 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 4 { return .Some(fs_opt_obj(FK_MEMO)) }
+        if idx == 5 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if op_type == 15 {
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 3 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if op_type == 19 {
+        if idx == 1 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 2 { return .Some(fs_scalar(FK_ASSET_ID)) }
+        if idx == 3 { return .Some(fs_obj(FK_PRICE_FEED)) }
+        if idx == 4 { return .Some(fs_obj(FK_U16_OPT_EXT)) }
+        return .None
+    }
+    if op_type == 21 {
+        if idx == 1 { return .Some(fs_scalar(FK_WITNESS)) }
+        if idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_opt(FK_STR)) }
+        if idx == 4 { return .Some(fs_opt(FK_KEY)) }
+        return .None
+    }
+    if op_type == 32 {
+        if idx == 1 || idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 4 { return .Some(fs_obj(FK_POLICY)) }
+        return .None
+    }
+    if op_type == 33 {
+        if idx == 1 { return .Some(fs_scalar(FK_VESTING)) }
+        if idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_obj(FK_ASSET)) }
+        return .None
+    }
+    if op_type == 38 {
+        if idx == 1 || idx == 2 || idx == 3 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 4 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 5 { return .Some(fs_opt_obj(FK_MEMO)) }
+        if idx == 6 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if op_type == 49 {
+        if idx == 1 || idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_obj(FK_ASSET)) }
+        if idx == 4 { return .Some(fs_obj(FK_HTLC_HASH)) }
+        if idx == 5 || idx == 6 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 7 { return .Some(fs_obj(FK_HTLC_CREATE_EXT)) }
+        return .None
+    }
+    if op_type == 50 {
+        if idx == 1 { return .Some(fs_scalar(FK_VESTING)) }
+        if idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_container(FK_INT)) }
+        if idx == 4 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    if op_type == 52 {
+        if idx == 1 { return .Some(fs_scalar(FK_VESTING)) }
+        if idx == 2 { return .Some(fs_scalar(FK_ACCOUNT)) }
+        if idx == 3 { return .Some(fs_scalar(FK_INT)) }
+        if idx == 4 { return .Some(fs_container(FK_VOTE_SET)) }
+        return .None
+    }
+    .None
+}
+
+fn validate_eq_spec(spec: FieldSpec, arg: RestrictionArgument) -> () fails { AssertionFailed } {
+    let ak = arg_kind(arg)
+    if ak == 0 {
+        if !spec.optional { fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate") }
+        return ()
+    }
+    if spec.container {
+        if ak == 2 { return () }
+        if is_set_arg(arg) && (spec.elem >= 1 && spec.elem <= 19) && ak == spec.elem { return () }
+        fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate")
+    }
+    if spec.kind == FK_VOID { fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate") }
+    if spec.kind >= 100 { fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate") }
+    if ak == spec.kind { return () }
+    fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate")
+}
+
+fn validate_set_spec(spec: FieldSpec, arg: RestrictionArgument, require_container: bool) -> () fails { AssertionFailed } {
+    let field_elem = if spec.container { spec.elem } else if spec.kind >= 1 && spec.kind <= 19 { spec.kind } else { 0 }
+    if field_elem == 0 { fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate") }
+    if require_container && !spec.container { fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate") }
+    if !is_set_arg(arg) { fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate") }
+    if arg_kind(arg) != field_elem { fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate") }
+}
+
+fn validate_object_restrictions(rs: Vec<Restriction>, kind: u32, allow_empty: bool) -> () fails { AssertionFailed } {
+    if !allow_empty && rs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "Empty attribute assertions and logical OR branches are not permitted") }
+    for r in rs {
+        if r.restriction_type >= FUNCTION_TYPE_COUNT {
+            fail AssertionFailed.new(ERR_VALIDATION, "Invalid function type")
+        }
+        if r.restriction_type == FUNC_LOGICAL_OR {
+            match r.argument {
+                .RestrictionListList(branches) => {
+                    if branches.len() <= 1 { fail AssertionFailed.new(ERR_VALIDATION, "Logical OR must have at least two branches") }
+                    for branch in branches { validate_object_restrictions(branch, kind, false)? }
+                },
+                _ => fail AssertionFailed.new(ERR_VALIDATION, "Invalid argument for logical OR"),
+            }
+            continue
+        }
+        let spec = match object_field_spec(kind, r.member_index) {
+            .Some(s) => s,
+            .None => fail AssertionFailed.new(ERR_VALIDATION, "Invalid member index for object"),
+        }
+        validate_field_restriction(spec, r)?
+    }
+}
+
+fn validate_op_restrictions(rs: Vec<Restriction>, op_type: u32, allow_empty: bool) -> () fails { AssertionFailed } {
+    if operation_member_count(op_type) == 0 {
+        fail AssertionFailed.new(ERR_VALIDATION, "Unsupported operation for custom authority")
+    }
+    if !allow_empty && rs.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "Empty attribute assertions and logical OR branches are not permitted") }
+    for r in rs {
+        if r.restriction_type >= FUNCTION_TYPE_COUNT {
+            fail AssertionFailed.new(ERR_VALIDATION, "Invalid function type")
+        }
+        if r.restriction_type == FUNC_LOGICAL_OR {
+            match r.argument {
+                .RestrictionListList(branches) => {
+                    if branches.len() <= 1 { fail AssertionFailed.new(ERR_VALIDATION, "Logical OR must have at least two branches") }
+                    for branch in branches { validate_op_restrictions(branch, op_type, false)? }
+                },
+                _ => fail AssertionFailed.new(ERR_VALIDATION, "Invalid argument for logical OR"),
+            }
+            continue
+        }
+        let spec = match operation_field_spec(op_type, r.member_index) {
+            .Some(s) => s,
+            .None => fail AssertionFailed.new(ERR_VALIDATION, "Invalid member index for operation"),
+        }
+        validate_field_restriction(spec, r)?
+    }
+}
+
+fn validate_field_restriction(spec: FieldSpec, r: Restriction) -> () fails { AssertionFailed } {
+    let ft = r.restriction_type
+    if ft == FUNC_EQ || ft == FUNC_NE {
+        validate_eq_spec(spec, r.argument)?
+        return ()
+    }
+    if ft == FUNC_LT || ft == FUNC_LE || ft == FUNC_GT || ft == FUNC_GE {
+        if spec.container || spec.kind >= 100 || !is_comparable_arg_kind(spec.kind) {
+            fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate")
+        }
+        let ak = arg_kind(r.argument)
+        if ak != spec.kind { fail AssertionFailed.new(ERR_VALIDATION, "Invalid types for predicate") }
+        return ()
+    }
+    if ft == FUNC_IN || ft == FUNC_NOT_IN {
+        validate_set_spec(spec, r.argument, false)?
+        return ()
+    }
+    if ft == FUNC_HAS_ALL || ft == FUNC_HAS_NONE {
+        validate_set_spec(spec, r.argument, true)?
+        return ()
+    }
+    if ft == FUNC_ATTR {
+        match r.argument {
+            .RestrictionList(inner) => {
+                if inner.len() == 0 { fail AssertionFailed.new(ERR_VALIDATION, "Empty attribute assertion") }
+                if spec.container || spec.kind < 100 || spec.kind == FK_POLICY || spec.kind == FK_HTLC_HASH || spec.kind == FK_SPECIAL_AUTH {
+                    fail AssertionFailed.new(ERR_VALIDATION, "Invalid restriction references member of non-object type")
+                }
+                validate_object_restrictions(inner, spec.kind, false)?
+                return ()
+            },
+            _ => fail AssertionFailed.new(ERR_VALIDATION, "Invalid argument for attribute assertion"),
+        }
+    }
+    if ft == FUNC_VARIANT_ASSERT {
+        match r.argument {
+            .VariantAssert { tag, restrictions } => {
+                if spec.kind == FK_POLICY {
+                    if tag == 0 { validate_object_restrictions(restrictions, FK_LINEAR, true)? }
+                    else if tag == 1 { validate_object_restrictions(restrictions, FK_CDD, true)? }
+                    else if tag == 2 { validate_object_restrictions(restrictions, FK_INSTANT, true)? }
+                    else { fail AssertionFailed.new(ERR_VALIDATION, "Invalid variant tag") }
+                    return ()
+                }
+                if spec.kind == FK_HTLC_HASH {
+                    if tag < 0 || tag > 3 { fail AssertionFailed.new(ERR_VALIDATION, "Invalid variant tag") }
+                    if restrictions.len() != 0 { fail AssertionFailed.new(ERR_VALIDATION, "Invalid variant assertion on hash value") }
+                    return ()
+                }
+                if spec.kind == FK_SPECIAL_AUTH {
+                    if tag == 0 {
+                        if restrictions.len() != 0 { fail AssertionFailed.new(ERR_VALIDATION, "Invalid variant assertion on empty value") }
+                        return ()
+                    }
+                    if tag == 1 {
+                        if restrictions.len() != 0 { fail AssertionFailed.new(ERR_VALIDATION, "Invalid variant assertion on special authority") }
+                        return ()
+                    }
+                    fail AssertionFailed.new(ERR_VALIDATION, "Invalid variant tag")
+                }
+                fail AssertionFailed.new(ERR_VALIDATION, "Invalid variant assertion on non-variant field")
+            },
+            _ => fail AssertionFailed.new(ERR_VALIDATION, "Invalid argument for variant assert"),
+        }
+    }
+    fail AssertionFailed.new(ERR_VALIDATION, "Invalid restriction function type")
+}
+
+pub fn validate_restrictions(restrictions: Vec<Restriction>, operation_type: u32) -> () fails { AssertionFailed } {
+    validate_op_restrictions(restrictions, operation_type, true)?
+}
+
+test "restriction predicates cover comparisons attributes and logical OR" {
+    let t = TransferOperation {}
+    t.fee = Asset.new(0, asset_id(0))
+    t.from = account_id(1)
+    t.to = account_id(12)
+    t.amount = Asset.new(100, asset_id(0))
+    // to == 12 (member index 2)
+    let r = Restriction { member_index: 2, restriction_type: FUNC_EQ, argument: .AccountIdArg(account_id(12)) }
+    assert evaluate_restriction(.Transfer(t.clone()), r).success
+    let rbad = Restriction { member_index: 2, restriction_type: FUNC_EQ, argument: .AccountIdArg(account_id(0)) }
+    assert !evaluate_restriction(.Transfer(t.clone()), rbad).success
+    // amount.amount < 1000 (member 3 attr member 0)
+    let inner: Vec<Restriction> = [Restriction { member_index: 0, restriction_type: FUNC_LT, argument: .IntArg(1000) }]
+    let attr = Restriction { member_index: 3, restriction_type: FUNC_ATTR, argument: .RestrictionList(inner) }
+    assert evaluate_restriction(.Transfer(t.clone()), attr).success
+    // fee.asset_id == 0
+    let fee_inner: Vec<Restriction> = [Restriction { member_index: 1, restriction_type: FUNC_EQ, argument: .AssetIdArg(asset_id(0)) }]
+    let fee_restr = Restriction { member_index: 0, restriction_type: FUNC_ATTR, argument: .RestrictionList(fee_inner) }
+    assert evaluate_restriction(.Transfer(t.clone()), fee_restr).success
+    // logical OR: to == 15 or to == 12
+    let b1: Vec<Restriction> = [Restriction { member_index: 2, restriction_type: FUNC_EQ, argument: .AccountIdArg(account_id(15)) }]
+    let b2: Vec<Restriction> = [Restriction { member_index: 2, restriction_type: FUNC_EQ, argument: .AccountIdArg(account_id(12)) }]
+    let branches: Vec<Vec<Restriction>> = [b1, b2]
+    let lor = Restriction { member_index: 999, restriction_type: FUNC_LOGICAL_OR, argument: .RestrictionListList(branches) }
+    assert evaluate_restriction(.Transfer(t.clone()), lor).success
+    // container IN
+    let f = AssetUpdateFeedProducersOperation {}
+    f.new_feed_producers = [account_id(5), account_id(6)]
+    let set: Vec<ObjectId> = [account_id(5), account_id(6), account_id(7)]
+    let in_r = Restriction { member_index: 3, restriction_type: FUNC_IN, argument: .AccountIdSet(set.clone()) }
+    assert evaluate_restriction(.AssetUpdateFeedProducers(f.clone()), in_r).success
+    f.new_feed_producers = [account_id(1)]
+    let in_r2 = Restriction { member_index: 3, restriction_type: FUNC_IN, argument: .AccountIdSet(set.clone()) }
+    assert !evaluate_restriction(.AssetUpdateFeedProducers(f.clone()), in_r2).success
+    let not_in_r = Restriction { member_index: 3, restriction_type: FUNC_NOT_IN, argument: .AccountIdSet(set) }
+    assert evaluate_restriction(.AssetUpdateFeedProducers(f), not_in_r).success
 }

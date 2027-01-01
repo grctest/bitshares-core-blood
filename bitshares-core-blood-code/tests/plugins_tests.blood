@@ -271,3 +271,100 @@ test "elasticsearch and es objects plugins process operations" {
     eop.enqueue_object(bitshares.protocol.account_id(1))
     assert eop.indexed_objects.len() == 1
 }
+
+
+test "es objects plugin records changed objects on applied block" {
+    let db = bitshares.chain.Database.new()
+    db.record_changed_object(bitshares.protocol.account_id(0))
+    db.record_changed_object(bitshares.protocol.asset_id(0))
+    db.record_removed_object(bitshares.protocol.account_id(1))
+    let p = bitshares.es_objects.EsObjectsPlugin {}
+    p.on_applied_block(db)
+    assert p.indexed_objects.len() == 3
+}
+
+test "market history plugin on_applied_block maintains ticker buckets and order history" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let seller0 = bitshares.protocol.account_id(0)
+    let seller1 = bitshares.protocol.account_id(1)
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let create = bitshares.protocol.AssetCreateOperation {}
+    create.issuer = seller0
+    create.symbol = "USD".clone()
+    create.precision = 5
+    create.common_options = common
+    let cres = db.apply_operation(.AssetCreate(create))?
+    let usd = match cres { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    db.adjust_balance(seller0, bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = seller0
+    issue.asset_to_issue = bitshares.protocol.Asset.new(200_000, usd)
+    issue.issue_to_account = seller1
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    let ask = bitshares.protocol.LimitOrderCreateOperation {}
+    ask.seller = seller0
+    ask.amount_to_sell = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    ask.min_to_receive = bitshares.protocol.Asset.new(200_000, usd)
+    let _ = db.apply_operation(.LimitOrderCreate(ask))?
+    let bid = bitshares.protocol.LimitOrderCreateOperation {}
+    bid.seller = seller1
+    bid.amount_to_sell = bitshares.protocol.Asset.new(200_000, usd)
+    bid.min_to_receive = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.LimitOrderCreate(bid))?
+    // nothing is tracked until the plugin reacts to the applied block
+    assert db.market_tickers.len() == 0
+    assert db.market_buckets.len() == 0
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    plugin.plugin_initialize(Map.new())
+    plugin.on_applied_block(mut db)
+    // two fill_order virtual ops -> two order_history_object records, sequence 0 then -1
+    assert db.order_history_objects.len() == 2
+    let seqs: Vec<i64> = []
+    for id in db.order_history_objects.keys() {
+        let oh = db.order_history_objects.lookup(id) ?? bitshares.market_history.OrderHistoryObject {}
+        seqs.push(oh.sequence)
+    }
+    seqs.sort_by { a, b => a.cmp(b) }
+    assert seqs[0] == -1
+    assert seqs[1] == 0
+    assert db.have_market_ticker_meta == true
+    // ticker keyed by the sorted (base, quote) pair with maker-side volumes
+    assert db.market_tickers.len() == 1
+    let tickers = db.market_tickers.keys()
+    let ticker = db.market_tickers.lookup(tickers[0]) ?? bitshares.market_history.MarketTickerObject {}
+    assert ticker.base == bitshares.protocol.asset_id(0)
+    assert ticker.quote == usd
+    assert ticker.base_volume == 100_000
+    assert ticker.quote_volume == 200_000
+    assert ticker.latest_base > 0
+    assert ticker.latest_quote > 0
+    // default plugin buckets: 15, 60, 300, 3600, 86400 all get one open bucket
+    assert db.market_buckets.len() == 5
+    let b: Vec<bitshares.market_history.BucketObject> = []
+    let bi: u64 = 0
+    while bi < db.market_buckets.len() {
+        if db.market_buckets[bi].seconds == 15 { b.push(db.market_buckets[bi].clone()) }
+        bi += 1
+    }
+    assert b.len() == 1
+    assert b[0].base == bitshares.protocol.asset_id(0)
+    assert b[0].quote == usd
+    assert b[0].key.sec_since_epoch == 990
+    assert b[0].base_volume == 100_000
+    assert b[0].quote_volume == 200_000
+    // re-acting on the same block does not re-count operations
+    let mh = bitshares.market_history.MarketHistoryPlugin {}
+    mh.plugin_initialize(Map.new())
+    mh.on_applied_block(mut db)
+    assert db.order_history_objects.len() == 2
+    assert db.market_buckets.len() == 5
+    let tickers2 = db.market_tickers.keys()
+    let ticker2 = db.market_tickers.lookup(tickers2[0]) ?? bitshares.market_history.MarketTickerObject {}
+    assert ticker2.base_volume == 100_000
+}
