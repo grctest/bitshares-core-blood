@@ -106,38 +106,150 @@ pub fn AccountHistoryPlugin.plugin_set_program_options(p: AccountHistoryPlugin) 
     m
 }
 pub fn AccountHistoryPlugin.cleanup(p: AccountHistoryPlugin) -> () { let _ = p }
-pub fn AccountHistoryPlugin.on_applied_block(mut p: AccountHistoryPlugin, mut db: bitshares.chain.Database) {
-    let ids = db.account_history.keys()
-    let to_remove: Vec<bitshares.protocol.ObjectId> = []
-    for id in ids {
-        let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
-        if !p.is_tracked(ah.account) { to_remove.push(id) }
-    }
-    if p.max_ops_per_account > 0 || p.extended_max_ops_per_account > 0 {
-        let by_acct: Map<bitshares.protocol.ObjectId, Vec<(u64, bitshares.protocol.ObjectId)>> = Map.new()
-        let ids2 = db.account_history.keys()
-        for id in ids2 {
-            let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
-            let list = by_acct.lookup(ah.account) ?? []
-            list.push((ah.sequence, id))
-            by_acct.insert(ah.account, list)
+
+// C++ `get_biggest_number_to_remove(biggest_number, amount_to_keep)`.
+fn ah_biggest_to_remove(biggest: u64, keep: u64) -> u64 {
+    if biggest > keep { biggest - keep } else { 0 }
+}
+
+fn ah_list_has(arr: Vec<bitshares.protocol.ObjectId>, id: bitshares.protocol.ObjectId) -> bool {
+    for a in arr { if a == id { return true } }
+    false
+}
+
+// C++ `account_history_plugin_impl::get_max_ops_to_keep` — extended history is
+// selected by account id or by the account's registrar.
+pub fn AccountHistoryPlugin.get_max_ops_to_keep(
+    p: AccountHistoryPlugin,
+    db: bitshares.chain.Database,
+    account_id: bitshares.protocol.ObjectId
+) -> u64 {
+    let extended_hist = ah_list_has(p.extended_history_accounts.clone(), account_id)
+    let mut_ext = extended_hist
+    if !mut_ext && p.extended_history_registrars.len() > 0 {
+        match db.accounts.lookup(account_id) {
+            .Some(acct) => {
+                if ah_list_has(p.extended_history_registrars.clone(), acct.registrar) { mut_ext = true }
+            },
+            .None => (),
         }
-        let accounts = by_acct.keys()
-        for acct in accounts {
-            let list = by_acct.lookup(acct) ?? []
-            list.sort_by { a, b => a.0.cmp(b.0) }
-            let limit = if p.is_extended(acct) && p.extended_max_ops_per_account > 0 {
-                p.extended_max_ops_per_account
-            } else { p.max_ops_per_account }
-            if limit > 0 && list.len() > limit {
-                let excess = list.len() - limit
-                let i: u64 = 0
-                while i < excess && i < list.len() {
-                    to_remove.push(list[i].1)
-                    i += 1
-                }
+    }
+    let mut_keep = p.max_ops_per_account
+    if mut_ext && p.extended_max_ops_per_account > mut_keep {
+        mut_keep = p.extended_max_ops_per_account
+    }
+    if mut_keep == 0 { return 1u64 }
+    mut_keep
+}
+
+// C++ `check_and_remove_op_history_obj`: when partial operations are enabled,
+// drop the operation history object once no account history references it.
+fn ah_check_and_remove_op_history_obj(mut db: bitshares.chain.Database, p: AccountHistoryPlugin, op_id: bitshares.protocol.ObjectId) {
+    if !p.partial_operations { return }
+    let keys = db.account_history.keys()
+    for id in keys {
+        let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+        if ah.operation_id == op_id { return }
+    }
+    let _ = db.operation_history.remove(op_id)
+}
+
+// C++ `account_history_plugin_impl::remove_old_histories_by_account`.
+fn ah_remove_old_histories_by_account(
+    mut db: bitshares.chain.Database,
+    p: AccountHistoryPlugin,
+    stats: bitshares.chain.AccountStatisticsObject,
+    latest_block_num_to_remove: u32
+) {
+    let account_id = stats.owner
+    let max_ops_to_keep = p.get_max_ops_to_keep(db, account_id)
+    let num_to_remove = ah_biggest_to_remove(stats.total_ops, max_ops_to_keep)
+    let num_to_remove_by_blks = ah_biggest_to_remove(stats.total_ops, p.max_ops_per_acc_by_min_blocks)
+    let mut_removed = stats.removed_ops
+    if mut_removed >= num_to_remove { return }
+
+    // entries of this account sorted by sequence ascending (by_seq order)
+    let entries: Vec<(u64, bitshares.protocol.ObjectId)> = []
+    let keys = db.account_history.keys()
+    for id in keys {
+        let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+        if ah.account == account_id { entries.push((ah.sequence, id)) }
+    }
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+
+    let idx: u64 = 0
+    let stopped = false
+    while mut_removed < num_to_remove && idx < entries.len() && !stopped {
+        let aho = db.account_history.lookup(entries[idx].1) ?? bitshares.chain.AccountHistoryObject {}
+        // never remove the latest entry
+        if aho.id == stats.most_recent_op { stopped = true; break }
+        let op = db.operation_history.lookup(aho.operation_id) ?? bitshares.chain.OperationHistoryObject {}
+        // keep recent blocks unless the by-min-blocks budget is exceeded
+        if op.block_num > latest_block_num_to_remove && mut_removed >= num_to_remove_by_blks {
+            stopped = true
+            break
+        }
+        let _ = db.account_history.remove(aho.id)
+        mut_removed += 1
+        ah_check_and_remove_op_history_obj(mut db, p, aho.operation_id)
+        idx += 1
+    }
+
+    if mut_removed != stats.removed_ops {
+        let st = db.account_stats.lookup(stats.id) ?? bitshares.chain.AccountStatisticsObject {}
+        st.removed_ops = mut_removed
+        db.account_stats.insert(stats.id, st)
+        // clear the previous-node next pointer on the new oldest entry
+        if idx < entries.len() {
+            let oldest_id = entries[idx].1
+            let oldest = db.account_history.lookup(oldest_id) ?? bitshares.chain.AccountHistoryObject {}
+            if oldest.account == account_id {
+                let o = oldest
+                o.next = bitshares.protocol.ObjectId { number: 0 }
+                db.account_history.insert(o.id, o)
             }
         }
     }
-    for rid in to_remove { let _ = db.account_history.remove(rid) }
+}
+
+// C++ `account_history_plugin_impl::update_account_histories` pruning tail:
+// prune every tracked account's history down to the configured limits.
+pub fn AccountHistoryPlugin.on_applied_block(mut p: AccountHistoryPlugin, mut db: bitshares.chain.Database) {
+    // _latest_block_number_to_remove = biggest_number_to_remove(b.block_num(), _min_blocks_to_keep)
+    let latest_block_num_to_remove = ah_biggest_to_remove(db.current_block_num.to_u64(), p.min_blocks_to_keep.to_u64()).to_u32()
+
+    // C++ add_account_history() prunes right after adding, using stats.total_ops;
+    // in Blood the entries are created by Database.record_operation, so prune here.
+    let limit_enabled = p.max_ops_per_account > 0 || p.extended_max_ops_per_account > 0
+    if !limit_enabled { return }
+
+    // accounts that have any history entry
+    let seen: Vec<bitshares.protocol.ObjectId> = []
+    let keys = db.account_history.keys()
+    for id in keys {
+        let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+        let known = false
+        for s in seen.clone() { if s == ah.account { known = true } }
+        if !known { seen.push(ah.account) }
+    }
+    for account_id in seen {
+        if !p.is_tracked(account_id) {
+            // drop history of accounts that are no longer tracked
+            let drop: Vec<bitshares.protocol.ObjectId> = []
+            let keys2 = db.account_history.keys()
+            for id in keys2 {
+                let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+                if ah.account == account_id { drop.push(id) }
+            }
+            for rid in drop { let _ = db.account_history.remove(rid) }
+            continue
+        }
+        match db.accounts.lookup(account_id) {
+            .Some(acct) => match db.account_stats.lookup(acct.statistics) {
+                .Some(stats) => ah_remove_old_histories_by_account(mut db, p, stats, latest_block_num_to_remove),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
 }

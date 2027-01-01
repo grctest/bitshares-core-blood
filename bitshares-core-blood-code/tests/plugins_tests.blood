@@ -1,5 +1,14 @@
 namespace tests.plugins
 
+fn count_hist_for(db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId) -> u64 {
+    let n: u64 = 0
+    for id in db.account_history.keys() {
+        let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+        if ah.account == acct { n += 1 }
+    }
+    n
+}
+
 test "account history plugin tracks account opt-in" {
     let p = bitshares.account_history.AccountHistoryPlugin.new()
     p.plugin_initialize(Map.new())
@@ -456,4 +465,45 @@ test "market history plugin on_applied_block records liquidity pool history and 
     assert db.lp_histories.len() == 3
     let t2 = db.lp_tickers.lookup(pid) ?? bitshares.market_history.LiquidityPoolTickerObject {}
     assert t2._24h_deposit_count == 2
+}
+
+test "account history plugin pruning respects limits and registrar extended history" {
+    let db = bitshares.chain.Database.new()
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    let a0 = bitshares.protocol.account_id(0)
+    let a1 = bitshares.protocol.account_id(1)
+    // give account 1 a registrar so the extended-by-registrar path can match it
+    let acct1 = db.accounts.lookup(a1) ?? bitshares.chain.AccountObject {}
+    acct1.registrar = a0
+    db.accounts.insert(a1, acct1)
+    db.adjust_balance(a0, bitshares.protocol.Asset.new(10_000, bitshares.protocol.asset_id(0)))?
+    let i: u64 = 0
+    while i < 4 {
+        let op = bitshares.protocol.TransferOperation {}
+        op.from = a0
+        op.to = a1
+        op.amount = bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(0))
+        let _ = db.apply_operation(.Transfer(op))?
+        i += 1
+    }
+    assert count_hist_for(db, a0) == 4
+    assert count_hist_for(db, a1) == 4
+    let p = bitshares.account_history.AccountHistoryPlugin.new()
+    let opts: Map<str, str> = Map.new()
+    opts.insert("max-ops-per-account", "2")
+    opts.insert("extended-history-by-registrar", "1.2.0".clone())
+    opts.insert("extended-max-ops-per-account", "3")
+    p.plugin_initialize(opts)
+    assert p.get_max_ops_to_keep(db, a1) == 3
+    assert p.get_max_ops_to_keep(db, a0) == 2
+    p.on_applied_block(mut db)
+    // account 0 (no extended history) keeps 2 newest; account 1 keeps 3 via its registrar
+    assert count_hist_for(db, a0) == 2
+    assert count_hist_for(db, a1) == 3
+    // the most recent entry is never removed
+    let st0 = db.account_stats.lookup((db.accounts.lookup(a0) ?? bitshares.chain.AccountObject {}).statistics) ?? bitshares.chain.AccountStatisticsObject {}
+    assert st0.removed_ops == 2
+    assert db.account_history.lookup(st0.most_recent_op) is .Some(_)
 }

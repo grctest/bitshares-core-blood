@@ -558,27 +558,37 @@ pub fn Database.record_operation(
     }
     record_result_changes(mut db, result.clone())
     for acct_id in impacted {
-        let seq: u64 = 0
-        match db.accounts.lookup(acct_id) {
-            .Some(acct) => match db.account_stats.lookup(acct.statistics) {
-                .Some(stat) => {
-                    seq = stat.total_ops
-                    let s = stat
-                    s.total_ops += 1
-                    s.most_recent_op = oh_id
-                    db.account_stats.insert(s.id, s)
-                },
-                .None => (),
-            },
+        let stat: Option<AccountStatisticsObject> = match db.accounts.lookup(acct_id) {
+            .Some(acct) => db.account_stats.lookup(acct.statistics),
+            .None => Option.None,
+        }
+        let prior_ops: u64 = 0
+        let prior_recent = bitshares.protocol.ObjectId { number: 0 }
+        match stat {
+            .Some(st) => { prior_ops = st.total_ops; prior_recent = st.most_recent_op },
             .None => (),
         }
+        // C++ account_history_plugin_impl::add_account_history: the account history
+        // entry is created first, then the statistics object is updated to point at it.
         let ah = AccountHistoryObject {}
         ah.id = db.next_id(2, IMPL_ACCOUNT_HISTORY_TYPE)
         ah.account = acct_id
         ah.operation_id = oh_id
-        ah.sequence = seq
-        ah.next = bitshares.protocol.ObjectId { number: 0 }
-        db.account_history.insert(ah.id, ah)
+        ah.sequence = prior_ops + 1
+        ah.next = prior_recent
+        let ah_id = ah.id
+        let ah_seq = ah.sequence
+        let ah_obj = ah
+        db.account_history.insert(ah_obj.id, ah_obj)
+        match stat {
+            .Some(st) => {
+                let s = db.account_stats.lookup(st.id) ?? st
+                s.most_recent_op = ah_id
+                s.total_ops = ah_seq
+                db.account_stats.insert(s.id, s)
+            },
+            .None => (),
+        }
     }
     oh_id
 }
