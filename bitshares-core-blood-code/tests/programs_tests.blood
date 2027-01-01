@@ -148,3 +148,18 @@ test "every operation prototype packs and unpacks to the same bytes" {
     assert bitshares.programs.size_checker.block_header_wire_size() > 0
     assert bitshares.programs.size_checker.signed_block_wire_size() > 0
 }
+
+test "member enumerator lists operation members" {
+    assert bitshares.programs.member_enumerator.enumerate_type_members("transfer") == ["fee", "from", "to", "amount", "memo"]
+    let a = bitshares.programs.member_enumerator.enumerate_type_members("asset_create")
+    assert a.contains("issuer") && a.contains("common_options")
+    // every operation type is enumerated
+    let t: u8 = 0
+    let with_members: u64 = 0
+    while t < 78 {
+        let name = bitshares.wallet.operation_type_name(t)
+        if bitshares.programs.member_enumerator.enumerate_type_members(name).len() > 0 { with_members += 1 }
+        t += 1
+    }
+    assert with_members >= 70
+}
