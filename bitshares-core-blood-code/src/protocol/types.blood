@@ -221,6 +221,47 @@ pub fn TimePointSec.to_iso_string(t: TimePointSec) -> str {
     "${pad4_u64(year)}-${pad2_u64(m)}-${pad2_u64(d)}T${pad2_u64(hour)}:${pad2_u64(minute)}:${pad2_u64(second)}"
 }
 
+fn iso_digits(s: str, start: u64, count: u64) -> Option<u64> {
+    let sb = std.bytes.of_str(s)
+    if start + count > sb.len() { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let c = sb[start + i]
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+/// Parse an ISO-8601 UTC timestamp (fc::time_point_sec::from_iso_string):
+/// "YYYY-MM-DDTHH:MM:SS" with an optional trailing 'Z'.
+pub fn TimePointSec.from_iso_string(s: str) -> TimePointSec fails { AssertionFailed } {
+    let fail_parse = bitshares.protocol.AssertionFailed.new(4u16, "invalid time point string")
+    let text = s.trim()
+    if text.len() < 19 { fail fail_parse }
+    let year = match iso_digits(text, 0, 4) { .Some(v) => v, .None => fail fail_parse }
+    let month = match iso_digits(text, 5, 2) { .Some(v) => v, .None => fail fail_parse }
+    let day = match iso_digits(text, 8, 2) { .Some(v) => v, .None => fail fail_parse }
+    let hour = match iso_digits(text, 11, 2) { .Some(v) => v, .None => fail fail_parse }
+    let minute = match iso_digits(text, 14, 2) { .Some(v) => v, .None => fail fail_parse }
+    let second = match iso_digits(text, 17, 2) { .Some(v) => v, .None => fail fail_parse }
+    if text.byte(4) != '-' || text.byte(7) != '-' || (text.byte(10) != 'T' && text.byte(10) != ' ') { fail fail_parse }
+    if text.byte(13) != ':' || text.byte(16) != ':' { fail fail_parse }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 { fail fail_parse }
+    // days since 1970-01-01 (Howard Hinnant's civil-from-days inverse)
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second
+    TimePointSec { sec_since_epoch: secs.to_u32() }
+}
+
 
 /// Reduced signed ratio matching boost::rational<int32_t>.
 @derive(Copy, Eq, Ord)
@@ -293,4 +334,7 @@ test "time point iso string formatting" {
     assert TimePointSec { sec_since_epoch: 0 }.to_iso_string() == "1970-01-01T00:00:00"
     assert TimePointSec { sec_since_epoch: 1577836800 }.to_iso_string() == "2020-01-01T00:00:00"
     assert TimePointSec { sec_since_epoch: 1609459199 }.to_iso_string() == "2020-12-31T23:59:59"
+    assert TimePointSec.from_iso_string("2020-01-01T00:00:00")? == TimePointSec { sec_since_epoch: 1577836800 }
+    assert TimePointSec.from_iso_string("1970-01-01T00:00:00")? == TimePointSec { sec_since_epoch: 0 }
+    assert TimePointSec.from_iso_string("2020-12-31T23:59:59Z")? == TimePointSec { sec_since_epoch: 1609459199 }
 }

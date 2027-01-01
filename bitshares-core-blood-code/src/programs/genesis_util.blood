@@ -1,15 +1,17 @@
 // Ported from programs/genesis_util/*.cpp
 namespace bitshares.programs.genesis_util
 
+/// programs/genesis_util/convert_address.cpp: convert a PTS/BTC base58check address
+/// to a Graphene address (`address(pts_address(s))`).
 pub fn convert_address(addr_text: str) -> Option<str> {
-    let parsed: Option<bitshares.protocol.Address> = try { Option.Some(bitshares.protocol.Address.from_string(addr_text)?) } catch {
-        bitshares.protocol.AssertionFailed { .. } => .None,
-        std.Malformed { .. } => .None,
+    let pts: bitshares.protocol.PtsAddress = try {
+        bitshares.protocol.PtsAddress.from_string(addr_text)?
+    } catch {
+        bitshares.protocol.AssertionFailed { .. } => return .None,
+        std.Malformed { .. } => return .None,
     }
-    match parsed {
-        .Some(a) => .Some(bitshares.protocol.Address.to_string(a)),
-        .None => .None,
-    }
+    let a = bitshares.protocol.Address.from_pts_address(pts)
+    .Some(bitshares.protocol.Address.to_string(a))
 }
 
 pub fn get_dev_key(wif_key: str) -> Option<bitshares.protocol.PublicKey> {
@@ -19,10 +21,148 @@ pub fn get_dev_key(wif_key: str) -> Option<bitshares.protocol.PublicKey> {
     }
 }
 
+/// C++ dev-key derivation used by get_dev_key and genesis_update: private_key(sha256(seed)).
+pub fn dev_private_key(seed: str) -> bitshares.protocol.PrivateKey {
+    let d = std.crypto.sha256(std.bytes.of_str(seed).view_of())
+    let k = bitshares.protocol.PrivateKey {}
+    for i in 0..32u64 { k.bytes[i] = d[i] }
+    k
+}
+
+pub fn dev_public_key(seed: str) -> bitshares.protocol.PublicKey {
+    let k = dev_private_key(seed)
+    match bitshares.protocol.secp256k1_public_key(k.bytes) {
+        .Some(p) => p,
+        .None => bitshares.protocol.PublicKey {},
+    }
+}
+
+/// C++ genesis_update.cpp lambda: get_dev_key(prefix, i)
+pub fn dev_key(dev_key_prefix: str, prefix: str, i: u32) -> bitshares.protocol.PublicKey {
+    dev_public_key("${dev_key_prefix}${prefix}${i}")
+}
+
+pub struct DevKeyInfo {
+    pub private_key: str = ""
+    pub public_key: str = ""
+    pub address: str = ""
+}
+
+/// C++ programs/genesis_util/get_dev_key.cpp: one entry per generated key.
+fn encode_dev_key(k: bitshares.protocol.PrivateKey) -> str {
+    bitshares.utilities.key_to_wif(k)
+}
+
+pub fn dev_key_info(seed: str) -> DevKeyInfo {
+    let k = dev_private_key(seed)
+    let pubkey = dev_public_key(seed)
+    let info = DevKeyInfo {}
+    info.private_key = encode_dev_key(k)
+    info.public_key = bitshares.protocol.PublicKey.to_string(pubkey)
+    info.address = bitshares.protocol.Address.to_string(bitshares.protocol.Address.from_public_key(pubkey))
+    info
+}
+
+/// Parse a get_dev_key argument: "suffix" or "suffix<start>:<end>".
+/// Returns (suffix_part, start, end, has_range).
+pub fn parse_dev_key_arg(arg: str) -> (str, i64, i64, bool) {
+    let dash_at = try { arg.rfind("-")? } catch { std.NotFound { .. } => return (arg.clone(), -1i64, -1i64, false) }
+    let lhs = arg[0..(dash_at + 1)].clone()
+    let rhs = arg[(dash_at + 1)..].clone()
+    let colon_at = try { rhs.find(":")? } catch { std.NotFound { .. } => return (arg.clone(), -1i64, -1i64, false) }
+    let start_s = rhs[0..colon_at].trim()
+    let end_s = rhs[(colon_at + 1)..].trim()
+    let lep: i64 = (std.num.parse_u64(start_s) ?? 0).to_i64()
+    let rep: i64 = (std.num.parse_u64(end_s) ?? 0).to_i64()
+    (lhs, lep, rep, true)
+}
+
+/// C++ get_dev_key main loop: prefix + suffix (+ index for ranges).
+pub fn generate_dev_keys(dev_key_prefix: str, args: Vec<str>) -> Vec<DevKeyInfo> {
+    let out: Vec<DevKeyInfo> = []
+    for arg in args {
+        let (prefix, lep, rep, has_range) = parse_dev_key_arg(arg.clone())
+        if has_range {
+            let k = lep
+            while k < rep {
+                out.push(dev_key_info("${dev_key_prefix}${prefix}${k}"))
+                k += 1
+            }
+        } else {
+            out.push(dev_key_info("${dev_key_prefix}${arg}"))
+        }
+    }
+    out
+}
+
 pub fn genesis_update(genesis: bitshares.chain.GenesisStateType) -> bitshares.chain.GenesisStateType {
     let updated = genesis.clone()
     updated.initial_chain_id = updated.compute_chain_id()
     updated
+}
+
+/// C++ programs/genesis_util/genesis_update.cpp: append dev accounts/balances and
+/// rewrite the active witness account keys with dev keys.
+pub fn genesis_update_dev(
+    genesis: bitshares.chain.GenesisStateType,
+    dev_key_prefix: str,
+    dev_account_prefix: str,
+    dev_account_count: u32,
+    dev_balance_count: u32,
+    dev_balance_amount: i64
+) -> bitshares.chain.GenesisStateType fails { bitshares.protocol.AssertionFailed } {
+    let g = genesis.clone()
+
+    let i: u32 = 0
+    while i < dev_account_count {
+        let acct = bitshares.chain.InitialAccountType {}
+        acct.name = "${dev_account_prefix}${i}"
+        acct.owner_key = dev_key(dev_key_prefix.clone(), "owner-", i)
+        acct.active_key = dev_key(dev_key_prefix.clone(), "active-", i)
+        acct.is_lifetime_member = false
+        g.initial_accounts.push(acct)
+        i += 1
+    }
+
+    let b: u32 = 0
+    while b < dev_balance_count {
+        let bal = bitshares.chain.InitialBalanceType {}
+        let pk = dev_key(dev_key_prefix.clone(), "balance-", b)
+        bal.owner = bitshares.protocol.Address.from_public_key(pk)
+        bal.asset_symbol = "CORE".clone()
+        bal.amount = dev_balance_amount
+        g.initial_balances.push(bal)
+        b += 1
+    }
+
+    // name -> index into initial_accounts
+    let wi: u32 = 0
+    while wi < g.initial_active_witnesses.to_u32() && wi < g.initial_witness_candidates.len().to_u32() {
+        let wit = g.initial_witness_candidates[wi.to_u64()].clone()
+        let owner_name = wit.owner_name.clone()
+        if owner_name.len() < 4 || owner_name[0..4] != "init" {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+                "need initial_active_witnesses init accounts as first entries in initial_active_witnesses")
+        }
+        let found: i64 = -1i64
+        let ai: u64 = 0
+        while ai < g.initial_accounts.len() {
+            let a = g.initial_accounts[ai]
+            if a.name == owner_name { found = ai.to_i64() }
+            ai += 1
+        }
+        if found >= 0 {
+            let acct = g.initial_accounts[found.to_u64()].clone()
+            acct.owner_key = dev_key(dev_key_prefix.clone(), "wit-owner-", wi)
+            acct.active_key = dev_key(dev_key_prefix.clone(), "wit-active-", wi)
+            g.initial_accounts[found.to_u64()] = acct
+            let w = g.initial_witness_candidates[wi.to_u64()].clone()
+            w.block_signing_key = dev_key(dev_key_prefix.clone(), "wit-block-signing-", wi)
+            g.initial_witness_candidates[wi.to_u64()] = w
+        }
+        wi += 1
+    }
+    g
 }
 
 pub fn main() -> u8 { 0 }

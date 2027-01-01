@@ -674,3 +674,48 @@ test "witness plugin block production gating follows C++ conditions" {
     let r6 = p.maybe_produce_block_checked(mut db, db.get_slot_time(1).sec_since_epoch)
     assert cond_name(r6.0) == "no_network"
 }
+
+test "snapshot plugin option validation and snapshot-at-time" {
+    // C++: snapshot-at-block / snapshot-at-time require snapshot-to
+    let bad = bitshares.snapshot.SnapshotPlugin {}
+    let o: Map<str, str> = Map.new()
+    o.insert("snapshot-at-block", "100")
+    bad.plugin_initialize(o)
+    assert bad.config_error.contains("Must specify snapshot-to")
+    assert !bad.is_enabled()
+    // with snapshot-to it is enabled and fires on the block boundary
+    let p = bitshares.snapshot.SnapshotPlugin {}
+    let o2: Map<str, str> = Map.new()
+    o2.insert("snapshot-at-block", "3")
+    o2.insert("snapshot-to", "snap.json")
+    p.plugin_initialize(o2)
+    assert p.config_error.len() == 0
+    assert p.is_enabled()
+    let db = bitshares.chain.Database.new()
+    // block_num is derived from the first four bytes of `previous` (num + 1)
+    let b2 = bitshares.protocol.SignedBlock {}
+    b2.header.header.previous = bitshares.protocol.Ripemd160 { bytes: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let r1 = p.check_snapshot(db.clone(), b2)
+    assert r1 is .None
+    let b3 = bitshares.protocol.SignedBlock {}
+    b3.header.header.previous = bitshares.protocol.Ripemd160 { bytes: [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let r2 = p.check_snapshot(db.clone(), b3)
+    assert r2 is .Some(_)
+    assert p.snapshots_created == 1
+    // snapshot-at-time parses ISO timestamps
+    let t = bitshares.snapshot.SnapshotPlugin {}
+    let o3: Map<str, str> = Map.new()
+    o3.insert("snapshot-to", "snap.json")
+    o3.insert("snapshot-at-time", "2020-01-01T00:00:00")
+    t.plugin_initialize(o3)
+    assert t.config_error.len() == 0
+    assert t.has_snapshot_time
+    assert t.snapshot_time.sec_since_epoch == 1577836800
+    // invalid snapshot-at-time is reported
+    let badt = bitshares.snapshot.SnapshotPlugin {}
+    let o4: Map<str, str> = Map.new()
+    o4.insert("snapshot-to", "snap.json")
+    o4.insert("snapshot-at-time", "not-a-time")
+    badt.plugin_initialize(o4)
+    assert badt.config_error.contains("invalid snapshot-at-time")
+}

@@ -12,11 +12,14 @@ test "program entry helpers" {
 }
 
 test "genesis util address and key helpers" {
-    let h = [0u8; 20]
-    let addr = bitshares.protocol.Address.from_bytes(h)
-    let text = bitshares.protocol.Address.to_string(addr)
-    match bitshares.programs.genesis_util.convert_address(text) {
-        .Some(s) => assert s == text,
+    // convert_address converts a PTS/BTC base58 address to a graphene address
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 9
+    let pk = match bitshares.protocol.secp256k1_public_key(sk) { .Some(k) => k, .None => bitshares.protocol.PublicKey {} }
+    let pts = bitshares.protocol.PtsAddress.from_public_key(pk, true, bitshares.protocol.PtsAddress.default_version())
+    let pts_text = bitshares.protocol.PtsAddress.to_string(pts)
+    match bitshares.programs.genesis_util.convert_address(pts_text) {
+        .Some(s) => assert s.starts_with("BTS"),
         .None => assert false,
     }
     let key = bitshares.wallet.derive_private_key("dev".clone(), 1)
@@ -36,4 +39,85 @@ test "network mapper tracks nodes" {
     mapper.add("node2".clone())
     assert mapper.nodes.len() == 2
     assert mapper.reachable_count() == 0
+}
+
+test "genesis util dev keys and address conversion" {
+    // get_dev_key: dev key derived from sha256(prefix + suffix)
+    let info = bitshares.programs.genesis_util.dev_key_info("devkey-owner-0")
+    assert info.private_key.len() > 20
+    assert info.public_key.len() > 20
+    assert info.address.starts_with("BTS")
+    // the generated wif round-trips to the same public key
+    match bitshares.utilities.wif_to_key(info.private_key) {
+        .Some(k) => {
+            let pk = bitshares.wallet.private_key_to_public_key(k)
+            assert bitshares.protocol.PublicKey.to_string(pk) == info.public_key
+        },
+        .None => assert false,
+    }
+    // range argument parsing: "wit-block-signing-0:3" -> suffix + 3 keys
+    let (suffix, lep, rep, has_range) = bitshares.programs.genesis_util.parse_dev_key_arg("wit-block-signing-0:3")
+    assert has_range
+    assert suffix == "wit-block-signing-"
+    assert lep == 0
+    assert rep == 3
+    let keys = bitshares.programs.genesis_util.generate_dev_keys("devkey-".clone(), ["owner-1:4".clone(), "active-7".clone()])
+    assert keys.len() == 4
+    assert keys[0].private_key != keys[1].private_key
+    // plain suffix without a range uses prefix+suffix directly
+    let single = bitshares.programs.genesis_util.generate_dev_keys("devkey-".clone(), ["active-7".clone()])
+    assert single.len() == 1
+    assert single[0].public_key == bitshares.programs.genesis_util.dev_key("devkey-".clone(), "active-", 7).to_string()
+    // PTS address -> graphene address
+    let sk: [u8; 32] = [0; 32]
+    sk[31] = 5
+    let pk = match bitshares.protocol.secp256k1_public_key(sk) { .Some(k) => k, .None => bitshares.protocol.PublicKey {} }
+    let pts = bitshares.protocol.PtsAddress.from_public_key(pk, true, bitshares.protocol.PtsAddress.default_version())
+    let pts_str = bitshares.protocol.PtsAddress.to_string(pts)
+    let converted = bitshares.programs.genesis_util.convert_address(pts_str)
+    assert converted is .Some(_)
+    let expected = bitshares.protocol.Address.to_string(bitshares.protocol.Address.from_pts_address(pts))
+    match converted {
+        .Some(v) => assert v == expected,
+        .None => assert false,
+    }
+    assert bitshares.programs.genesis_util.convert_address("not-an-address") is .None
+}
+
+test "genesis update adds dev accounts balances and witness keys" {
+    let g = bitshares.chain.GenesisStateType {}
+    g.initial_active_witnesses = 1
+    let wit0 = bitshares.chain.InitialWitnessType {}
+    wit0.owner_name = "init0".clone()
+    g.initial_witness_candidates = [wit0]
+    let a0 = bitshares.chain.InitialAccountType {}
+    a0.name = "init0".clone()
+    g.initial_accounts = [a0]
+    // dev account 1 (2 keys) + witness keys for init0 (3 keys)
+    let updated = bitshares.programs.genesis_util.genesis_update_dev(g, "devkey-".clone(), "devacct".clone(), 1, 0, 0)?
+    assert updated.initial_accounts.len() == 2
+    assert updated.initial_accounts[1].name == "devacct0"
+    // witness dev keys were written (non-zero public keys)
+    let mut_zero = true
+    for b in updated.initial_witness_candidates[0].block_signing_key.bytes { if b != 0 { mut_zero = false } }
+    assert !mut_zero
+    let mut_owner_zero = true
+    for b in updated.initial_accounts[0].owner_key.bytes { if b != 0 { mut_owner_zero = false } }
+    assert !mut_owner_zero
+    // non-init witness account name is rejected
+    let g2 = bitshares.chain.GenesisStateType {}
+    g2.initial_active_witnesses = 1
+    let bad = bitshares.chain.InitialWitnessType {}
+    bad.owner_name = "bob".clone()
+    g2.initial_witness_candidates = [bad]
+    let b = bitshares.chain.InitialAccountType {}
+    b.name = "bob".clone()
+    g2.initial_accounts = [b]
+    let refused = try {
+        let _ = bitshares.programs.genesis_util.genesis_update_dev(g2, "devkey-".clone(), "devacct".clone(), 0, 0, 0)?
+        false
+    } catch {
+        bitshares.protocol.AssertionFailed { .. } => true,
+    }
+    assert refused
 }

@@ -12,6 +12,8 @@ pub struct SnapshotPlugin {
     pub last_block: u32 = 0
     pub last_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec { sec_since_epoch: 1 }
     pub snapshots_created: u64 = 0
+    pub has_snapshot_time: bool = false
+    pub config_error: str = ""
 }
 
 pub fn SnapshotPlugin.plugin_name(_p: SnapshotPlugin) -> str { "snapshot" }
@@ -19,11 +21,42 @@ pub fn SnapshotPlugin.plugin_description(_p: SnapshotPlugin) -> str { "Create sn
 pub fn SnapshotPlugin.plugin_initialize(mut p: SnapshotPlugin, options: Map<str, str>) {
     if options.lookup_str("snapshot-dir") is .Some(v) { p.snapshot_dir = v.clone() }
     if options.lookup_str("snapshot-to") is .Some(v) { p.destination = v.clone() }
-    if options.lookup_str("snapshot-at-block") is .Some(v) {
-        p.snapshot_block = (std.num.parse_u64(v) ?? 0).to_u32()
-        p.has_snapshot_block = true
+    let have_block = options.lookup_str("snapshot-at-block") is .Some(_)
+    let have_time = options.lookup_str("snapshot-at-time") is .Some(_)
+    // C++ snapshot_plugin::plugin_initialize:
+    //   FC_ASSERT( options.count(OPT_DEST) > 0, "Must specify snapshot-to in addition to..." )
+    if (have_block || have_time) && p.destination.len() == 0 {
+        p.config_error = "Must specify snapshot-to in addition to snapshot-at-block or snapshot-at-time!".clone()
+        p.initialized = true
+        return
+    }
+    match options.lookup_str("snapshot-at-block") {
+        .Some(v) => {
+            p.snapshot_block = (std.num.parse_u64(v) ?? 0).to_u32()
+            p.has_snapshot_block = true
+        },
+        .None => (),
+    }
+    match options.lookup_str("snapshot-at-time") {
+        .Some(v) => {
+            let parsed: Option<bitshares.protocol.TimePointSec> = try {
+                Option.Some(bitshares.protocol.TimePointSec.from_iso_string(v)?)
+            } catch {
+                bitshares.protocol.AssertionFailed { .. } => Option.None,
+            }
+            match parsed {
+                .Some(t) => { p.snapshot_time = t; p.has_snapshot_time = true },
+                .None => { p.config_error = "invalid snapshot-at-time".clone() },
+            }
+        },
+        .None => (),
     }
     p.initialized = true
+}
+
+pub fn SnapshotPlugin.is_enabled(p: SnapshotPlugin) -> bool {
+    // C++: enabled only when snapshot-at-block or snapshot-at-time is specified
+    p.has_snapshot_block || p.has_snapshot_time
 }
 pub fn SnapshotPlugin.plugin_startup(_p: SnapshotPlugin) -> () {}
 pub fn SnapshotPlugin.plugin_shutdown(_p: SnapshotPlugin) -> () {}
@@ -127,7 +160,7 @@ pub fn SnapshotPlugin.check_snapshot(mut p: SnapshotPlugin, db: bitshares.chain.
     let current = bitshares.protocol.BlockHeader.block_num(block.header.header)
     let current_time = block.header.header.timestamp
     let due = (p.has_snapshot_block && p.last_block < p.snapshot_block && p.snapshot_block <= current)
-        || (p.last_time.sec_since_epoch < p.snapshot_time.sec_since_epoch && p.snapshot_time.sec_since_epoch <= current_time.sec_since_epoch)
+        || (p.has_snapshot_time && p.last_time.sec_since_epoch < p.snapshot_time.sec_since_epoch && p.snapshot_time.sec_since_epoch <= current_time.sec_since_epoch)
     p.last_block = current
     p.last_time = current_time
     if due {
