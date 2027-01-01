@@ -8,15 +8,20 @@ Focus: **what to do next**. Past work is only referenced where it sets up the ne
 cd /workspace/bitshares-core-blood/bitshares-core-blood-code
 export PATH="$HOME/.blood/bin:$PATH"          # blood 0.0.30 lives in ~/.blood/bin
 blood check src/<file>.blood                  # fast type check of one file
-blood test --engine vm .                      # full suite: 248 pass, 2 skipped
+blood test --engine vm .                      # full suite: 250 pass, 2 skipped
 blood test --engine vm tests/<file>.blood     # one file
 blood test --engine vm -k '<name>'            # one test
 ```
 
 - C++ reference tree: `/workspace/bitshares-core-blood/bitshares-core-develop`
 - Blood language guide: `/workspace/bitshares-core-blood/blood-dev/skills/blood/SKILL.md`
-- `clang` is NOT installed → `--engine native` cannot run. Heavy tests must be `@skip("...")`.
-- VM has a hard 50M step cap per test (cannot be raised). Anything doing >100 EC scalar mults (range proofs) must be native-only.
+- `clang` IS installed (19.1.7) and `--engine native` works, but only with `TMPDIR` on an
+  exec-mounted dir (default `/tmp` is `noexec`):
+  `mkdir -p /workspace/.bloodtmp && TMPDIR=/workspace/.bloodtmp blood test --engine native -k 'range proof' .`
+  Confirmed: both Borromean range-proof reference vectors pass natively.
+- VM has a hard 50M step cap per test (cannot be raised). Anything doing >100 EC scalar mults
+  (range proofs) must stay `@skip("...")`: blood 0.0.30 has no native-only test attribute
+  (`@tag`/`@skip` only), and a `@tag("native")` test still runs in the default VM lane.
 
 ### Blood language traps hit while porting
 
@@ -168,9 +173,16 @@ test-suite/golden-vector port.
 - `src/plugins/account_history.blood`: partial operations, tracked accounts,
   extended history by account/registrar, pruning + `max_ops_per_account`
   (C++ `plugins/account_history/`).
-- `src/plugins/market_history_plugin.blood` (372 lines) + `market_history.blood`:
+- `src/plugins/market_history_plugin.blood` (372 lines) + `market_history.blood`: **DONE (core)**
   incremental bucket updates, ticker/order-history aggregation, liquidity pool history,
   time bucket boundaries, limits (C++ `plugins/market_history/`).
+  `on_applied_block` now ports C++ `update_market_histories` (fill_order -> order-history
+  object + rolling retention cut, ticker update, per-bucket create/update/prune, 24 h
+  ticker roll-out via `rollout_ticker_window`); plugin objects live in `Database`
+  (`market_tickers`, `market_buckets`, `order_history_objects`, `market_ticker_meta`,
+  space-5 ids via `Database.next_id`). Still TODO from that C++ function:
+  `update_liquidity_pool_histories` (LP history objects / LP ticker 24 h counters,
+  `lp_ticker_meta_object` roll-out). Test in `tests/plugins_tests.blood`.
 - `src/plugins/api_helper_indexes.blood`: next-object-id tracking, collateral/pool index
   maintenance (the new pure indexes live in `src/db/secondary_indexes.blood`).
 - `src/plugins/grouped_orders.blood`: exact grouping algorithm, price ordering, limits, rounding

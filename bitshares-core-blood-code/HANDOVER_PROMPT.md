@@ -29,13 +29,17 @@ blood test --engine vm tests/bsrm_tests.blood      # one test file
 blood test --engine vm .                           # whole suite
 ```
 
-Baseline right now: **242 passed, 2 skipped, 0 failed**. Keep it that way.
-`blood` is v0.0.28; `blood --help` if you need a new subcommand.
+Baseline right now: **250 passed, 2 skipped, 0 failed**. Keep it that way.
+`blood` is v0.0.30; `blood --help` if you need a new subcommand.
 
 ## Hard constraints
 
-- `clang` is **not installed** → `--engine native` cannot run. Anything heavy must be
-  `@skip("reason")`.
+- `clang` **is installed** (19.1.7) so `--engine native` runs, but it needs an exec-mounted
+  `TMPDIR` (default `/tmp` is `noexec`):
+  `mkdir -p /workspace/.bloodtmp && TMPDIR=/workspace/.bloodtmp blood test --engine native -k 'range proof' .`
+  Both Borromean range-proof reference vectors are verified green there (they stay
+  `@skip`ped because the default VM lane still hits the 50M step cap and blood has no
+  native-only test attribute).
 - The VM has a hard **50M step cap per test** that cannot be raised. Anything doing more than
   ~100 secp256k1 scalar mults (range proofs, big signature batches) is native-only — skip it
   and say why in the skip message.
