@@ -1,0 +1,67 @@
+// Ported from C++ tests/tests/asset_tests.cpp and asset_api_tests.cpp.
+namespace tests.asset
+
+test "asset amount_to_string formats every precision for positive and negative amounts" {
+    let positive: Vec<str> = [
+        "12345", "1234.5", "123.45", "12.345", "1.2345", "0.12345", "0.012345",
+        "0.0012345", "0.00012345", "0.000012345", "0.0000012345", "0.00000012345",
+        "0.000000012345", "0.0000000012345", "0.00000000012345",
+        "0.000000000012345", "0.0000000000012345", "0.00000000000012345",
+        "0.000000000000012345",
+    ]
+    let i: u8 = 0
+    while i < 19 {
+        let obj = bitshares.chain.AssetObject {}
+        obj.precision = i
+        assert obj.amount_to_string(12345) == positive[i.to_u64()]
+        assert obj.amount_to_string(-12345) == "-${positive[i.to_u64()]}"
+        i += 1
+    }
+}
+
+test "asset api holders are ordered by balance and honour the configured limit" {
+    let db = bitshares.chain.Database.new()
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    let core = bitshares.protocol.asset_id(0)
+    let committee = bitshares.protocol.account_id(0)
+    let dan = bitshares.protocol.account_id(1)
+    let bob = bitshares.protocol.account_id(2)
+    let alice = bitshares.protocol.account_id(3)
+    let name_acct = bitshares.chain.AccountObject {}
+    name_acct.id = dan
+    name_acct.name = "dan".clone()
+    db.accounts.insert(dan, name_acct)
+    let nb = bitshares.chain.AccountObject {}
+    nb.id = bob
+    nb.name = "bob".clone()
+    db.accounts.insert(bob, nb)
+    let na = bitshares.chain.AccountObject {}
+    na.id = alice
+    na.name = "alice".clone()
+    db.accounts.insert(alice, na)
+    let nc = bitshares.chain.AccountObject {}
+    nc.id = committee
+    nc.name = "committee-account".clone()
+    db.accounts.insert(committee, nc)
+    db.adjust_balance(committee, bitshares.protocol.Asset.new(1000, core))?
+    db.adjust_balance(dan, bitshares.protocol.Asset.new(100, core))?
+    db.adjust_balance(alice, bitshares.protocol.Asset.new(200, core))?
+    db.adjust_balance(bob, bitshares.protocol.Asset.new(300, core))?
+    let api = bitshares.app.AssetApi { db: db.clone() }
+    let holders = api.get_asset_holders("BTS", 0, 100)?
+    assert holders.len() == 4
+    assert holders[0].name == "committee-account"
+    assert holders[1].name == "bob"
+    assert holders[2].name == "alice"
+    assert holders[3].name == "dan"
+    // C++ test: limit above the configured limit is refused
+    let refused = try {
+        let _ = api.get_asset_holders("BTS", 0, 260)?
+        false
+    } catch {
+        bitshares.protocol.AssertionFailed { .. } => true,
+    }
+    assert refused
+}

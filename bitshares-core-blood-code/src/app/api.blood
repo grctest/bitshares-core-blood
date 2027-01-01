@@ -305,6 +305,7 @@ pub struct AssetHolders {
 
 pub struct AssetApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
+    pub api_limit_get_asset_holders: u32 = 100
 }
 
 fn asset_api_resolve(db: bitshares.chain.Database, symbol_or_id: str) -> bitshares.protocol.ObjectId {
@@ -320,7 +321,11 @@ fn asset_api_resolve(db: bitshares.chain.Database, symbol_or_id: str) -> bitshar
     }
 }
 
-pub fn AssetApi.get_asset_holders(api: AssetApi, asset_symbol_or_id: str, start: u32, limit: u32) -> Vec<AccountAssetBalance> {
+pub fn AssetApi.get_asset_holders(api: AssetApi, asset_symbol_or_id: str, start: u32, limit: u32) -> Vec<AccountAssetBalance> fails { bitshares.protocol.AssertionFailed } {
+    // C++ asset_api::get_asset_holders: FC_ASSERT( limit <= configured_limit )
+    if limit > api.api_limit_get_asset_holders {
+        fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "limit can not be greater than configured limit")
+    }
     let aid = asset_api_resolve(api.db, asset_symbol_or_id)
     let all: Vec<AccountAssetBalance> = []
     let ids = api.db.account_balances.keys()

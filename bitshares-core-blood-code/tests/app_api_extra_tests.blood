@@ -94,13 +94,13 @@ fn hx_nib(c: u8) -> u8 {
 test "asset api holders queries" {
     let db = funded_db()?
     let api = bitshares.app.AssetApi { db: db }
-    let holders = api.get_asset_holders("BTS", 0, 10)
+    let holders = api.get_asset_holders("BTS", 0, 10)?
     assert holders.len() == 1
     assert holders[0].name == "committee-account"
     assert holders[0].amount == 1_000_000
     assert api.get_asset_holders_count("BTS") == 1
     assert api.get_all_asset_holders().len() == 1
-    assert api.get_asset_holders("BTS", 1, 10).len() == 0
+    assert api.get_asset_holders("BTS", 1, 10)?.len() == 0
 }
 
 test "orders and custom operations apis" {
