@@ -1,0 +1,99 @@
+// Ported from C++ tests/tests/database_tests.cpp
+namespace tests.database
+
+test "undo rolls back created objects and reuses their ids" {
+    let db = bitshares.chain.Database.new()
+    let ses = db.start_undo_session()
+    let bal = bitshares.chain.AccountBalanceObject {}
+    bal.owner = bitshares.protocol.account_id(1)
+    bal.asset_type = bitshares.protocol.asset_id(0)
+    bal.balance = 77
+    bal.id = db.next_id(2, 5)
+    let id1 = bal.id
+    db.account_balances.insert(id1, bal)
+    // abandon the changes
+    db.undo_undo_session()
+    assert db.account_balances.lookup(id1) is .None
+    // a new session allocates the same id again (C++ undo_test)
+    let _ = db.start_undo_session()
+    let bal2 = bitshares.chain.AccountBalanceObject {}
+    bal2.id = db.next_id(2, 5)
+    assert bal2.id == id1
+    assert db.undo_session_size() == 1
+}
+
+test "merge keeps the changes made in the session" {
+    let db = bitshares.chain.Database.new()
+    let _ = db.start_undo_session()
+    let owner = bitshares.protocol.account_id(0)
+    db.adjust_balance(owner, bitshares.protocol.Asset.new(42, bitshares.protocol.asset_id(0)))?
+    db.merge_undo_session()
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 42
+    assert db.undo_session_size() == 0
+}
+
+test "nested undo sessions unwind in order" {
+    let db = bitshares.chain.Database.new()
+    let owner = bitshares.protocol.account_id(0)
+    db.adjust_balance(owner, bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0)))?
+    let _ = db.start_undo_session()
+    db.adjust_balance(owner, bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(0)))?
+    let _ = db.start_undo_session()
+    db.adjust_balance(owner, bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)))?
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 111
+    // undo the inner session only
+    db.undo_undo_session()
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 110
+    // undo the outer session
+    db.undo_undo_session()
+    assert db.get_balance(owner, bitshares.protocol.asset_id(0)).amount == 100
+}
+
+test "required approval index tracks required and available approvals" {
+    // Ported from C++ database_tests.cpp required_approval_index_test
+    let alice = bitshares.protocol.account_id(10)
+    let bob = bitshares.protocol.account_id(11)
+    let agnetha = bitshares.protocol.account_id(12)
+    let benny = bitshares.protocol.account_id(13)
+    let charlie = bitshares.protocol.account_id(14)
+    let idx = bitshares.db.RequiredApprovalIndex.new()
+    let prop = bitshares.chain.ProposalObject {}
+    prop.id = bitshares.protocol.ObjectId { number: (1u64 << 56) | (7u64 << 48) | 1u64 }
+    prop.proposer = bitshares.protocol.account_id(0)
+    prop.required_active_approvals = [alice]
+    prop.required_owner_approvals = [agnetha]
+    idx.add_proposal(prop)
+    assert idx.account_to_required_approvals.len() == 2
+    assert idx.get_proposals(alice).len() == 1
+    assert idx.get_proposals(agnetha).len() == 1
+    // add available approvals (object_modified)
+    let prop2 = prop.clone()
+    prop2.available_active_approvals = [bob]
+    prop2.available_owner_approvals = [benny]
+    idx.update_proposal(prop, prop2)
+    assert idx.account_to_required_approvals.len() == 4
+    assert idx.get_proposals(bob).len() == 1
+    assert idx.get_proposals(benny).len() == 1
+    // swap approvals: bob/benny out, charlie/carlos in
+    let carlos = bitshares.protocol.account_id(15)
+    let prop3 = prop2.clone()
+    prop3.available_active_approvals = [charlie]
+    prop3.available_owner_approvals = [carlos]
+    idx.update_proposal(prop2, prop3)
+    assert idx.account_to_required_approvals.len() == 4
+    assert idx.get_proposals(charlie).len() == 1
+    assert idx.get_proposals(carlos).len() == 1
+    assert idx.get_proposals(bob).len() == 0
+    assert idx.account_to_required_approvals.lookup(bob) is .None
+    // clear all approvals -> only the required ones remain
+    let prop4 = prop3.clone()
+    prop4.available_active_approvals = []
+    prop4.available_owner_approvals = []
+    idx.update_proposal(prop3, prop4)
+    assert idx.account_to_required_approvals.len() == 2
+    assert idx.get_proposals(alice).len() == 1
+    assert idx.get_proposals(agnetha).len() == 1
+    // remove the proposal entirely
+    idx.remove_proposal(prop4)
+    assert idx.account_to_required_approvals.len() == 0
+}

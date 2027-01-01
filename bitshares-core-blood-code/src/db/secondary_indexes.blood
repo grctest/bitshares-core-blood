@@ -203,6 +203,8 @@ fn rai_remove_from(mut list: Vec<bitshares.protocol.ObjectId>, id: bitshares.pro
     }
 }
 
+/// C++ required_approval_index::object_inserted: required *and* available
+/// approvals are indexed (see bitshares-core issue #1719).
 pub fn RequiredApprovalIndex.add_proposal(
     mut idx: RequiredApprovalIndex,
     p: bitshares.chain.ProposalObject
@@ -217,32 +219,53 @@ pub fn RequiredApprovalIndex.add_proposal(
         rai_push_unique(mut list, p.id)
         idx.account_to_required_approvals.insert(a, list)
     }
+    for a in p.available_active_approvals {
+        let list = idx.account_to_required_approvals.lookup(a) ?? []
+        rai_push_unique(mut list, p.id)
+        idx.account_to_required_approvals.insert(a, list)
+    }
+    for a in p.available_owner_approvals {
+        let list = idx.account_to_required_approvals.lookup(a) ?? []
+        rai_push_unique(mut list, p.id)
+        idx.account_to_required_approvals.insert(a, list)
+    }
 }
 
+fn rai_remove_one(mut idx: RequiredApprovalIndex, a: bitshares.protocol.ObjectId, proposal: bitshares.protocol.ObjectId) {
+    match idx.account_to_required_approvals.lookup(a) {
+        .Some(list) => {
+            let l = list
+            rai_remove_from(mut l, proposal)
+            // C++ `remove()` erases the map entry when the set becomes empty
+            if l.len() == 0 {
+                let _ = idx.account_to_required_approvals.remove(a)
+            } else {
+                idx.account_to_required_approvals.insert(a, l)
+            }
+        },
+        .None => (),
+    }
+}
+
+/// C++ required_approval_index::object_removed
 pub fn RequiredApprovalIndex.remove_proposal(
     mut idx: RequiredApprovalIndex,
     p: bitshares.chain.ProposalObject
 ) -> () {
-    for a in p.required_active_approvals {
-        match idx.account_to_required_approvals.lookup(a) {
-            .Some(list) => {
-                let l = list
-                rai_remove_from(mut l, p.id)
-                idx.account_to_required_approvals.insert(a, l)
-            },
-            .None => (),
-        }
-    }
-    for a in p.required_owner_approvals {
-        match idx.account_to_required_approvals.lookup(a) {
-            .Some(list) => {
-                let l = list
-                rai_remove_from(mut l, p.id)
-                idx.account_to_required_approvals.insert(a, l)
-            },
-            .None => (),
-        }
-    }
+    for a in p.required_active_approvals { rai_remove_one(mut idx, a, p.id) }
+    for a in p.required_owner_approvals { rai_remove_one(mut idx, a, p.id) }
+    for a in p.available_active_approvals { rai_remove_one(mut idx, a, p.id) }
+    for a in p.available_owner_approvals { rai_remove_one(mut idx, a, p.id) }
+}
+
+/// C++ required_approval_index::insert_or_remove_delta (about_to_modify + object_modified)
+pub fn RequiredApprovalIndex.update_proposal(
+    mut idx: RequiredApprovalIndex,
+    before: bitshares.chain.ProposalObject,
+    after: bitshares.chain.ProposalObject
+) -> () {
+    idx.remove_proposal(before)
+    idx.add_proposal(after)
 }
 
 pub fn RequiredApprovalIndex.get_proposals(
