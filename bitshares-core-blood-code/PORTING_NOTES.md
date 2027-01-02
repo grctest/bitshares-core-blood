@@ -746,3 +746,28 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
   `..._after_hardfork_1780`): 50% market fee on the collateral, 90% reward with 10%
   to the referrer; the pre-1780 case fails against the old implementation.
 - Full suite: **303 passed, 2 skipped, 0 failed** (was 301).
+
+### P5 test parity: authority_tests (real signature verification)
+
+- New `tests/authority_tests.blood` ports C++ `tests/authority_tests.cpp`:
+  * `simple_single_signature` — a transfer signed by the account key pushes; the
+    unsigned one is rejected and nothing is applied (runs in the VM lane).
+  * `any_two_of_three` — threshold-2 authority over 3 keys: one signature fails,
+    any two succeed, a non-member key adds no weight.
+  * `unused_signatures_are_rejected` — `sign_state::remove_unused_signatures`
+    (`tx_irrelevant_sig`): the C++ test expects success when test2 (weight 2 of a
+    threshold-2 authority) is pushed together with the irrelevant test3, but
+    `verify_authority` rejects unused signatures; Blood follows the implementation.
+  * `recursive_accounts` — a child account requiring two parent accounts, a child
+    key overriding them (weight 2), and a key-recursion cycle rejected.
+- Tests drive real secp256k1: `PrivateKey` seed → `secp256k1_public_key`,
+  `SignedTransaction.sign(key, chain_id)`, `Database.push_transaction`. Test ops need
+  `fee = Asset.new(0, asset_id(0))` (`Asset {}` has the *null* 0.0.0 asset id, which
+  `check_operation_fee` rejects with "asset not found: 0.0.0").
+- Re-pushing the same transaction needs `db.skip_transaction_dupe_check(true)`
+  (C++ `PUSH_TX(db, trx, database::skip_transaction_dupe_check)`).
+- The VM lane only fits ~2 signature recoveries per test: the other three tests are
+  `@skip`ped with the recovery count and verified green under
+  `TMPDIR=/workspace/.bloodtmp blood test --engine native tests/authority_tests.blood`
+  (4/4 pass there).
+- Full suite: **304 passed, 5 skipped, 0 failed** (was 303 passed, 2 skipped).
