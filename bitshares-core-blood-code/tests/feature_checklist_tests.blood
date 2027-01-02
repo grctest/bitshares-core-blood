@@ -393,6 +393,7 @@ test "htlc extend then maintenance refund" {
     let from = bitshares.protocol.account_id(0)
     let to = bitshares.protocol.account_id(1)
     fund_core(mut db, from, 100_000)?
+    db.global_property.parameters.extensions.updatable_htlc_options = .Some(bitshares.protocol.HtlcOptions {})
     let h = bitshares.protocol.HtlcCreateOperation {}
     h.from = from
     h.to = to

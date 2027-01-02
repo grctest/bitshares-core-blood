@@ -1,0 +1,167 @@
+// Ported from C++ tests/htlc_tests.cpp: HTLC create / redeem / extend / refund
+// with the committee htlc options and the preimage hash check.
+namespace tests.htlc
+
+fn zero_fees(mut db: bitshares.chain.Database) {
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+}
+
+fn fund(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, amount: i64) fails { bitshares.chain.ChainError, std.Overflow } {
+    db.adjust_balance(acct, bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0)))?
+}
+
+fn enable_htlc(mut db: bitshares.chain.Database) {
+    db.global_property.parameters.extensions.updatable_htlc_options = .Some(bitshares.protocol.HtlcOptions {})
+}
+
+fn sha256_preimage(preimage: Vec<u8>) -> bitshares.protocol.HtlcHash {
+    .Sha256(bitshares.protocol.HtlcAlgoSha256 { hash: std.crypto.sha256(preimage.view_of()) })
+}
+
+fn create_op(
+    from: bitshares.protocol.ObjectId,
+    to: bitshares.protocol.ObjectId,
+    amount: i64,
+    preimage: Vec<u8>,
+    claim_period_seconds: u32
+) -> bitshares.protocol.HtlcCreateOperation {
+    let op = bitshares.protocol.HtlcCreateOperation {}
+    op.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    op.from = from
+    op.to = to
+    op.amount = bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(0))
+    op.preimage_size = preimage.len().to_u16()
+    op.claim_period_seconds = claim_period_seconds
+    op.preimage_hash = sha256_preimage(preimage)
+    op
+}
+
+fn redeem_op(htlc_id: bitshares.protocol.ObjectId, redeemer: bitshares.protocol.ObjectId, preimage: Vec<u8>) -> bitshares.protocol.HtlcRedeemOperation {
+    let op = bitshares.protocol.HtlcRedeemOperation {}
+    op.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    op.htlc_id = htlc_id
+    op.redeemer = redeemer
+    op.preimage = preimage.clone()
+    op
+}
+
+fn apply_fails(mut db: bitshares.chain.Database, op: bitshares.protocol.Operation) -> bool {
+    let failed = false
+    try {
+        let _ = db.apply_operation(op)?
+    } catch {
+        bitshares.chain.ChainError { .. } => { failed = true },
+        bitshares.protocol.AssertionFailed { .. } => { failed = true },
+        std.DivByZero { .. } => { failed = true },
+        std.Overflow { .. } => { failed = true },
+    }
+    failed
+}
+
+/// C++ `htlc_fulfilled`: the recipient redeems with the preimage and receives the
+/// escrowed funds.
+test "htlc is fulfilled by the matching preimage" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    enable_htlc(mut db)
+    let from = bitshares.protocol.account_id(0)
+    let to = bitshares.protocol.account_id(1)
+    fund(mut db, from, 500_000)?
+    let preimage: Vec<u8> = [1, 2, 3, 4]
+    let res = db.apply_operation(.HtlcCreate(create_op(from, to, 100_000, preimage, 1000)))?
+    let hid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    assert db.get_balance(from, bitshares.protocol.asset_id(0)).amount == 400_000
+    // A wrong preimage does not redeem (C++ htlc_redeem_visitor).
+    let wrong: Vec<u8> = [9, 9, 9, 9]
+    assert apply_fails(mut db, .HtlcRedeem(redeem_op(hid, to, wrong)))
+    assert db.htlc_objects.len() == 1
+    // The right preimage pays the recipient.
+    let _ = db.apply_operation(.HtlcRedeem(redeem_op(hid, to, preimage)))?
+    assert db.get_balance(to, bitshares.protocol.asset_id(0)).amount == 100_000
+    assert db.htlc_objects.len() == 0
+}
+
+/// C++ `htlc_hf_bsip64`: every HTLC hash variant is verified against the preimage.
+test "htlc hash variants are verified" {
+    let preimage: Vec<u8> = [7, 8, 9]
+    let digest = preimage.view_of()
+    let sha256_hash: bitshares.protocol.HtlcHash = .Sha256(bitshares.protocol.HtlcAlgoSha256 { hash: std.crypto.sha256(digest) })
+    let ripemd_hash: bitshares.protocol.HtlcHash = .Ripemd160(bitshares.protocol.HtlcAlgoRipemd160 { hash: bitshares.protocol.ripemd160(digest) })
+    let sha1_hash: bitshares.protocol.HtlcHash = .Sha1(bitshares.protocol.HtlcAlgoSha1 { hash: bitshares.protocol.sha1(digest) })
+    let hash160_hash: bitshares.protocol.HtlcHash = .Hash160(bitshares.protocol.HtlcAlgoHash160 { hash: bitshares.protocol.hash160(digest) })
+    assert sha256_hash.verify(preimage)
+    assert ripemd_hash.verify(preimage)
+    assert sha1_hash.verify(preimage)
+    assert hash160_hash.verify(preimage)
+    let other: Vec<u8> = [7, 8, 10]
+    assert !sha256_hash.verify(other)
+    assert !ripemd_hash.verify(other)
+    assert !sha1_hash.verify(other)
+    assert !hash160_hash.verify(other)
+}
+
+/// C++ `htlc_tests.cpp` setup: creating an HTLC needs the committee htlc options,
+/// and the timeout / preimage length are bounded by them.
+test "htlc create enforces the committee options" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    let from = bitshares.protocol.account_id(0)
+    let to = bitshares.protocol.account_id(1)
+    fund(mut db, from, 500_000)?
+    let preimage: Vec<u8> = [1, 2, 3, 4]
+    // No committee htlc options configured: creation is refused.
+    assert apply_fails(mut db, .HtlcCreate(create_op(from, to, 100_000, preimage, 1000)))
+    enable_htlc(mut db)
+    // The timeout may not exceed max_timeout_secs.
+    assert apply_fails(mut db, .HtlcCreate(create_op(from, to, 100_000, preimage, 200_000)))
+    // The preimage may not exceed max_preimage_size.
+    let big: Vec<u8> = []
+    let i: u64 = 0
+    while i < 2000 {
+        big.push(1)
+        i += 1
+    }
+    assert apply_fails(mut db, .HtlcCreate(create_op(from, to, 100_000, big, 1000)))
+    // A valid create goes through.
+    let _ = db.apply_operation(.HtlcCreate(create_op(from, to, 100_000, preimage, 1000)))?
+    assert db.htlc_objects.len() == 1
+}
+
+/// C++ `htlc_tests.cpp` extend limits and `htlc_expires` refund.
+test "htlc extension is bounded and expiry refunds" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    enable_htlc(mut db)
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1000 }
+    let from = bitshares.protocol.account_id(0)
+    let to = bitshares.protocol.account_id(1)
+    fund(mut db, from, 500_000)?
+    let preimage: Vec<u8> = [1, 2, 3, 4]
+    let res = db.apply_operation(.HtlcCreate(create_op(from, to, 100_000, preimage, 1000)))?
+    let hid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+
+    // Extending past max_timeout_secs (86400) from now is refused.
+    let far = bitshares.protocol.HtlcExtendOperation {}
+    far.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    far.htlc_id = hid
+    far.update_issuer = from
+    far.seconds_to_add = 100_000
+    assert apply_fails(mut db, .HtlcExtend(far))
+    // A reasonable extension works.
+    let ext = bitshares.protocol.HtlcExtendOperation {}
+    ext.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    ext.htlc_id = hid
+    ext.update_issuer = from
+    ext.seconds_to_add = 100
+    let _ = db.apply_operation(.HtlcExtend(ext))?
+    let obj = db.htlc_objects.lookup(hid) ?? bitshares.chain.HtlcObject {}
+    assert obj.conditions.expiration.sec_since_epoch == 2100
+
+    // Past the expiration the HTLC is refunded to its creator.
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 2200 }
+    db.clear_expired_htlcs()?
+    assert db.htlc_objects.len() == 0
+    assert db.get_balance(from, bitshares.protocol.asset_id(0)).amount == 500_000
+}

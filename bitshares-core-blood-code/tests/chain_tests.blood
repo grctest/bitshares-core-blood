@@ -111,12 +111,17 @@ test "htlc create and redeem releases funds" {
     let from = bitshares.protocol.account_id(0)
     let to = bitshares.protocol.account_id(1)
     fund(mut db, from, 500_000)?
+    // C++ requires the committee to have enabled HTLCs.
+    db.global_property.parameters.extensions.updatable_htlc_options = .Some(bitshares.protocol.HtlcOptions {})
     let op = bitshares.protocol.HtlcCreateOperation {}
     op.from = from
     op.to = to
     op.amount = bitshares.protocol.Asset.new(100_000, bitshares.protocol.asset_id(0))
     op.preimage_size = 4
     op.claim_period_seconds = 1000
+    // The HTLC stores the preimage hash; redeem must supply the matching preimage.
+    let preimage: Vec<u8> = [1, 2, 3, 4]
+    op.preimage_hash = .Sha256(bitshares.protocol.HtlcAlgoSha256 { hash: std.crypto.sha256(preimage.view_of()) })
     let res = db.apply_operation(.HtlcCreate(op))?
     let hid = match res { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId { number: 0 } }
     assert db.get_balance(from, bitshares.protocol.asset_id(0)).amount == 400_000

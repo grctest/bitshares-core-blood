@@ -106,3 +106,115 @@ pub struct HtlcRefundOperation {
     pub htlc_preimage_size: u16 = 0
 }
 pub fn HtlcRefundOperation.fee_payer(op: HtlcRefundOperation) -> ObjectId { op.to }
+
+/// SHA-1 (FIPS 180-4). Needed for the HTLC preimage hash variants.
+@overflow(wrap)
+pub fn sha1(data: [u8]) -> [u8; 20] {
+    let msg: Vec<u8> = []
+    for b in data { msg.push(b) }
+    let bit_len: u64 = data.len.wrapping_mul(8)
+    msg.push(0x80u8)
+    while (msg.len() % 64) != 56 { msg.push(0u8) }
+    for i in 0..8u64 {
+        msg.push(((bit_len >> (56 - i * 8)) & 0xff).to_u8())
+    }
+
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+
+    let off: u64 = 0
+    while off < msg.len() {
+        let w: [u32; 80] = [0u32; 80]
+        for i in 0..16u64 {
+            let p = off + i * 4
+            w[i] = (msg[p].to_u32() << 24)
+                | (msg[p + 1].to_u32() << 16)
+                | (msg[p + 2].to_u32() << 8)
+                | msg[p + 3].to_u32()
+        }
+        for i in 16..80u64 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1u32)
+        }
+
+        let a: u32 = h0
+        let b: u32 = h1
+        let c: u32 = h2
+        let d: u32 = h3
+        let e: u32 = h4
+        for i in 0..80u64 {
+            let f: u32 = 0u32
+            let k: u32 = 0u32
+            if i < 20 {
+                f = (b & c) | (~b & d)
+                k = 0x5A827999u32
+            } else if i < 40 {
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1u32
+            } else if i < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDCu32
+            } else {
+                f = b ^ c ^ d
+                k = 0xCA62C1D6u32
+            }
+            let temp: u32 = a.rotate_left(5u32) + f + e + k + w[i]
+            e = d
+            d = c
+            c = b.rotate_left(30u32)
+            b = a
+            a = temp
+        }
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        off += 64
+    }
+
+    let out: [u8; 20] = [0u8; 20]
+    let hs: [u32; 5] = [h0, h1, h2, h3, h4]
+    for i in 0..5u64 {
+        let v = hs[i]
+        out[i * 4] = ((v >> 24) & 0xff).to_u8()
+        out[i * 4 + 1] = ((v >> 16) & 0xff).to_u8()
+        out[i * 4 + 2] = ((v >> 8) & 0xff).to_u8()
+        out[i * 4 + 3] = (v & 0xff).to_u8()
+    }
+    out
+}
+
+/// hash160 = RIPEMD160(SHA256(data)).
+pub fn hash160(data: [u8]) -> [u8; 20] {
+    let digest = std.crypto.sha256(data)
+    ripemd160(digest)
+}
+
+/// C++ `htlc_redeem_visitor`: does the preimage produce the HTLC's hash?
+pub fn HtlcHash.verify(h: HtlcHash, preimage: Vec<u8>) -> bool {
+    let data = preimage.view_of()
+    match h {
+        .Sha256(algo) => std.crypto.sha256(data) == algo.hash,
+        .Ripemd160(algo) => ripemd160(data) == algo.hash,
+        .Sha1(algo) => sha1(data) == algo.hash,
+        .Hash160(algo) => hash160(data) == algo.hash,
+    }
+}
+
+test "sha1 reference vectors" {
+    let empty = sha1([])
+    assert empty[0] == 0xda && empty[1] == 0x39 && empty[19] == 0x09
+    let abc = sha1(std.bytes.of_str("abc"))
+    assert abc[0] == 0xa9 && abc[1] == 0x99 && abc[19] == 0x9d
+    let long = sha1(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+    assert long[0] == 0x84 && long[1] == 0x98 && long[19] == 0xf1
+}
+
+test "hash160 is ripemd160 of sha256" {
+    let h = hash160(std.bytes.of_str("hello"))
+    // hash160("hello") = b6a9c8c230722b7c748331a8b450f05566dc7d0f
+    assert h[0] == 0xb6 && h[1] == 0xa9 && h[19] == 0x0f
+}

@@ -4,12 +4,29 @@ namespace bitshares.chain
 
 pub fn apply_htlc_create(mut db: Database, op: bitshares.protocol.HtlcCreateOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.HtlcCreateOperation.validate(op)?
-    let _from = db.require_account(op.from)?
-    let _to = db.require_account(op.to)?
+    // C++ get_committee_htlc_options(db): the committee must have enabled HTLCs.
+    let htlc_options = match db.global_property.parameters.extensions.updatable_htlc_options {
+        .Some(o) => o,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "HTLC Committee options are not set."),
+    }
+    if op.claim_period_seconds > htlc_options.max_timeout_secs {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "HTLC Timeout exceeds allowed length")
+    }
+    if op.preimage_size.to_u32() > htlc_options.max_preimage_size {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "HTLC preimage length exceeds allowed length")
+    }
+    let from = db.require_account(op.from)?
+    let to = db.require_account(op.to)?
     let asset_obj = db.require_asset(op.amount.asset_id)?
     check_htlc_create_hf_bsip64(db.head_block_time(), op,
         (asset_obj.options.flags & bitshares.protocol.ASSET_FLAG_TRANSFER_RESTRICTED) != 0,
         asset_obj.issuer)?
+    if !is_authorized_asset(db, from, asset_obj) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Asset ${asset_obj.id.to_string()} is not authorized for account ${op.from.to_string()}.")
+    }
+    if !is_authorized_asset(db, to, asset_obj) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Asset ${asset_obj.id.to_string()} is not authorized for account ${op.to.to_string()}.")
+    }
     if db.get_balance(op.from, op.amount.asset_id).amount < op.amount.amount {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "insufficient balance for HTLC")
     }
@@ -40,6 +57,10 @@ pub fn apply_htlc_redeem(mut db: Database, op: bitshares.protocol.HtlcRedeemOper
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "htlc has expired")
     }
     check_htlc_redeem_hf_bsip64(db.head_block_time(), op, h.conditions.preimage_size)?
+    // C++ htlc_redeem_visitor: the preimage must produce the stored hash.
+    if !h.conditions.preimage_hash.verify(op.preimage.clone()) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Provided preimage does not generate correct hash.")
+    }
     let payout = bitshares.protocol.Asset.new(h.transfer.amount, h.transfer.asset_id)
     db.adjust_balance(h.transfer.to, payout)?
     let _ = db.htlc_objects.remove(op.htlc_id)
@@ -57,7 +78,19 @@ pub fn apply_htlc_extend(mut db: Database, op: bitshares.protocol.HtlcExtendOper
         .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "htlc not found"),
     }
     if h.transfer.from != op.update_issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "htlc issuer mismatch") }
-    h.conditions.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: h.conditions.expiration.sec_since_epoch + op.seconds_to_add }
+    let htlc_options = match db.global_property.parameters.extensions.updatable_htlc_options {
+        .Some(o) => o,
+        .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "HTLC Committee options are not set."),
+    }
+    let extended = h.conditions.expiration.sec_since_epoch.to_u64() + op.seconds_to_add.to_u64()
+    if extended >= bitshares.protocol.TimePointSec.maximum().sec_since_epoch.to_u64() {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Extension would cause an invalid date")
+    }
+    let max_expiration = db.head_block_time().sec_since_epoch.to_u64() + htlc_options.max_timeout_secs.to_u64()
+    if extended > max_expiration {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Extension pushes contract too far into the future")
+    }
+    h.conditions.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: extended.to_u32() }
     db.htlc_objects.insert(h.id, h)
     bitshares.protocol.OperationResult.VoidResult
 }
