@@ -367,18 +367,19 @@ test "market history plugin on_applied_block maintains ticker buckets and order 
     assert ticker.quote_volume == 200_000
     assert ticker.latest_base > 0
     assert ticker.latest_quote > 0
-    // default plugin buckets: 15, 60, 300, 3600, 86400 all get one open bucket
-    assert db.market_buckets.len() == 5
+    // C++ default plugin buckets: 60, 300, 900, 3600, 14400, 86400, 604800
+    assert db.market_buckets.len() == 7
     let b: Vec<bitshares.market_history.BucketObject> = []
     let bi: u64 = 0
     while bi < db.market_buckets.len() {
-        if db.market_buckets[bi].seconds == 15 { b.push(db.market_buckets[bi].clone()) }
+        if db.market_buckets[bi].seconds == 60 { b.push(db.market_buckets[bi].clone()) }
         bi += 1
     }
     assert b.len() == 1
     assert b[0].base == bitshares.protocol.asset_id(0)
     assert b[0].quote == usd
-    assert b[0].key.sec_since_epoch == 990
+    // 1000 / 60 * 60 = 960
+    assert b[0].key.sec_since_epoch == 960
     assert b[0].base_volume == 100_000
     assert b[0].quote_volume == 200_000
     // re-acting on the same block does not re-count operations
@@ -386,7 +387,7 @@ test "market history plugin on_applied_block maintains ticker buckets and order 
     mh.plugin_initialize(Map.new())
     mh.on_applied_block(mut db)
     assert db.order_history_objects.len() == 2
-    assert db.market_buckets.len() == 5
+    assert db.market_buckets.len() == 7
     let tickers2 = db.market_tickers.keys()
     let ticker2 = db.market_tickers.lookup(tickers2[0]) ?? bitshares.market_history.MarketTickerObject {}
     assert ticker2.base_volume == 100_000
@@ -842,4 +843,343 @@ test "elasticsearch plugin indexes only current-block operations and batches the
     assert p3.bulk_batches.len() == 2
     assert p3.bulk_batches[0].len() == 2
     assert p3.bulk_batches[1].len() == 1
+}
+
+// ---------------------------------------------------------------------------
+// market_history: liquidity pool history queries over the plugin-maintained
+// LP index (C++ liquidity_pool_history_index) and the full 24h counter set.
+// ---------------------------------------------------------------------------
+
+fn mh_lp_fixture(mut db: bitshares.chain.Database) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    let owner = bitshares.protocol.account_id(0)
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 2_000_000_000
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let mk = bitshares.protocol.AssetCreateOperation {}
+    mk.issuer = owner
+    mk.symbol = "USD".clone()
+    mk.precision = 5
+    mk.common_options = common.clone()
+    let usd = match db.apply_operation(.AssetCreate(mk))? { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    let mk2 = bitshares.protocol.AssetCreateOperation {}
+    mk2.issuer = owner
+    mk2.symbol = "LPSHARE".clone()
+    mk2.precision = 5
+    mk2.common_options = common
+    let share = match db.apply_operation(.AssetCreate(mk2))? { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    db.adjust_balance(owner, bitshares.protocol.Asset.new(5_000_000, bitshares.protocol.asset_id(0)))?
+    let issue = bitshares.protocol.AssetIssueOperation {}
+    issue.issuer = owner
+    issue.asset_to_issue = bitshares.protocol.Asset.new(5_000_000, usd)
+    issue.issue_to_account = owner
+    let _ = db.apply_operation(.AssetIssue(issue))?
+    let create = bitshares.protocol.LiquidityPoolCreateOperation {}
+    create.account = owner
+    create.asset_a = bitshares.protocol.asset_id(0)
+    create.asset_b = usd
+    create.share_asset = share
+    create.taker_fee_percent = 30
+    create.withdrawal_fee_percent = 50
+    let pid = match db.apply_operation(.LiquidityPoolCreate(create))? { .ObjectId(id) => id, _ => bitshares.protocol.ObjectId {} }
+    (pid, usd, share)
+}
+
+fn mh_ex_result(res: bitshares.protocol.OperationResult) -> bitshares.protocol.GenericExchangeResult {
+    match res {
+        .ExchangeResult(r) => r.clone(),
+        _ => bitshares.protocol.GenericExchangeResult {},
+    }
+}
+
+test "market history plugin LP counters track withdraw exchange and 24h roll-out" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 5000 }
+    let (pid, usd, share) = mh_lp_fixture(mut db)?
+    let owner = bitshares.protocol.account_id(0)
+
+    let dep1 = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep1.account = owner
+    dep1.pool = pid
+    dep1.amount_a = bitshares.protocol.Asset.new(500_000, bitshares.protocol.asset_id(0))
+    dep1.amount_b = bitshares.protocol.Asset.new(1_000_000, usd)
+    let r_dep1 = mh_ex_result(db.apply_operation(.LiquidityPoolDeposit(dep1))?)
+
+    let dep2 = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep2.account = owner
+    dep2.pool = pid
+    dep2.amount_a = bitshares.protocol.Asset.new(250_000, bitshares.protocol.asset_id(0))
+    dep2.amount_b = bitshares.protocol.Asset.new(500_000, usd)
+    let r_dep2 = mh_ex_result(db.apply_operation(.LiquidityPoolDeposit(dep2))?)
+
+    let wd = bitshares.protocol.LiquidityPoolWithdrawOperation {}
+    wd.account = owner
+    wd.pool = pid
+    wd.share_amount = bitshares.protocol.Asset.new(150_000, share)
+    let r_wd = mh_ex_result(db.apply_operation(.LiquidityPoolWithdraw(wd))?)
+
+    // pool got a, paid b
+    let ex_a2b = bitshares.protocol.LiquidityPoolExchangeOperation {}
+    ex_a2b.account = owner
+    ex_a2b.pool = pid
+    ex_a2b.amount_to_sell = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
+    ex_a2b.min_to_receive = bitshares.protocol.Asset.new(1, usd)
+    let r_a2b = mh_ex_result(db.apply_operation(.LiquidityPoolExchange(ex_a2b.clone()))?)
+
+    // pool got b, paid a
+    let ex_b2a = bitshares.protocol.LiquidityPoolExchangeOperation {}
+    ex_b2a.account = owner
+    ex_b2a.pool = pid
+    ex_b2a.amount_to_sell = bitshares.protocol.Asset.new(100_000, usd)
+    ex_b2a.min_to_receive = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    let r_b2a = mh_ex_result(db.apply_operation(.LiquidityPoolExchange(ex_b2a.clone()))?)
+
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    plugin.plugin_initialize(Map.new())
+    plugin.on_applied_block(mut db)
+
+    assert db.lp_histories.len() == 6
+    // create -> 1, then the five operations in order
+    let seqs: Vec<u64> = []
+    for id in db.lp_histories.keys() {
+        let h = db.lp_histories.lookup(id) ?? bitshares.market_history.LiquidityPoolHistoryObject {}
+        if h.pool == pid { seqs.push(h.sequence) }
+    }
+    seqs.sort_by { a, b => a.cmp(b) }
+    assert seqs.len() == 6
+    assert seqs[0] == 1
+    assert seqs[5] == 6
+
+    let t = db.lp_tickers.lookup(pid) ?? bitshares.market_history.LiquidityPoolTickerObject {}
+    // deposits
+    assert t._24h_deposit_count == 2
+    assert t.total_deposit_count == 2
+    assert t._24h_deposit_amount_a == r_dep1.paid[0].amount + r_dep2.paid[0].amount
+    assert t._24h_deposit_amount_b == r_dep1.paid[1].amount + r_dep2.paid[1].amount
+    assert t._24h_deposit_share_amount == r_dep1.received[0].amount + r_dep2.received[0].amount
+    assert t.total_deposit_share_amount == t._24h_deposit_share_amount
+
+    // withdrawal
+    assert t._24h_withdrawal_count == 1
+    assert t.total_withdrawal_count == 1
+    assert t._24h_withdrawal_amount_a == r_wd.received[0].amount
+    assert t._24h_withdrawal_amount_b == r_wd.received[1].amount
+    assert t._24h_withdrawal_share_amount == 150_000
+    assert t._24h_withdrawal_fee_a == r_wd.fees[0].amount
+    assert t._24h_withdrawal_fee_b == r_wd.fees[1].amount
+    assert t.total_withdrawal_fee_a == r_wd.fees[0].amount
+    assert t.total_withdrawal_fee_b == r_wd.fees[1].amount
+
+    // a2b exchange: amount_in = sell - maker fee, amount_out = received + taker fee
+    let a2b_in = ex_a2b.amount_to_sell.amount - r_a2b.fees[0].amount
+    let a2b_out = r_a2b.received[0].amount + r_a2b.fees[1].amount
+    let b2a_in = ex_b2a.amount_to_sell.amount - r_b2a.fees[0].amount
+    let b2a_out = r_b2a.received[0].amount + r_b2a.fees[1].amount
+    assert t._24h_exchange_a2b_count == 1
+    assert t._24h_exchange_a2b_amount_a == a2b_in
+    assert t._24h_exchange_a2b_amount_b == a2b_out
+    assert t._24h_exchange_fee_b == r_a2b.fees[1].amount
+    assert t.total_exchange_a2b_count == 1
+    assert t.total_exchange_a2b_amount_a == a2b_in
+    assert t.total_exchange_a2b_amount_b == a2b_out
+    assert t.total_exchange_fee_b == r_a2b.fees[1].amount
+    assert t._24h_exchange_b2a_count == 1
+    assert t._24h_exchange_b2a_amount_a == b2a_out
+    assert t._24h_exchange_b2a_amount_b == b2a_in
+    assert t._24h_exchange_fee_a == r_b2a.fees[1].amount
+    assert t.total_exchange_b2a_count == 1
+    assert t.total_exchange_b2a_amount_a == b2a_out
+    assert t.total_exchange_b2a_amount_b == b2a_in
+    assert t.total_exchange_fee_a == r_b2a.fees[1].amount
+
+    // balance deltas: a2b adds a / removes b, b2a removes a / adds b
+    let expected_delta_a = t._24h_deposit_amount_a - r_wd.received[0].amount + a2b_in - b2a_out
+    let expected_delta_b = t._24h_deposit_amount_b - r_wd.received[1].amount - a2b_out + b2a_in
+    assert t._24h_balance_delta_a == expected_delta_a
+    assert t._24h_balance_delta_b == expected_delta_b
+
+    // 24h roll-out undoes every 24h counter but keeps the totals
+    db.current_block_time = bitshares.protocol.TimePointSec { sec_since_epoch: 5000 + 86400 + 10 }
+    plugin.rollout_lp_ticker_window(mut db)
+    let t2 = db.lp_tickers.lookup(pid) ?? bitshares.market_history.LiquidityPoolTickerObject {}
+    assert t2._24h_deposit_count == 0
+    assert t2._24h_withdrawal_count == 0
+    assert t2._24h_exchange_a2b_count == 0
+    assert t2._24h_exchange_b2a_count == 0
+    assert t2._24h_deposit_amount_a == 0
+    assert t2._24h_withdrawal_amount_b == 0
+    assert t2._24h_exchange_a2b_amount_a == 0
+    assert t2._24h_exchange_b2a_amount_b == 0
+    assert t2._24h_balance_delta_a == 0
+    assert t2._24h_balance_delta_b == 0
+    assert t2.total_deposit_count == 2
+    assert t2.total_withdrawal_count == 1
+    assert t2.total_exchange_a2b_count == 1
+    assert t2.total_exchange_b2a_count == 1
+    assert t2.total_deposit_amount_a == t._24h_deposit_amount_a
+}
+
+test "liquidity pool history queries follow C++ index ordering and limits" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 5000 }
+    let (pid, usd, share) = mh_lp_fixture(mut db)?
+    let owner = bitshares.protocol.account_id(0)
+    let dep = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep.account = owner
+    dep.pool = pid
+    dep.amount_a = bitshares.protocol.Asset.new(500_000, bitshares.protocol.asset_id(0))
+    dep.amount_b = bitshares.protocol.Asset.new(1_000_000, usd)
+    let _ = db.apply_operation(.LiquidityPoolDeposit(dep))?
+    let wd = bitshares.protocol.LiquidityPoolWithdrawOperation {}
+    wd.account = owner
+    wd.pool = pid
+    wd.share_amount = bitshares.protocol.Asset.new(100_000, share)
+    let _ = db.apply_operation(.LiquidityPoolWithdraw(wd))?
+
+    let plugin = bitshares.market_history.MarketHistoryPlugin {}
+    plugin.plugin_initialize(Map.new())
+    plugin.on_applied_block(mut db)
+    // a later block with one more deposit
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 6000 }
+    let dep2 = bitshares.protocol.LiquidityPoolDepositOperation {}
+    dep2.account = owner
+    dep2.pool = pid
+    dep2.amount_a = bitshares.protocol.Asset.new(50_000, bitshares.protocol.asset_id(0))
+    dep2.amount_b = bitshares.protocol.Asset.new(100_000, usd)
+    let _ = db.apply_operation(.LiquidityPoolDeposit(dep2))?
+    plugin.on_applied_block(mut db)
+    assert db.lp_histories.len() == 4
+
+    let t5000 = bitshares.protocol.TimePointSec { sec_since_epoch: 5000 }
+    let mh = bitshares.market_history.MarketHistoryPlugin {}
+
+    // by_pool_time: time DESC, then sequence DESC -> t=6000 record first
+    let all = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history(
+        db, pid, .None, .None, 100, .None)
+    assert all.len() == 4
+    assert all[0].time.sec_since_epoch == 6000
+    assert all[0].sequence == 4
+    assert all[1].time.sec_since_epoch == 5000
+    assert all[1].sequence == 3
+    assert all[3].sequence == 1
+
+    // limit truncates in index order
+    let limited = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history(
+        db, pid, .None, .None, 2, .None)
+    assert limited.len() == 2
+    assert limited[0].sequence == 4
+    assert limited[1].sequence == 3
+
+    // start is an inclusive upper time bound, stop an exclusive lower one
+    let started = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history(
+        db, pid, .Some(t5000), .None, 100, .None)
+    assert started.len() == 3
+    assert started[0].sequence == 3
+    let stopped = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history(
+        db, pid, .None, .Some(t5000), 100, .None)
+    assert stopped.len() == 1
+    assert stopped[0].sequence == 4
+    // C++ short-circuit: start <= stop yields an empty result
+    let inverted = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history(
+        db, pid, .Some(t5000), .Some(t5000), 100, .None)
+    assert inverted.len() == 0
+
+    // operation_type filter (by_pool_op_type_time)
+    let deposit_type = all[2].op_type
+    let only_deposits = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history(
+        db, pid, .None, .None, 100, .Some(deposit_type))
+    // the pool create is not a deposit: only the two deposits match
+    assert only_deposits.len() == 2
+    assert only_deposits[0].sequence == 4
+    assert only_deposits[1].sequence == 2
+
+    // by_pool_seq: sequence DESC starting at `start`
+    let by_seq = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history_by_sequence(
+        db, pid, .Some(2u64), .None, 100, .None)
+    assert by_seq.len() == 2
+    assert by_seq[0].sequence == 2
+    assert by_seq[1].sequence == 1
+    let all_by_seq = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history_by_sequence(
+        db, pid, .None, .None, 100, .None)
+    assert all_by_seq.len() == 4
+    assert all_by_seq[0].sequence == 4
+    // `stop` resolves the upper end through the matching time index: walking
+    // sequences downwards stops at the first record at/below the stop time
+    let seq_stop = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history_by_sequence(
+        db, pid, .None, .Some(t5000), 100, .None)
+    assert seq_stop.len() == 1
+    assert seq_stop[0].sequence == 4
+    // stop at/after the newest record yields an empty result
+    let seq_empty = bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history_by_sequence(
+        db, pid, .None, .Some(bitshares.protocol.TimePointSec { sec_since_epoch: 6000 }), 100, .None)
+    assert seq_empty.len() == 0
+
+    // history_api limit / plugin-enabled validation (C++ validate_get_lp_history_params)
+    let api = bitshares.app.HistoryApi { db: db.clone() }
+    let ok = api.get_liquidity_pool_history(pid, .None, .None, 100)?
+    assert ok.len() == 4
+    let ok_seq = api.get_liquidity_pool_history_by_sequence(pid, .Some(2u64), .None, .None, .None)?
+    assert ok_seq.len() == 2
+    let no_plugin = bitshares.app.HistoryApi { db: db.clone(), has_market_history_plugin: false }
+    let disabled = try { let _ = no_plugin.get_liquidity_pool_history(pid, .None, .None, 10)?; false } catch {
+        bitshares.protocol.AssertionFailed { .. } => true,
+    }
+    assert disabled
+    let _ = mh
+}
+
+test "account history plugin exceeded-account marker defers pruning inside the block window" {
+    let db = bitshares.chain.Database.new()
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    let a0 = bitshares.protocol.account_id(0)
+    let a1 = bitshares.protocol.account_id(1)
+    db.adjust_balance(a0, bitshares.protocol.Asset.new(10_000, bitshares.protocol.asset_id(0)))?
+    // operations land in block 100, inside the min-blocks window of block 100
+    db.current_block_num = 100
+    let i: u64 = 0
+    while i < 4 {
+        let op = bitshares.protocol.TransferOperation {}
+        op.from = a0
+        op.to = a1
+        op.amount = bitshares.protocol.Asset.new(10, bitshares.protocol.asset_id(0))
+        let _ = db.apply_operation(.Transfer(op))?
+        i += 1
+    }
+    assert count_hist_for(db, a0) == 4
+    assert count_hist_for(db, a1) == 4
+
+    let p = bitshares.account_history.AccountHistoryPlugin.new()
+    let opts: Map<str, str> = Map.new()
+    opts.insert("max-ops-per-account", "2")
+    opts.insert("min-blocks-to-keep", "5")
+    p.plugin_initialize(opts)
+    assert p.min_blocks_to_keep == 5
+    p.on_applied_block(mut db)
+    // entries are still inside the block window, so nothing is dropped yet and
+    // both accounts get an exceeded_account_object marker
+    assert count_hist_for(db, a0) == 4
+    assert count_hist_for(db, a1) == 4
+    assert db.exceeded_accounts.len() == 2
+    assert db.exceeded_accounts.lookup(a0) is .Some(_)
+    assert db.exceeded_accounts.lookup(a1) is .Some(_)
+    let exa0 = db.exceeded_accounts.lookup(a0) ?? bitshares.account_history.ExceededAccountObject {}
+    assert exa0.account_id == a0
+    assert exa0.id.number > 0
+    // C++ tracks the block number of the entry the next pass has to resume at
+    assert exa0.block_num == 100
+
+    // once the chain advances past the window the deferred pruning runs
+    db.current_block_num = 200
+    p.on_applied_block(mut db)
+    assert count_hist_for(db, a0) == 2
+    assert count_hist_for(db, a1) == 2
+    // fully pruned -> the markers are gone
+    assert db.exceeded_accounts.len() == 0
 }

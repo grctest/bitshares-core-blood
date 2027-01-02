@@ -86,12 +86,15 @@ pub fn HistoryApi.get_market_history(api: HistoryApi, a: str, b: str, bucket_sec
 }
 
 pub fn HistoryApi.get_market_history_buckets(api: HistoryApi) -> Vec<u32> {
-    let _ = api
-    [15, 60, 300, 3600, 86400]
+    // C++ history_api::get_market_history_buckets: the market_history
+    // plugin's configured `--bucket-size` set.
+    api.market_history_buckets.clone()
 }
 
-pub fn HistoryApi.get_liquidity_pool_history(api: HistoryApi, pool_id: bitshares.protocol.ObjectId, start: Option<bitshares.protocol.TimePointSec>, stop: Option<bitshares.protocol.TimePointSec>, limit: u32) -> Vec<bitshares.market_history.LiquidityPoolHistoryObject> {
-    bitshares.market_history.get_liquidity_pool_history_records(api.db, pool_id, start, stop, limit, .None, .None)
+pub fn HistoryApi.get_liquidity_pool_history(api: HistoryApi, pool_id: bitshares.protocol.ObjectId, start: Option<bitshares.protocol.TimePointSec>, stop: Option<bitshares.protocol.TimePointSec>, limit: u32, operation_type: Option<i64> = .None) -> Vec<bitshares.market_history.LiquidityPoolHistoryObject> fails { bitshares.protocol.AssertionFailed } {
+    let max = history_validate_lp_limit(api.clone(), .Some(limit))?
+    bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history(
+        api.db, pool_id, start, stop, max, operation_type)
 }
 
 pub fn NetworkNodeApi.add_node(mut api: NetworkNodeApi, address: str) -> () { api.node.add_node(address) }

@@ -179,11 +179,16 @@ fn ah_remove_old_histories_by_account(
 
     let idx: u64 = 0
     let stopped = false
+    // C++ tracks the block number of the last removed entry: when the account
+    // still has more history to drop than the block window allows, an
+    // exceeded_account_object records where the next pass has to resume.
+    let oldest_block_num = latest_block_num_to_remove
     while mut_removed < num_to_remove && idx < entries.len() && !stopped {
         let aho = db.account_history.lookup(entries[idx].1) ?? bitshares.chain.AccountHistoryObject {}
         // never remove the latest entry
         if aho.id == stats.most_recent_op { stopped = true; break }
         let op = db.operation_history.lookup(aho.operation_id) ?? bitshares.chain.OperationHistoryObject {}
+        oldest_block_num = op.block_num
         // keep recent blocks unless the by-min-blocks budget is exceeded
         if op.block_num > latest_block_num_to_remove && mut_removed >= num_to_remove_by_blks {
             stopped = true
@@ -210,6 +215,55 @@ fn ah_remove_old_histories_by_account(
             }
         }
     }
+
+    // deal with exceeded_account_object (C++ tail of remove_old_histories_by_account)
+    if mut_removed < num_to_remove {
+        // still more to remove: create or update the exceeded marker
+        match db.exceeded_accounts.lookup(account_id) {
+            .Some(existing) => {
+                let e = existing
+                e.block_num = oldest_block_num
+                db.exceeded_accounts.insert(account_id, e)
+            },
+            .None => {
+                let e = ExceededAccountObject {}
+                e.id = db.next_id(ACCOUNT_HISTORY_SPACE_ID, EXCEEDED_ACCOUNT_OBJECT_TYPE)
+                e.account_id = account_id
+                e.block_num = oldest_block_num
+                db.exceeded_accounts.insert(account_id, e)
+            },
+        }
+    } else {
+        let _ = db.exceeded_accounts.remove(account_id)
+    }
+}
+
+// C++ `account_history_plugin_impl::remove_old_histories`: re-run the pruning
+// for every account whose exceeded marker has aged past the block window.
+pub fn AccountHistoryPlugin.remove_old_histories(mut p: AccountHistoryPlugin, mut db: bitshares.chain.Database) {
+    let latest_block_num_to_remove = ah_biggest_to_remove(db.current_block_num.to_u64(), p.min_blocks_to_keep.to_u64()).to_u32()
+    if latest_block_num_to_remove == 0 { return }
+    // C++ by_block_num index: (block_num ASC, account_id ASC)
+    let due: Vec<(u32, bitshares.protocol.ObjectId)> = []
+    for account_id in db.exceeded_accounts.keys() {
+        let e = db.exceeded_accounts.lookup(account_id) ?? ExceededAccountObject {}
+        if e.block_num <= latest_block_num_to_remove {
+            due.push((e.block_num, account_id))
+        }
+    }
+    due.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.number.cmp(b.1.number) }
+    }
+    for item in due {
+        let account_id = item.1
+        match db.accounts.lookup(account_id) {
+            .Some(acct) => match db.account_stats.lookup(acct.statistics) {
+                .Some(stats) => ah_remove_old_histories_by_account(mut db, p, stats, latest_block_num_to_remove),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
 }
 
 // C++ `account_history_plugin_impl::update_account_histories` pruning tail:
@@ -221,35 +275,38 @@ pub fn AccountHistoryPlugin.on_applied_block(mut p: AccountHistoryPlugin, mut db
     // C++ add_account_history() prunes right after adding, using stats.total_ops;
     // in Blood the entries are created by Database.record_operation, so prune here.
     let limit_enabled = p.max_ops_per_account > 0 || p.extended_max_ops_per_account > 0
-    if !limit_enabled { return }
-
-    // accounts that have any history entry
-    let seen: Vec<bitshares.protocol.ObjectId> = []
-    let keys = db.account_history.keys()
-    for id in keys {
-        let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
-        let known = false
-        for s in seen.clone() { if s == ah.account { known = true } }
-        if !known { seen.push(ah.account) }
-    }
-    for account_id in seen {
-        if !p.is_tracked(account_id) {
-            // drop history of accounts that are no longer tracked
-            let drop: Vec<bitshares.protocol.ObjectId> = []
-            let keys2 = db.account_history.keys()
-            for id in keys2 {
-                let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
-                if ah.account == account_id { drop.push(id) }
+    if limit_enabled {
+        // accounts that have any history entry
+        let seen: Vec<bitshares.protocol.ObjectId> = []
+        let keys = db.account_history.keys()
+        for id in keys {
+            let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+            let known = false
+            for s in seen.clone() { if s == ah.account { known = true } }
+            if !known { seen.push(ah.account) }
+        }
+        for account_id in seen {
+            if !p.is_tracked(account_id) {
+                // drop history of accounts that are no longer tracked
+                let drop: Vec<bitshares.protocol.ObjectId> = []
+                let keys2 = db.account_history.keys()
+                for id in keys2 {
+                    let ah = db.account_history.lookup(id) ?? bitshares.chain.AccountHistoryObject {}
+                    if ah.account == account_id { drop.push(id) }
+                }
+                for rid in drop { let _ = db.account_history.remove(rid) }
+                continue
             }
-            for rid in drop { let _ = db.account_history.remove(rid) }
-            continue
-        }
-        match db.accounts.lookup(account_id) {
-            .Some(acct) => match db.account_stats.lookup(acct.statistics) {
-                .Some(stats) => ah_remove_old_histories_by_account(mut db, p, stats, latest_block_num_to_remove),
+            match db.accounts.lookup(account_id) {
+                .Some(acct) => match db.account_stats.lookup(acct.statistics) {
+                    .Some(stats) => ah_remove_old_histories_by_account(mut db, p, stats, latest_block_num_to_remove),
+                    .None => (),
+                },
                 .None => (),
-            },
-            .None => (),
+            }
         }
     }
+    // C++ update_account_histories() tail: retry the accounts that could not be
+    // pruned yet because their entries were still inside the block window.
+    p.remove_old_histories(mut db)
 }

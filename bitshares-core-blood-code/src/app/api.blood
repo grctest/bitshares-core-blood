@@ -8,6 +8,28 @@ pub struct HistoryOperationDetail {
 
 pub struct HistoryApi {
     pub db: bitshares.chain.Database = bitshares.chain.Database {}
+    /// C++ `application_options::api_limit_get_liquidity_pool_history`
+    pub api_limit_get_liquidity_pool_history: u32 = 101
+    /// C++ `application_options::has_market_history_plugin`
+    pub has_market_history_plugin: bool = true
+    /// C++ `market_history_plugin::tracked_buckets()` (the --bucket-size option)
+    pub market_history_buckets: Vec<u32> = [60, 300, 900, 3600, 14400, 86400, 604800]
+}
+
+/// C++ `validate_get_lp_history_params`: the market-history plugin has to be
+/// enabled and the requested limit may not exceed the configured one.
+fn history_validate_lp_limit(api: HistoryApi, limit: Option<u32>) -> u32 fails { bitshares.protocol.AssertionFailed } {
+    if !api.has_market_history_plugin {
+        fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+            "Market history plugin is not enabled.")
+    }
+    let configured_limit = api.api_limit_get_liquidity_pool_history
+    let resolved = limit ?? configured_limit
+    if resolved > configured_limit {
+        fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION,
+            "limit can not be greater than ${configured_limit}")
+    }
+    resolved
 }
 
 pub fn HistoryApi.get_account_history(api: HistoryApi, account_name_or_id: str, stop: bitshares.protocol.ObjectId, limit: u32, start: bitshares.protocol.ObjectId) -> Vec<bitshares.chain.OperationHistoryObject> {
@@ -68,9 +90,10 @@ pub fn HistoryApi.get_account_history_derived(api: HistoryApi, account_name_or_i
     result
 }
 
-pub fn HistoryApi.get_liquidity_pool_history_by_sequence(api: HistoryApi, pool_id: bitshares.protocol.ObjectId, start: Option<u64>, stop: Option<bitshares.protocol.TimePointSec>, limit: Option<u32>, operation_type: Option<i64>) -> Vec<bitshares.market_history.LiquidityPoolHistoryObject> {
-    let max = limit ?? 100
-    bitshares.market_history.get_liquidity_pool_history_records(api.db, pool_id, .None, stop, max, operation_type, start)
+pub fn HistoryApi.get_liquidity_pool_history_by_sequence(api: HistoryApi, pool_id: bitshares.protocol.ObjectId, start: Option<u64>, stop: Option<bitshares.protocol.TimePointSec>, limit: Option<u32>, operation_type: Option<i64>) -> Vec<bitshares.market_history.LiquidityPoolHistoryObject> fails { bitshares.protocol.AssertionFailed } {
+    let max = history_validate_lp_limit(api.clone(), limit)?
+    bitshares.market_history.MarketHistoryPlugin.get_liquidity_pool_history_by_sequence(
+        api.db, pool_id, start, stop, max, operation_type)
 }
 
 pub struct BlockApi {

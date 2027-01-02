@@ -58,6 +58,9 @@ pub struct Database {
     pub lp_tickers: Map<bitshares.protocol.ObjectId, bitshares.market_history.LiquidityPoolTickerObject> = Map.new()
     pub have_lp_ticker_meta: bool = false
     pub lp_ticker_meta: bitshares.market_history.LpTickerMetaObject = bitshares.market_history.LpTickerMetaObject {}
+    // account_history plugin objects (C++ ACCOUNT_HISTORY_SPACE_ID = 4).
+    // ExceededAccountObject entries are keyed by account id (C++ by_account index).
+    pub exceeded_accounts: Map<bitshares.protocol.ObjectId, bitshares.account_history.ExceededAccountObject> = Map.new()
     pub next_protocol: Map<u8, u64> = Map.new()
     pub next_impl: Map<u8, u64> = Map.new()
     pub next_market_history: Map<u8, u64> = Map.new()

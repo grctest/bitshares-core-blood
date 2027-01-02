@@ -5,8 +5,11 @@ pub struct MarketHistoryPlugin {
     pub initialized: bool = false
     pub running: bool = false
     pub track_market: bool = false
-    pub buckets: Vec<u32> = [15, 60, 300, 3600, 86400]
-    pub max_history: u64 = 1000
+    // C++ `market_history_plugin::plugin_set_program_options` defaults:
+    //   --bucket-size       default "[60,300,900,3600,14400,86400,604800]"
+    //   --history-per-size  default 1500
+    pub buckets: Vec<u32> = [60, 300, 900, 3600, 14400, 86400, 604800]
+    pub max_history: u64 = 1500
     pub max_order_his_records_per_market: u64 = 1000
     pub max_order_his_seconds_per_market: u64 = 259200
 }
@@ -29,7 +32,7 @@ pub fn MarketHistoryPlugin.plugin_initialize(mut p: MarketHistoryPlugin, options
         },
         .None => (),
     }
-    if options.lookup_str("history-per-size") is .Some(v) { p.max_history = std.num.parse_u64(v) ?? 1000 }
+    if options.lookup_str("history-per-size") is .Some(v) { p.max_history = std.num.parse_u64(v) ?? 1500 }
     if options.lookup_str("max-order-his-records-per-market") is .Some(v) {
         p.max_order_his_records_per_market = std.num.parse_u64(v) ?? 1000
     }
@@ -1105,5 +1108,195 @@ pub fn MarketHistoryPlugin.rollout_lp_ticker_window(mut p: MarketHistoryPlugin, 
 
 pub fn MarketHistoryPlugin.on_applied_block(mut p: MarketHistoryPlugin, mut db: bitshares.chain.Database) {
     p.update_market_histories(mut db)
+}
+
+// ---------------------------------------------------------------------------
+// C++ `liquidity_pool_history_index` query paths used by
+// `history_api::get_liquidity_pool_history` and
+// `history_api::get_liquidity_pool_history_by_sequence`.
+//
+// The C++ multi-index has four secondary indexes:
+//   by_pool_seq           (pool ASC, sequence DESC)
+//   by_pool_time          (pool ASC, time DESC, sequence DESC)
+//   by_pool_op_type_seq   (pool ASC, op_type ASC, sequence DESC)
+//   by_pool_op_type_time  (pool ASC, op_type ASC, time DESC, sequence DESC)
+// ---------------------------------------------------------------------------
+
+fn lp_his_cmp_by_seq(a: LiquidityPoolHistoryObject, b: LiquidityPoolHistoryObject) -> std.Ordering {
+    if a.pool.number != b.pool.number { return a.pool.number.cmp(b.pool.number) }
+    b.sequence.cmp(a.sequence)
+}
+
+fn lp_his_cmp_by_time(a: LiquidityPoolHistoryObject, b: LiquidityPoolHistoryObject) -> std.Ordering {
+    if a.pool.number != b.pool.number { return a.pool.number.cmp(b.pool.number) }
+    if a.time.sec_since_epoch != b.time.sec_since_epoch {
+        return b.time.sec_since_epoch.cmp(a.time.sec_since_epoch)
+    }
+    b.sequence.cmp(a.sequence)
+}
+
+fn lp_his_cmp_by_op_type_seq(a: LiquidityPoolHistoryObject, b: LiquidityPoolHistoryObject) -> std.Ordering {
+    if a.pool.number != b.pool.number { return a.pool.number.cmp(b.pool.number) }
+    if a.op_type != b.op_type { return a.op_type.cmp(b.op_type) }
+    b.sequence.cmp(a.sequence)
+}
+
+fn lp_his_cmp_by_op_type_time(a: LiquidityPoolHistoryObject, b: LiquidityPoolHistoryObject) -> std.Ordering {
+    if a.pool.number != b.pool.number { return a.pool.number.cmp(b.pool.number) }
+    if a.op_type != b.op_type { return a.op_type.cmp(b.op_type) }
+    if a.time.sec_since_epoch != b.time.sec_since_epoch {
+        return b.time.sec_since_epoch.cmp(a.time.sec_since_epoch)
+    }
+    b.sequence.cmp(a.sequence)
+}
+
+fn lp_his_rows_by_seq(
+    db: bitshares.chain.Database,
+    pool_id: bitshares.protocol.ObjectId,
+    op_type: Option<i64>
+) -> Vec<LiquidityPoolHistoryObject> {
+    let rows: Vec<LiquidityPoolHistoryObject> = []
+    let ids = db.lp_histories.keys()
+    for id in ids {
+        let h = db.lp_histories.lookup(id) ?? LiquidityPoolHistoryObject {}
+        if h.pool != pool_id { continue }
+        match op_type {
+            .Some(t) => { if h.op_type != t { continue } },
+            .None => (),
+        }
+        rows.push(h)
+    }
+    if op_type is .Some(_) { rows.sort_by { a, b => lp_his_cmp_by_op_type_seq(a, b) } }
+    else { rows.sort_by { a, b => lp_his_cmp_by_seq(a, b) } }
+    rows
+}
+
+fn lp_his_rows_by_time(
+    db: bitshares.chain.Database,
+    pool_id: bitshares.protocol.ObjectId,
+    op_type: Option<i64>
+) -> Vec<LiquidityPoolHistoryObject> {
+    let rows: Vec<LiquidityPoolHistoryObject> = []
+    let ids = db.lp_histories.keys()
+    for id in ids {
+        let h = db.lp_histories.lookup(id) ?? LiquidityPoolHistoryObject {}
+        if h.pool != pool_id { continue }
+        match op_type {
+            .Some(t) => { if h.op_type != t { continue } },
+            .None => (),
+        }
+        rows.push(h)
+    }
+    if op_type is .Some(_) { rows.sort_by { a, b => lp_his_cmp_by_op_type_time(a, b) } }
+    else { rows.sort_by { a, b => lp_his_cmp_by_time(a, b) } }
+    rows
+}
+
+// C++ `history_api::get_liquidity_pool_history`:
+//   by_pool_time / by_pool_op_type_time, `start` is an inclusive upper time
+//   bound (time <= start), `stop` an exclusive lower bound (time > stop).
+pub fn MarketHistoryPlugin.get_liquidity_pool_history(
+    db: bitshares.chain.Database,
+    pool_id: bitshares.protocol.ObjectId,
+    start: Option<bitshares.protocol.TimePointSec>,
+    stop: Option<bitshares.protocol.TimePointSec>,
+    limit: u32,
+    operation_type: Option<i64>
+) -> Vec<LiquidityPoolHistoryObject> {
+    let out: Vec<LiquidityPoolHistoryObject> = []
+    if limit == 0 { return out }
+    // C++: if( start.valid() && stop.valid() && *start <= *stop ) // empty result
+    match start {
+        .Some(s) => match stop {
+            .Some(t) => { if s.sec_since_epoch <= t.sec_since_epoch { return out } },
+            .None => (),
+        },
+        .None => (),
+    }
+    let rows = lp_his_rows_by_time(db, pool_id, operation_type)
+    for h in rows {
+        if out.len() >= limit.to_u64() { break }
+        match start {
+            .Some(s) => { if h.time.sec_since_epoch > s.sec_since_epoch { continue } },
+            .None => (),
+        }
+        match stop {
+            .Some(t) => { if h.time.sec_since_epoch <= t.sec_since_epoch { continue } },
+            .None => (),
+        }
+        out.push(h.clone())
+    }
+    out
+}
+
+// C++ `history_api::get_liquidity_pool_history_by_sequence`:
+//   by_pool_seq / by_pool_op_type_seq, walking sequences downwards from
+//   `start` (sequence <= start) until the record located by the matching
+//   time index (`stop`, time <= stop) is reached.
+pub fn MarketHistoryPlugin.get_liquidity_pool_history_by_sequence(
+    db: bitshares.chain.Database,
+    pool_id: bitshares.protocol.ObjectId,
+    start: Option<u64>,
+    stop: Option<bitshares.protocol.TimePointSec>,
+    limit: u32,
+    operation_type: Option<i64>
+) -> Vec<LiquidityPoolHistoryObject> {
+    let out: Vec<LiquidityPoolHistoryObject> = []
+    if limit == 0 { return out }
+    let seq_rows = lp_his_rows_by_seq(db, pool_id, operation_type)
+    let time_rows = lp_his_rows_by_time(db, pool_id, operation_type)
+
+    // lower_bound on the sequence index: first record with sequence <= start
+    let begin: u64 = 0
+    let have_begin = true
+    match start {
+        .Some(s) => {
+            have_begin = false
+            let i: u64 = 0
+            while i < seq_rows.len() {
+                if seq_rows[i].sequence <= s { begin = i; have_begin = true; break }
+                i += 1
+            }
+        },
+        .None => (),
+    }
+    if !have_begin { return out }
+    if begin >= seq_rows.len() { return out }
+    // C++: if( stop.valid() && itr->time <= *stop ) // empty result
+    match stop {
+        .Some(t) => {
+            if seq_rows[begin].time.sec_since_epoch <= t.sec_since_epoch { return out }
+        },
+        .None => (),
+    }
+
+    // itr_stop: the position, in the sequence index, of the record that the
+    // matching time index resolves for `stop` (or the end of the index).
+    let stop_index: u64 = seq_rows.len()
+    match stop {
+        .Some(t) => {
+            let i: u64 = 0
+            let found = false
+            while i < time_rows.len() && !found {
+                if time_rows[i].time.sec_since_epoch <= t.sec_since_epoch {
+                    let target_id = time_rows[i].id
+                    let j: u64 = 0
+                    while j < seq_rows.len() {
+                        if seq_rows[j].id == target_id { stop_index = j; found = true; break }
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+        },
+        .None => (),
+    }
+
+    let i = begin
+    while i < seq_rows.len() && i < stop_index && out.len() < limit.to_u64() {
+        out.push(seq_rows[i].clone())
+        i += 1
+    }
+    out
 }
 
