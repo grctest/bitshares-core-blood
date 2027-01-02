@@ -220,9 +220,16 @@ Still missing (C++ `tests/tests/*`): `api_limit_tests`, `app_util_tests`, `asset
 `market_fee_sharing_tests`, `market_rounding_tests`, `market_tests`,
 `network_broadcast_api_tests`, `operation_tests`, `operation_tests2`,
 `oso_take_profit_order_tests`, `p2p_node_tests`, `pob_tests`,
-`serialization_tests`, `settle_tests`, `simple_maker_taker_fee_tests`, `smartcoin_tests`,
+`serialization_tests`, `simple_maker_taker_fee_tests`, `smartcoin_tests`,
 `swan_tests`, `uia_tests`, `voting_tests`, `wallet_tests`, performance/Elasticsearch
 tests, `generate-empty-blocks` tests.
+
+Ported since the last handover: `api_limit_tests`, `asset_tests`/`asset_api_tests`,
+`app_util_tests`, `basic_tests`, `call_order_tests`, `database_tests`,
+`grouped_orders_api_tests`, `login_api_tests`, `settle_tests`
+(`tests/settle_tests.blood`, 8 tests: cancel-due-to-gs / no-feed / zero-amount /
+100%-percent-offset, settlement vs least-collateralized short, max volume cap,
+not-yet-due order, no call order).
 
 Plus golden vectors: byte-for-byte wire vectors per operation and fee schedule,
 signature/authority vectors, market-matching and settlement vectors, wallet/memo
