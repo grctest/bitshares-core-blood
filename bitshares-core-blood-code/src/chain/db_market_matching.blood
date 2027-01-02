@@ -28,9 +28,12 @@ fn add_asset(mut db: Database, asset_id: bitshares.protocol.ObjectId, amount: i6
     add_supply(mut db, asset_obj, amount)?
 }
 
-pub fn pay_market_fees(
+/// C++ `database::pay_market_fees( const account_object* seller, ... )`. When the
+/// seller account is unknown (`None`) the market fee is not shared with the
+/// referral program: C++ `is_rewards_allowed()` returns false.
+fn pay_market_fees_opt(
     mut db: Database,
-    seller_id: bitshares.protocol.ObjectId,
+    seller_opt: Option<bitshares.protocol.ObjectId>,
     recv_asset: AssetObject,
     receives: bitshares.protocol.Asset,
     is_maker: bool
@@ -67,6 +70,9 @@ pub fn pay_market_fees(
     }
     let mut_reward = 0
     if mut_issuer_fees > 0 {
+      match seller_opt {
+        .None => (),
+        .Some(seller_id) => {
         match recv_asset.options.extensions.reward_percent {
             .Some(rp) => {
                 if rp > 0 {
@@ -119,6 +125,8 @@ pub fn pay_market_fees(
             },
             .None => (),
         }
+        },
+      }
     }
     if mut_issuer_fees > mut_reward {
         let dyn = db.require_dynamic(recv_asset.id)?
@@ -126,6 +134,16 @@ pub fn pay_market_fees(
         db.asset_dynamic.insert(dyn.id, dyn)
     }
     fee
+}
+
+pub fn pay_market_fees(
+    mut db: Database,
+    seller_id: bitshares.protocol.ObjectId,
+    recv_asset: AssetObject,
+    receives: bitshares.protocol.Asset,
+    is_maker: bool
+) -> bitshares.protocol.Asset fails { ChainError, std.Overflow, bitshares.protocol.AssertionFailed, std.DivByZero } {
+    pay_market_fees_opt(mut db, .Some(seller_id), recv_asset, receives, is_maker)?
 }
 
 /// Mirrors `limit_order_update_evaluator::process_deferred_fee`: deduct the
@@ -1826,7 +1844,12 @@ pub fn Database.fill_settle_order(
     // After HF core-1780 the market fees are shared to the referral program
     // by charging them through the settle owner's account.
     let recv_asset = db.require_asset(receives.asset_id)?
-    let market_fees = db.pay_market_fees(owner, recv_asset, receives, is_maker)?
+    // The owner of the settle order pays market fees to the issuer of the collateral
+    // asset; after HF core-1780 these fees are shared to the referral program, which
+    // C++ flags by passing the settle owner account to pay_market_fees.
+    let settle_owner: Option<bitshares.protocol.ObjectId> =
+        if db.head_block_time().sec_since_epoch >= HARDFORK_CORE_1780_TIME { .Some(owner) } else { .None }
+    let market_fees = pay_market_fees_opt(mut db, settle_owner, recv_asset, receives, is_maker)?
     let receives_after_mf = bitshares.protocol.Asset.sub(receives, market_fees)?
     let pays_asset = db.require_asset(pays.asset_id)?
     let force_settle_fees = if pay_force_settle_fee {

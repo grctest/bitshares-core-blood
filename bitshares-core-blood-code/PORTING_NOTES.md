@@ -729,3 +729,20 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
 - Trap: `x?` cannot be used inside `assert` in a `test` block — bind
   `let v = db.lookup(id) ?? Default {}` first.
 - Full suite: **301 passed, 2 skipped, 0 failed** (was 293), `blood check .` clean.
+
+### market matching: HF core-1780 gate on settle-order market fee sharing
+
+- `pay_market_fees` is now a thin wrapper over `pay_market_fees_opt(mut db, seller,
+  recv_asset, receives, is_maker)` which takes an `Option<ObjectId>` seller, matching
+  C++ `database::pay_market_fees( const account_object* seller, ... )`:
+  `is_rewards_allowed()` is false when the seller account is unknown, so no fee is
+  shared with the referral program.
+- `Database.fill_settle_order` passes the settle owner only when
+  `head_block_time() >= HARDFORK_CORE_1780_TIME` (C++ sets `settle_owner_ptr` under the
+  same gate); before that the collateral market fee all goes to the issuer's
+  `accumulated_fees`.
+- `tests/settle_tests.blood`: two more cases
+  (`market_fee_of_settle_order_before_hardfork_1780` /
+  `..._after_hardfork_1780`): 50% market fee on the collateral, 90% reward with 10%
+  to the referrer; the pre-1780 case fails against the old implementation.
+- Full suite: **303 passed, 2 skipped, 0 failed** (was 301).

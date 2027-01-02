@@ -275,3 +275,90 @@ test "due settle order without a call order is cancelled" {
     let driven = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
     assert driven.force_settled_volume == 0
 }
+
+fn add_account(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    name: str,
+    registrar: bitshares.protocol.ObjectId,
+    referrer: bitshares.protocol.ObjectId,
+    referrer_rewards_percentage: u16
+) {
+    let acc = bitshares.chain.AccountObject {}
+    acc.id = bitshares.protocol.account_id(idnum)
+    acc.name = name.clone()
+    acc.registrar = registrar
+    acc.referrer = referrer
+    acc.lifetime_referrer = referrer
+    acc.referrer_rewards_percentage = referrer_rewards_percentage
+    db.accounts.insert(acc.id, acc)
+}
+
+fn set_core_market_fee(mut db: bitshares.chain.Database, percent: u16, reward_percent: u16) {
+    let core = db.get_core_asset()
+    core.options.market_fee_percent = percent
+    core.options.max_market_fee = bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+    core.options.flags = bitshares.protocol.ASSET_FLAG_CHARGE_MARKET_FEE
+    core.options.extensions.reward_percent = .Some(reward_percent)
+    db.assets.insert(core.id, core)
+}
+
+fn vesting_total(db: bitshares.chain.Database, owner: bitshares.protocol.ObjectId, asset: bitshares.protocol.ObjectId) -> i64 {
+    let total = 0
+    for id in db.vesting_balances.keys() {
+        let v = db.vesting_balances.lookup(id) ?? bitshares.chain.VestingBalanceObject {}
+        if v.owner == owner && v.balance.asset_id == asset { total += v.balance.amount }
+    }
+    total
+}
+
+/// C++ `market_fee_of_settle_order_before_hardfork_1780`: the settle owner pays
+/// the collateral asset's market fee to the issuer, with no referral sharing.
+test "settle order market fee is not shared before hardfork 1780" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_590_000_000 // after CORE-342/1270, before CORE-1780
+    let (mia_id, _bad_id) = setup_mia(mut db, now, 0, 2000, 1_000_000)?
+    let core = bitshares.protocol.asset_id(0)
+    let seller = bitshares.protocol.account_id(2)
+    let registrar = bitshares.protocol.account_id(11)
+    let referrer = bitshares.protocol.account_id(12)
+    add_account(mut db, 11, "registrar".clone(), bitshares.protocol.account_id(0), bitshares.protocol.account_id(0), 0)
+    add_account(mut db, 12, "referrer".clone(), bitshares.protocol.account_id(0), bitshares.protocol.account_id(0), 0)
+    add_account(mut db, 2, "seller".clone(), registrar, referrer, 1000)
+    set_core_market_fee(mut db, 5000, 9000)
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 2000, 100_000)?
+    let _ = add_settle(mut db, 400, seller, mia_id, 11_100, now)
+    db.process_force_settlements()?
+    // 11100 MIA at 100 MIA / 1 CORE = 111 CORE; 50% market fee = 55, all to the issuer.
+    assert db.get_balance(seller, core).amount == 111 - 55
+    let core_dyn = db.require_dynamic(core)?
+    assert core_dyn.accumulated_fees == 55
+    assert vesting_total(db, registrar, core) == 0
+    assert vesting_total(db, referrer, core) == 0
+}
+
+/// C++ `market_fee_of_settle_order_after_hardfork_1780`: after CORE-1780 the
+/// market fee is shared with the referral program (90% reward, 10% to referrer).
+test "settle order market fee is shared with the referral program after hardfork 1780" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000 // after CORE-1780
+    let (mia_id, _bad_id) = setup_mia(mut db, now, 0, 2000, 1_000_000)?
+    let core = bitshares.protocol.asset_id(0)
+    let seller = bitshares.protocol.account_id(2)
+    let registrar = bitshares.protocol.account_id(11)
+    let referrer = bitshares.protocol.account_id(12)
+    add_account(mut db, 11, "registrar".clone(), bitshares.protocol.account_id(0), bitshares.protocol.account_id(0), 0)
+    add_account(mut db, 12, "referrer".clone(), bitshares.protocol.account_id(0), bitshares.protocol.account_id(0), 0)
+    add_account(mut db, 2, "seller".clone(), registrar, referrer, 1000)
+    set_core_market_fee(mut db, 5000, 9000)
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 2000, 100_000)?
+    let _ = add_settle(mut db, 400, seller, mia_id, 11_100, now)
+    db.process_force_settlements()?
+    // market fee = 111 * 50% = 55; reward = 90% of 55 = 49; referrer gets 10% = 4,
+    // registrar the remaining 45; the issuer keeps 55 - 49 = 6.
+    assert db.get_balance(seller, core).amount == 111 - 55
+    let core_dyn = db.require_dynamic(core)?
+    assert core_dyn.accumulated_fees == 6
+    assert vesting_total(db, referrer, core) == 4
+    assert vesting_total(db, registrar, core) == 45
+}
