@@ -72,6 +72,7 @@ pub fn apply_committee_member_update(mut db: Database, op: bitshares.protocol.Co
 pub fn apply_committee_member_update_global_parameters(mut db: Database, op: bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation.validate(op)?
     bitshares.protocol.ChainParameters.validate(op.new_parameters)?
+    bitshares.chain.check_global_parameters_hf(db.head_block_time(), op.new_parameters)?
     db.global_property.pending_parameters = .Some(op.new_parameters.clone())
     bitshares.protocol.OperationResult.VoidResult
 }

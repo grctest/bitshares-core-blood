@@ -1,0 +1,102 @@
+// Ported from C++ tests/bsip86_tests.cpp: market-fee-network-percent
+// hardfork gating and bounds.
+namespace tests.bsip86
+
+fn parameter_update(_db: bitshares.chain.Database, percent: u16) -> bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {
+    let p = bitshares.protocol.ChainParameters {}
+    p.extensions.market_fee_network_percent = .Some(percent)
+    let op = bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}
+    op.new_parameters = p
+    op
+}
+
+fn update_fails(mut db: bitshares.chain.Database, percent: u16) -> bool {
+    let op = parameter_update(db, percent)
+    let failed = false
+    try {
+        let _ = db.apply_operation(.CommitteeMemberUpdateGlobalParameters(op))?
+    } catch {
+        bitshares.chain.ChainError { .. } => { failed = true },
+        bitshares.protocol.AssertionFailed { .. } => { failed = true },
+        std.DivByZero { .. } => { failed = true },
+        std.Overflow { .. } => { failed = true },
+    }
+    failed
+}
+
+/// C++ `hardfork_time_test`: the network share defaults to zero, cannot be set
+/// before BSIP-86, rejects values above 30%, and accepts a valid percentage.
+test "market fee network percent is hardfork-gated and bounded" {
+    let db = bitshares.chain.Database.new()
+    assert db.global_property.parameters.get_market_fee_network_percent() == 0
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_500_000_000 }
+    assert update_fails(mut db, 1)
+    assert db.global_property.parameters.get_market_fee_network_percent() == 0
+
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    assert update_fails(mut db, 3001)
+    assert db.global_property.parameters.get_market_fee_network_percent() == 0
+    assert update_fails(mut db, 3000) == false
+    let pending = db.global_property.pending_parameters ?? bitshares.protocol.ChainParameters {}
+    assert pending.get_market_fee_network_percent() == 3000
+    db.global_property.pending_parameters = .None
+    let op = parameter_update(db, 1123)
+    let _ = db.apply_operation(.CommitteeMemberUpdateGlobalParameters(op))?
+    let pending2 = db.global_property.pending_parameters ?? bitshares.protocol.ChainParameters {}
+    assert pending2.get_market_fee_network_percent() == 1123
+}
+
+fn vesting_total(db: bitshares.chain.Database, owner: bitshares.protocol.ObjectId, asset: bitshares.protocol.ObjectId) -> i64 {
+    let total = 0
+    for id in db.vesting_balances.keys() {
+        let v = db.vesting_balances.lookup(id) ?? bitshares.chain.VestingBalanceObject {}
+        if v.owner == owner && v.balance.asset_id == asset { total += v.balance.amount }
+    }
+    total
+}
+
+/// C++ `fee_sharing_test`: a 11.23% network share of a 1% market fee is
+/// deposited to the committee account and the issuer keeps the remainder. The
+/// first fee is not shared while the parameter is still zero.
+fn market_fee(mut db: bitshares.chain.Database, asset: bitshares.protocol.ObjectId, seller: bitshares.protocol.ObjectId) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let a = db.require_asset(asset)?
+    let _ = db.pay_market_fees(seller, a, bitshares.protocol.Asset.new(100_000, asset), true)?
+}
+
+fn create_fee_asset(mut db: bitshares.chain.Database) -> bitshares.protocol.ObjectId fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.market_fee_percent = 100
+    common.max_market_fee = bitshares.protocol.GRAPHENE_MAX_SHARE_SUPPLY
+    common.flags = bitshares.protocol.ASSET_FLAG_CHARGE_MARKET_FEE
+    common.issuer_permissions = bitshares.protocol.DEFAULT_UIA_ASSET_ISSUER_PERMISSION
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.issuer = bitshares.protocol.account_id(0)
+    op.symbol = "ALICECOIN"
+    op.precision = 4
+    op.common_options = common
+    match db.apply_operation(.AssetCreate(op))? {
+        .ObjectId(id) => id,
+        _ => bitshares.protocol.ObjectId {},
+    }
+}
+
+test "market fee network share is withheld from issuer accumulated fees" {
+    let db = bitshares.chain.Database.new()
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    let asset = create_fee_asset(mut db)?
+    let seller = bitshares.protocol.account_id(2)
+    market_fee(mut db, asset, seller)?
+    assert db.require_dynamic(asset)?.accumulated_fees == 1000
+    assert vesting_total(db, bitshares.protocol.account_id(0), asset) == 0
+
+    db.global_property.parameters.extensions.market_fee_network_percent = .Some(1123)
+    market_fee(mut db, asset, seller)?
+    // Two fees of 1000: issuer accumulated grows by 888 (1000 - 112) each.
+    assert db.require_dynamic(asset)?.accumulated_fees == 1000 + 888
+    assert vesting_total(db, bitshares.protocol.account_id(0), asset) == 112
+}

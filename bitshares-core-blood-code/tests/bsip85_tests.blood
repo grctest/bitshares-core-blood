@@ -1,0 +1,48 @@
+// Ported from C++ tests/bsip85_tests.cpp: maker-fee-discount parameter
+// hardfork gating and bounds.
+namespace tests.bsip85
+
+fn parameter_update(_db: bitshares.chain.Database, discount: u16) -> bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {
+    let p = bitshares.protocol.ChainParameters {}
+    p.extensions.maker_fee_discount_percent = .Some(discount)
+    let op = bitshares.protocol.CommitteeMemberUpdateGlobalParametersOperation {}
+    op.new_parameters = p
+    op
+}
+
+fn update_fails(mut db: bitshares.chain.Database, discount: u16) -> bool {
+    let op = parameter_update(db, discount)
+    let failed = false
+    try {
+        let _ = db.apply_operation(.CommitteeMemberUpdateGlobalParameters(op))?
+    } catch {
+        bitshares.chain.ChainError { .. } => { failed = true },
+        bitshares.protocol.AssertionFailed { .. } => { failed = true },
+        std.DivByZero { .. } => { failed = true },
+        std.Overflow { .. } => { failed = true },
+    }
+    failed
+}
+
+/// C++ `hardfork_time_test`: zero by default; updates are rejected before
+/// BSIP-85, values above 100% are rejected, and a valid value is accepted.
+test "maker fee discount parameter is hardfork-gated and bounded" {
+    let db = bitshares.chain.Database.new()
+    assert db.global_property.parameters.get_maker_fee_discount_percent() == 0
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_500_000_000 }
+    assert update_fails(mut db, 1)
+    assert db.global_property.parameters.get_maker_fee_discount_percent() == 0
+
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    assert update_fails(mut db, 10_001)
+    assert db.global_property.parameters.get_maker_fee_discount_percent() == 0
+    assert update_fails(mut db, 10_000) == false
+    let pending = db.global_property.pending_parameters ?? bitshares.protocol.ChainParameters {}
+    assert pending.get_maker_fee_discount_percent() == 10_000
+    // A second valid update reaches the pending parameters as well.
+    db.global_property.pending_parameters = .None
+    let op = parameter_update(db, 1123)
+    let _ = db.apply_operation(.CommitteeMemberUpdateGlobalParameters(op))?
+    let pending2 = db.global_property.pending_parameters ?? bitshares.protocol.ChainParameters {}
+    assert pending2.get_maker_fee_discount_percent() == 1123
+}
