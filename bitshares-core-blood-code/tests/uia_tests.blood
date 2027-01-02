@@ -1,0 +1,207 @@
+// Ported from C++ tests/uia_tests.cpp: whitelist / blacklist transfer gating
+// (is_authorized_asset), transfer_restricted and override_transfer.
+namespace tests.uia
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+@derive(Copy)
+struct Env {
+    pub asset: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub issuer: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub alice: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub bob: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub white: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub black: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+fn zero_fees(mut db: bitshares.chain.Database) {
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+}
+
+fn add_account(mut db: bitshares.chain.Database, idnum: u64, name: str) -> bitshares.protocol.ObjectId {
+    let acc = bitshares.chain.AccountObject {}
+    acc.id = bitshares.protocol.account_id(idnum)
+    acc.name = name.clone()
+    let aid = acc.id
+    db.accounts.insert(aid, acc)
+    aid
+}
+
+/// Creates a user-issued asset (1.3.1) with the given flags and authority lists.
+fn setup(
+    mut db: bitshares.chain.Database,
+    flags: u16,
+    whitelist_authorities: Vec<bitshares.protocol.ObjectId>,
+    blacklist_authorities: Vec<bitshares.protocol.ObjectId>
+) -> Env fails { std.Overflow, bitshares.chain.ChainError } {
+    let core = bitshares.protocol.asset_id(0)
+    let asset_id = bitshares.protocol.asset_id(1)
+    let issuer = add_account(mut db, 7, "issuer")
+    let alice = add_account(mut db, 8, "alice")
+    let bob = add_account(mut db, 9, "bob")
+    let white = add_account(mut db, 10, "white")
+    let black = add_account(mut db, 11, "black")
+
+    let dyn_id = oid((2u64 << 56) | (3u64 << 48) | 201)
+    let dyn = bitshares.chain.AssetDynamicDataObject {}
+    dyn.id = dyn_id
+    dyn.current_supply = 1_000_000
+    db.asset_dynamic.insert(dyn_id, dyn)
+    let asset = bitshares.chain.AssetObject {}
+    asset.id = asset_id
+    asset.symbol = "UIA"
+    asset.precision = 5
+    asset.issuer = issuer
+    asset.dynamic_asset_data_id = dyn_id
+    asset.options.max_supply = 1_000_000_000
+    asset.options.flags = flags
+    asset.options.issuer_permissions = bitshares.protocol.DEFAULT_UIA_ASSET_ISSUER_PERMISSION
+    asset.options.whitelist_authorities = whitelist_authorities.clone()
+    asset.options.blacklist_authorities = blacklist_authorities.clone()
+    asset.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core),
+        quote: bitshares.protocol.Asset.new(1, asset_id),
+    }
+    db.assets.insert(asset_id, asset)
+    db.adjust_balance(alice, bitshares.protocol.Asset.new(100_000, asset_id))?
+    Env { asset: asset_id, issuer: issuer, alice: alice, bob: bob, white: white, black: black }
+}
+
+fn set_whitelisted(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, by: bitshares.protocol.ObjectId) {
+    let a = db.require_account(acct) ?? bitshares.chain.AccountObject {}
+    a.whitelisting_accounts.push(by)
+    db.accounts.insert(acct, a)
+}
+
+fn set_blacklisted(mut db: bitshares.chain.Database, acct: bitshares.protocol.ObjectId, by: bitshares.protocol.ObjectId) {
+    let a = db.require_account(acct) ?? bitshares.chain.AccountObject {}
+    a.blacklisting_accounts.push(by)
+    db.accounts.insert(acct, a)
+}
+
+fn transfer_op(from: bitshares.protocol.ObjectId, to: bitshares.protocol.ObjectId, asset: bitshares.protocol.ObjectId, amount: i64) -> bitshares.protocol.TransferOperation {
+    let op = bitshares.protocol.TransferOperation {}
+    op.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    op.from = from
+    op.to = to
+    op.amount = bitshares.protocol.Asset.new(amount, asset)
+    op
+}
+
+fn transfer_fails(mut db: bitshares.chain.Database, op: bitshares.protocol.TransferOperation) -> bool {
+    let failed = false
+    try {
+        let _ = db.apply_operation(.Transfer(op.clone()))?
+    } catch {
+        bitshares.chain.ChainError { .. } => { failed = true },
+        bitshares.protocol.AssertionFailed { .. } => { failed = true },
+        std.DivByZero { .. } => { failed = true },
+        std.Overflow { .. } => { failed = true },
+    }
+    failed
+}
+
+/// C++ `transfer_whitelist_uia`: an asset with the white_list flag only lets
+/// accounts whitelisted by one of its whitelist authorities transact.
+test "whitelisted asset restricts transfers to whitelisted accounts" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    let env = setup(mut db, bitshares.protocol.ASSET_FLAG_WHITE_LIST, [bitshares.protocol.account_id(10)], [])?
+    // Nobody is whitelisted yet: transfer is refused.
+    assert transfer_fails(mut db, transfer_op(env.alice, env.bob, env.asset, 1000))
+    // The issuer being whitelisted by the whitelist authority does not help bob.
+    set_whitelisted(mut db, env.alice, env.white)
+    assert transfer_fails(mut db, transfer_op(env.alice, env.bob, env.asset, 1000))
+    set_whitelisted(mut db, env.bob, env.white)
+    let _ = db.apply_operation(.Transfer(transfer_op(env.alice, env.bob, env.asset, 1000)))?
+    assert db.get_balance(env.bob, env.asset).amount == 1000
+}
+
+/// C++ `is_authorized_asset`: the blacklist is only consulted once the asset has
+/// the white_list flag or the account has an allowed_assets restriction (fast
+/// path); with the flag set it blocks the listed accounts.
+test "blacklisted accounts are blocked when the whitelist flag is set" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    // No white_list flag: fast path allows the transfer even if the account is
+    // "blacklisted" by the asset's blacklist authority.
+    let env = setup(mut db, 0, [], [bitshares.protocol.account_id(11)])?
+    set_blacklisted(mut db, env.alice, env.black)
+    let _ = db.apply_operation(.Transfer(transfer_op(env.alice, env.bob, env.asset, 1000)))?
+    assert db.get_balance(env.bob, env.asset).amount == 1000
+
+    // With the white_list flag the same blacklisting blocks the transfer.
+    let db2 = bitshares.chain.Database.new()
+    zero_fees(mut db2)
+    db2.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    let env2 = setup(mut db2, bitshares.protocol.ASSET_FLAG_WHITE_LIST, [bitshares.protocol.account_id(10)], [bitshares.protocol.account_id(11)])?
+    set_whitelisted(mut db2, env2.alice, env2.white)
+    set_whitelisted(mut db2, env2.bob, env2.white)
+    set_blacklisted(mut db2, env2.alice, env2.black)
+    assert transfer_fails(mut db2, transfer_op(env2.alice, env2.bob, env2.asset, 1000))
+    assert db2.get_balance(env2.bob, env2.asset).amount == 0
+}
+
+/// C++ `transfer_restricted_test`: with the transfer_restricted flag only the
+/// issuer may send or receive the asset.
+test "transfer restricted asset can only move to and from the issuer" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    let env = setup(mut db, bitshares.protocol.ASSET_FLAG_TRANSFER_RESTRICTED, [], [])?
+    // alice -> bob (neither is the issuer) is refused.
+    assert transfer_fails(mut db, transfer_op(env.alice, env.bob, env.asset, 1000))
+    // alice -> issuer is allowed.
+    let _ = db.apply_operation(.Transfer(transfer_op(env.alice, env.issuer, env.asset, 1000)))?
+    assert db.get_balance(env.issuer, env.asset).amount == 1000
+    // issuer -> bob is allowed.
+    let _ = db.apply_operation(.Transfer(transfer_op(env.issuer, env.bob, env.asset, 1000)))?
+    assert db.get_balance(env.bob, env.asset).amount == 1000
+}
+
+/// C++ `override_transfer_test`: the issuer may move funds only when the asset
+/// carries the override_authority flag, and only the issuer may call it.
+test "override transfer requires the override authority flag and the issuer" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    let env = setup(mut db, 0, [], [])?
+    let op = bitshares.protocol.OverrideTransferOperation {}
+    op.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    op.issuer = env.issuer
+    op.from = env.alice
+    op.to = env.bob
+    op.amount = bitshares.protocol.Asset.new(1000, env.asset)
+    // The flag is not set: refused.
+    let no_flag = try { let _ = db.apply_operation(.OverrideTransfer(op.clone()))?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert no_flag
+    assert db.get_balance(env.bob, env.asset).amount == 0
+
+    // Enable the flag on the asset.
+    let asset = db.require_asset(env.asset)?
+    asset.options.flags = asset.options.flags | bitshares.protocol.ASSET_FLAG_OVERRIDE_AUTHORITY
+    db.assets.insert(asset.id, asset)
+    // Wrong issuer is refused.
+    let wrong = op.clone()
+    wrong.issuer = env.bob
+    let bad_issuer = try { let _ = db.apply_operation(.OverrideTransfer(wrong))?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert bad_issuer
+    // The issuer can now override the transfer.
+    let _ = db.apply_operation(.OverrideTransfer(op))?
+    assert db.get_balance(env.bob, env.asset).amount == 1000
+    assert db.get_balance(env.alice, env.asset).amount == 99_000
+}

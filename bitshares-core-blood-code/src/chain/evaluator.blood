@@ -10,8 +10,17 @@ pub struct TransactionEvaluationState {
     pub current_block_time: bitshares.protocol.TimePointSec = bitshares.protocol.TimePointSec {}
 }
 
+/// C++ `is_authorized_asset` (is_authorized_asset.hpp): fast path when the asset
+/// has no white_list flag and the account has no allowed_assets restriction, then
+/// the slow check in is_authorized_asset.cpp.
 pub fn is_authorized_asset(db: Database, acct: AccountObject, asset_obj: AssetObject) -> bool {
-    if acct.id == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT) { return true }
+    let fast_check = (asset_obj.options.flags & bitshares.protocol.ASSET_FLAG_WHITE_LIST) == 0
+        && (acct.allowed_assets is .None)
+    if fast_check { return true }
+    // committee-account is always allowed to transact after BSIP 86
+    if db.head_block_time().sec_since_epoch >= HARDFORK_BSIP_86_TIME {
+        if acct.id == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT) { return true }
+    }
     match acct.allowed_assets {
         .Some(allowed) => {
             let found = false
