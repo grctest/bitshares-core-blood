@@ -771,3 +771,30 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
   `TMPDIR=/workspace/.bloodtmp blood test --engine native tests/authority_tests.blood`
   (4/4 pass there).
 - Full suite: **304 passed, 5 skipped, 0 failed** (was 303 passed, 2 skipped).
+
+### asset_claim_fees container + asset_update_bitasset backing-asset prohibitions (bitasset_tests)
+
+- `apply_asset_claim_fees` now ports C++
+  `asset_claim_fees_evaluator::do_evaluate`/`do_apply`: the *container* is
+  `claim_from_asset_id` when present, else the claimed asset; the issuer check is
+  against the container; `AssetObject.can_accumulate_fee` (new, in
+  `asset_object.blood`) allows fees in the asset itself or, for a market-issued
+  asset, in its short backing asset; the claim is deducted from
+  `accumulated_fees` (same asset) or `accumulated_collateral_fees` (collateral
+  asset) with the C++ "Attempt to claim more fees / backing-asset fees" asserts.
+- `apply_asset_update_bitasset` now ports the backing-asset change block of
+  `asset_update_bitasset_evaluator::do_evaluate`: refuse while globally settled,
+  while `current_supply != 0`, while `accumulated_collateral_fees != 0`; after HF
+  core-922_931 refuse self-backing, require equal precision for prediction
+  markets, apply the committee-issued and `check_children_of_bitasset` rules
+  (A backed by B backed by A, committee children, non-committee children with a
+  market-issued backing asset), forbid a bitasset backed by a bitasset, and
+  require `feed_lifetime_sec` / `force_settlement_delay_sec` above `block_interval`.
+- `tests/bitasset_tests.blood` (new, 3 tests): collateral-denominated fee claims
+  through the bitasset container (partial, full, over-claim), the pre-BSIP-87
+  refusal, and the backing-asset change prohibitions (supply, unclaimed fees,
+  self-backing) plus the successful change once clear. Two of them fail against
+  the previous implementation.
+- Trap: `db.asset_bitasset.insert(id, bad)` moves `bad`; clone it when the struct
+  is read afterwards.
+- Full suite: **307 passed, 5 skipped, 0 failed** (was 304).

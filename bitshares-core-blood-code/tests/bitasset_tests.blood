@@ -1,0 +1,233 @@
+// Ported from C++ tests/bitasset_tests.cpp: collateral-denominated fee claims
+// (asset_claim_fees with claim_from_asset_id) and the backing-asset change
+// prohibitions of asset_update_bitasset (asset_evaluator.cpp).
+namespace tests.bitasset
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+struct Env {
+    pub mia: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub bad_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub issuer: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub second: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub option: bitshares.protocol.BitassetOptions = bitshares.protocol.BitassetOptions {}
+}
+
+fn zero_fees(mut db: bitshares.chain.Database) {
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+}
+
+fn add_account(mut db: bitshares.chain.Database, idnum: u64, name: str) {
+    let acc = bitshares.chain.AccountObject {}
+    acc.id = bitshares.protocol.account_id(idnum)
+    acc.name = name.clone()
+    db.accounts.insert(acc.id, acc)
+}
+
+/// Creates MIA (1.3.1) backed by CORE and a second user asset OTHER (1.3.2).
+fn setup(
+    mut db: bitshares.chain.Database,
+    now: u32,
+    supply: i64,
+    collateral_fees: i64
+) -> Env fails { bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    let core_id = bitshares.protocol.asset_id(0)
+    let mia_id = bitshares.protocol.asset_id(1)
+    let other_id = bitshares.protocol.asset_id(2)
+    add_account(mut db, 7, "issuer")
+    let issuer = bitshares.protocol.account_id(7)
+
+    let mia_dyn_id = oid((2u64 << 56) | (3u64 << 48) | 101)
+    let mia_dyn = bitshares.chain.AssetDynamicDataObject {}
+    mia_dyn.id = mia_dyn_id
+    mia_dyn.current_supply = supply
+    mia_dyn.accumulated_collateral_fees = collateral_fees
+    db.asset_dynamic.insert(mia_dyn_id, mia_dyn)
+    let mia = bitshares.chain.AssetObject {}
+    mia.id = mia_id
+    mia.symbol = "MIA"
+    mia.precision = 5
+    mia.issuer = issuer
+    mia.dynamic_asset_data_id = mia_dyn_id
+    mia.options.max_supply = 1_000_000_000
+    mia.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core_id),
+        quote: bitshares.protocol.Asset.new(1, mia_id),
+    }
+    let bad_id = oid((2u64 << 56) | (4u64 << 48) | 101)
+    mia.bitasset_data_id = .Some(bad_id)
+    db.assets.insert(mia_id, mia)
+
+    let bad = bitshares.chain.AssetBitassetDataObject {}
+    bad.id = bad_id
+    bad.asset_id = mia_id
+    bad.options.short_backing_asset = core_id
+    bad.options.feed_lifetime_sec = 900
+    bad.options.force_settlement_delay_sec = 900
+    let feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(100, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1100,
+    }
+    bad.median_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1750 }
+    bad.current_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1750 }
+    bad.current_maintenance_collateralization = bitshares.protocol.PriceFeed.maintenance_collateralization(feed)?
+    bad.current_initial_collateralization = bad.current_maintenance_collateralization
+    db.asset_bitasset.insert(bad_id, bad.clone())
+
+    let other_dyn_id = oid((2u64 << 56) | (3u64 << 48) | 102)
+    let other_dyn = bitshares.chain.AssetDynamicDataObject {}
+    other_dyn.id = other_dyn_id
+    db.asset_dynamic.insert(other_dyn_id, other_dyn)
+    let other = bitshares.chain.AssetObject {}
+    other.id = other_id
+    other.symbol = "OTHER"
+    other.precision = 5
+    other.issuer = issuer
+    other.dynamic_asset_data_id = other_dyn_id
+    other.options.max_supply = 1_000_000_000
+    db.assets.insert(other_id, other)
+
+    Env {
+        mia: mia_id,
+        bad_id: bad_id,
+        issuer: issuer,
+        second: other_id,
+        option: bad.options.clone(),
+    }
+}
+
+fn claim_op(
+    issuer: bitshares.protocol.ObjectId,
+    claim_from: Option<bitshares.protocol.ObjectId>,
+    amount: i64,
+    asset: bitshares.protocol.ObjectId
+) -> bitshares.protocol.AssetClaimFeesOperation {
+    let op = bitshares.protocol.AssetClaimFeesOperation {}
+    op.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    op.issuer = issuer
+    op.amount_to_claim = bitshares.protocol.Asset.new(amount, asset)
+    op.claim_from_asset_id = claim_from
+    op
+}
+
+fn update_options(env: Env, backing: bitshares.protocol.ObjectId) -> bitshares.protocol.AssetUpdateBitassetOperation {
+    let op = bitshares.protocol.AssetUpdateBitassetOperation {}
+    op.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    op.issuer = env.issuer
+    op.asset_to_update = env.mia
+    let opts = env.option.clone()
+    opts.short_backing_asset = backing
+    op.new_options = opts
+    op
+}
+
+/// C++ `change_backing_asset_prohibitions`: collateral-denominated fees cannot be
+/// claimed before HF BSIP 87/74, are tracked in `accumulated_collateral_fees`, and
+/// cannot be over-claimed.
+test "collateral denominated fees are claimed from the bitasset container" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    // 40 CORE of collateral fees accumulated on MIA (1 CORE units here).
+    let env = setup(mut db, 1_700_000_000, 0, 4000)?
+    let core = bitshares.protocol.asset_id(0)
+
+    // Claiming collateral fees from the bitasset.
+    let op = claim_op(env.issuer, .Some(env.mia), 1000, core)
+    let _ = db.apply_operation(.AssetClaimFees(op))?
+    assert db.get_balance(env.issuer, core).amount == 1000
+    assert db.require_dynamic(env.mia)?.accumulated_collateral_fees == 3000
+    // Claiming the rest works too.
+    let op2 = claim_op(env.issuer, .Some(env.mia), 3000, core)
+    let _ = db.apply_operation(.AssetClaimFees(op2))?
+    assert db.get_balance(env.issuer, core).amount == 4000
+    assert db.require_dynamic(env.mia)?.accumulated_collateral_fees == 0
+
+    // Over-claiming is rejected.
+    let op3 = claim_op(env.issuer, .Some(env.mia), 1, core)
+    let over = try { let _ = db.apply_operation(.AssetClaimFees(op3))?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert over
+}
+
+/// C++ `asset_claim_fees_evaluator::do_evaluate`: before HF BSIP 87/74 the
+/// collateral-denominated fee claim is rejected outright.
+test "collateral fee claim is rejected before hardfork BSIP 87" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    // 1596117300 is HARDFORK_CORE_BSIP_87_74_COLLATFEE_TIME.
+    let env = setup(mut db, 1_590_000_000, 0, 4000)?
+    let core = bitshares.protocol.asset_id(0)
+    let op = claim_op(env.issuer, .Some(env.mia), 1000, core)
+    let refused = try { let _ = db.apply_operation(.AssetClaimFees(op))?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert refused
+    assert db.require_dynamic(env.mia)?.accumulated_collateral_fees == 4000
+}
+
+/// C++ `change_backing_asset_prohibitions`: a backing asset change is blocked
+/// while collateral fees are unclaimed, while a supply exists, and for
+/// self-backing.
+test "backing asset change is prohibited" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    // Supply exists: cannot change the backing asset.
+    let env = setup(mut db, 1_700_000_000, 1_000_000, 0)?
+    let op = update_options(env.clone(), env.second)
+    let supply_blocked = try { let _ = db.apply_operation(.AssetUpdateBitasset(op))?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert supply_blocked
+    let bad = db.asset_bitasset.lookup(env.bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad.options.short_backing_asset == bitshares.protocol.asset_id(0)
+
+    // No supply, but unclaimed collateral fees: still blocked.
+    let env2 = setup(mut db, 1_700_000_000, 0, 4000)?
+    let op2 = update_options(env2.clone(), env2.second)
+    let fees_blocked = try { let _ = db.apply_operation(.AssetUpdateBitasset(op2))?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert fees_blocked
+    assert (db.asset_bitasset.lookup(env2.bad_id) ?? bitshares.chain.AssetBitassetDataObject {}).options.short_backing_asset == bitshares.protocol.asset_id(0)
+
+    // Self-backing is prohibited (HF core-922_931).
+    let env3 = setup(mut db, 1_700_000_000, 0, 0)?
+    let op3 = update_options(env3.clone(), env3.mia)
+    let self_blocked = try { let _ = db.apply_operation(.AssetUpdateBitasset(op3))?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert self_blocked
+
+    // With no supply and no unclaimed fees, the change succeeds.
+    let op4 = update_options(env3.clone(), env3.second)
+    let _ = db.apply_operation(.AssetUpdateBitasset(op4))?
+    assert (db.asset_bitasset.lookup(env3.bad_id) ?? bitshares.chain.AssetBitassetDataObject {}).options.short_backing_asset == env3.second
+}

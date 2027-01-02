@@ -183,6 +183,37 @@ pub fn apply_asset_update(mut db: Database, op: bitshares.protocol.AssetUpdateOp
     bitshares.protocol.OperationResult.VoidResult
 }
 
+/// C++ `check_children_of_bitasset` (asset_evaluator.cpp): refuse a backing asset
+/// change that would invalidate an asset backed by the asset being updated.
+fn check_children_of_bitasset(
+    db: Database,
+    asset_to_update: bitshares.protocol.ObjectId,
+    new_short_backing: bitshares.protocol.ObjectId,
+    new_backing_asset: AssetObject
+) -> () fails { ChainError } {
+    let core_id = bitshares.protocol.asset_id(0)
+    if new_backing_asset.id == core_id { return }
+    let committee = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT)
+    let ids = db.asset_bitasset.keys()
+    for bid in ids {
+        let bad = db.asset_bitasset.lookup(bid) ?? AssetBitassetDataObject {}
+        if bad.options.short_backing_asset != asset_to_update { continue }
+        let child = db.require_asset(bad.asset_id)?
+        if child.id == new_short_backing {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                "A BitAsset would be invalidated by changing this backing asset ('A' backed by 'B' backed by 'A').")
+        }
+        if child.issuer == committee {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                "A blockchain-controlled market asset would be invalidated by changing this backing asset.")
+        }
+        if new_backing_asset.is_market_issued() {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                "A non-blockchain controlled BitAsset would be invalidated by changing this backing asset.")
+        }
+    }
+}
+
 pub fn apply_asset_update_bitasset(mut db: Database, op: bitshares.protocol.AssetUpdateBitassetOperation) -> bitshares.protocol.OperationResult fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
     bitshares.protocol.BitassetOptions.validate(op.new_options)?
     let hf_now = db.head_block_time()
@@ -230,6 +261,74 @@ pub fn apply_asset_update_bitasset(mut db: Database, op: bitshares.protocol.Asse
         let new_b = op.new_options.extensions.black_swan_response_method
         let changed = match old_b { .Some(a) => match new_b { .Some(b) => a != b, .None => true }, .None => new_b is .Some(_) }
         if changed { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Owner can not update BSRM") }
+    }
+    let after_922_931 = hf_next_maint.sec_since_epoch > HARDFORK_CORE_922_931_TIME
+    let core_id = bitshares.protocol.asset_id(0)
+    // Are we changing the backing asset? (C++ asset_update_bitasset_evaluator::do_evaluate)
+    if op.new_options.short_backing_asset != bad.options.short_backing_asset {
+        if bad.is_globally_settled() {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot change backing asset after a global settlement has executed")
+        }
+        let dyn = db.require_dynamic(asset.id)?
+        if dyn.current_supply != 0 {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot change backing asset if there is already a current supply.")
+        }
+        if dyn.accumulated_collateral_fees != 0 {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Must claim collateral-denominated fees before changing backing asset.")
+        }
+        let new_backing_asset = db.require_asset(op.new_options.short_backing_asset)?
+        // hf 922_931 is a consensus/logic change. This hf cannot be removed.
+        if after_922_931 {
+            if op.new_options.short_backing_asset == asset.id {
+                fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Cannot update an asset to be backed by itself.")
+            }
+            if bad.is_prediction_market && asset.precision != new_backing_asset.precision {
+                fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "The precision of the asset and backing asset must be equal.")
+            }
+            let committee = bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT)
+            if asset.issuer == committee {
+                if new_backing_asset.is_market_issued() {
+                    let nbad = match new_backing_asset.bitasset_data_id {
+                        .Some(id) => db.asset_bitasset.lookup(id) ?? AssetBitassetDataObject {},
+                        .None => AssetBitassetDataObject {},
+                    }
+                    if nbad.options.short_backing_asset != core_id {
+                        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                            "May not modify a blockchain-controlled market asset to be backed by an asset which is not backed by CORE.")
+                    }
+                    check_children_of_bitasset(db, op.asset_to_update, op.new_options.short_backing_asset, new_backing_asset.clone())?
+                } else if new_backing_asset.id != core_id {
+                    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                        "May not modify a blockchain-controlled market asset to be backed by an asset which is not market issued asset nor CORE.")
+                }
+            } else if new_backing_asset.id != core_id {
+                check_children_of_bitasset(db, op.asset_to_update, op.new_options.short_backing_asset, new_backing_asset.clone())?
+            }
+            // The new backing asset must be CORE or a UIA, not another bitasset.
+            if new_backing_asset.is_market_issued() {
+                let nbad = match new_backing_asset.bitasset_data_id {
+                    .Some(id) => db.asset_bitasset.lookup(id) ?? AssetBitassetDataObject {},
+                    .None => AssetBitassetDataObject {},
+                }
+                let backing_backing_asset_id = nbad.options.short_backing_asset
+                if backing_backing_asset_id != core_id {
+                    let bba = db.require_asset(backing_backing_asset_id)?
+                    if bba.is_market_issued() {
+                        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                            "A BitAsset cannot be backed by a BitAsset that itself is backed by a BitAsset.")
+                    }
+                }
+            }
+        }
+    }
+    if after_922_931 {
+        let block_interval = db.global_property.parameters.block_interval
+        if op.new_options.feed_lifetime_sec <= block_interval.to_u32() {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Feed lifetime must exceed block interval.")
+        }
+        if op.new_options.force_settlement_delay_sec <= block_interval.to_u32() {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Force settlement delay must exceed block interval.")
+        }
     }
     let old_options = bad.options.clone()
     bad.options = op.new_options.clone()
@@ -654,14 +753,36 @@ pub fn apply_asset_claim_fees(mut db: Database, op: bitshares.protocol.AssetClai
     bitshares.protocol.AssetClaimFeesOperation.validate(op)?
     check_asset_claim_fees_hardfork_87_74_collatfee(db.head_block_time(), op)?
     let _issuer = db.require_account(op.issuer)?
-    let asset = db.require_asset(op.amount_to_claim.asset_id)?
-    if asset.issuer != op.issuer { fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "issuer mismatch") }
-    let dyn = db.require_dynamic(asset.id)?
-    if dyn.accumulated_fees < op.amount_to_claim.amount {
-        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "not enough accumulated fees")
+    // C++: the container is `claim_from_asset_id` when given (fees a bitasset has
+    // accumulated in its collateral asset), else the claimed asset itself.
+    let container_id = match op.claim_from_asset_id {
+        .Some(id) => id,
+        .None => op.amount_to_claim.asset_id,
     }
-    dyn.accumulated_fees -= op.amount_to_claim.amount
-    db.asset_dynamic.insert(asset.dynamic_asset_data_id, dyn)
+    let container = db.require_asset(container_id)?
+    if container.issuer != op.issuer {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Asset fees may only be claimed by the issuer")
+    }
+    let short_backing_asset = match container.bitasset_data_id {
+        .Some(bad_id) => (db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}).options.short_backing_asset,
+        .None => bitshares.protocol.ObjectId { number: 0 },
+    }
+    if !container.can_accumulate_fee(short_backing_asset, op.amount_to_claim) {
+        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Asset is not backed by the claimed asset and does not hold it as fees")
+    }
+    let dyn = db.require_dynamic(container.id)?
+    if container.id == op.amount_to_claim.asset_id {
+        if op.amount_to_claim.amount > dyn.accumulated_fees {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Attempt to claim more fees than have accumulated within asset")
+        }
+        dyn.accumulated_fees -= op.amount_to_claim.amount
+    } else {
+        if op.amount_to_claim.amount > dyn.accumulated_collateral_fees {
+            fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "Attempt to claim more backing-asset fees than have accumulated")
+        }
+        dyn.accumulated_collateral_fees -= op.amount_to_claim.amount
+    }
+    db.asset_dynamic.insert(container.dynamic_asset_data_id, dyn)
     db.adjust_balance(op.issuer, op.amount_to_claim)?
     bitshares.protocol.OperationResult.VoidResult
 }

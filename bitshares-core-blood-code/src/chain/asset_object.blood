@@ -223,6 +223,11 @@ pub struct AssetObject {
 
 pub fn AssetObject.is_valid_symbol(symbol: str) -> bool { bitshares.protocol.is_valid_symbol(symbol) }
 pub fn AssetObject.is_market_issued(a: AssetObject) -> bool { a.bitasset_data_id is .Some(_) }
+/// C++ `asset_object::can_accumulate_fee`: an asset can hold fees denominated in
+/// itself, or, when market issued, in its short backing asset.
+pub fn AssetObject.can_accumulate_fee(a: AssetObject, short_backing_asset: bitshares.protocol.ObjectId, fee: bitshares.protocol.Asset) -> bool {
+    fee.asset_id == a.id || (a.is_market_issued() && fee.asset_id == short_backing_asset)
+}
 pub fn AssetObject.is_liquidity_pool_share_asset(a: AssetObject) -> bool { a.for_liquidity_pool is .Some(_) }
 pub fn AssetObject.can_force_settle(a: AssetObject) -> bool { (a.options.flags & bitshares.protocol.ASSET_FLAG_DISABLE_FORCE_SETTLE) == 0 }
 pub fn AssetObject.can_global_settle(a: AssetObject) -> bool { (a.options.issuer_permissions & bitshares.protocol.ASSET_FLAG_GLOBAL_SETTLE) != 0 }
