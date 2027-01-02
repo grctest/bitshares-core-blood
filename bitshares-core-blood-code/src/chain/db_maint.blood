@@ -1003,13 +1003,17 @@ pub fn Database.process_bitassets(mut db: Database) -> () fails { ChainError } {
         let upd = bad.clone()
         upd.force_settled_volume = 0
         let asset = db.assets.lookup(upd.asset_id) ?? AssetObject {}
-        if (asset.options.flags & (bitshares.protocol.ASSET_FLAG_WITNESS_FED_ASSET | bitshares.protocol.ASSET_FLAG_COMMITTEE_FED_ASSET)) != 0 {
+        // C++ process_bitassets(): clear expired feeds only after hardfork core-518,
+        // only for witness/committee fed smartcoins, and only when the lifetime
+        // does not underflow the current head time.
+        let after_hf_core_518 = now.sec_since_epoch >= HARDFORK_CORE_518_TIME
+        if after_hf_core_518 && upd.options.feed_lifetime_sec < now.sec_since_epoch
+            && (asset.options.flags & (bitshares.protocol.ASSET_FLAG_WITNESS_FED_ASSET | bitshares.protocol.ASSET_FLAG_COMMITTEE_FED_ASSET)) != 0 {
+            let calculated = now.sec_since_epoch - upd.options.feed_lifetime_sec
             let feeds: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.TimePointSec, PriceFeedWithIcr)> = []
             for f in upd.feeds {
-                if f.1.sec_since_epoch != 0 && now.sec_since_epoch >= f.1.sec_since_epoch
-                    && now.sec_since_epoch - f.1.sec_since_epoch < upd.options.feed_lifetime_sec {
-                    feeds.push(f.clone())
-                }
+                // keep feeds with feed_time >= calculated (strict < is expired)
+                if !(f.1.sec_since_epoch < calculated) { feeds.push(f.clone()) }
             }
             upd.feeds = feeds
         }

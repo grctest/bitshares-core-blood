@@ -915,3 +915,17 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
   `@skip`ped and passes under the VM lane (tiny TCR call order now keeps debt 5 /
   collateral 1 instead of being fully closed).
 - Full suite: **335 passed, 9 skipped, 0 failed** (was 334 passed, 10 skipped).
+
+### CORE-518 / BSIP-36 feed expiry in process_bitassets (smartcoin_tests)
+
+- `Database.process_bitassets` now matches C++ `db_maint.cpp:963`: expired
+  price feeds are cleared only after `HARDFORK_CORE_518_TIME`, only for
+  witness- or committee-fed smartcoins, and only when
+  `feed_lifetime_sec < head_epoch_seconds`. The keep test is the C++ strict
+  `feed_time < head_time - feed_lifetime_sec` comparison (boundary feed kept).
+  Previously Blood pruned expired feeds unconditionally and rejected feeds with
+  a future publication time.
+- Added `tests/smartcoin_tests.blood` (3 tests): pre-/post-HF expiry behavior with
+  the boundary feed, non-smartcoin assets keeping their feeds, and the lifetime
+  underflow guard. `force_settled_volume` reset is asserted too.
+- Full suite: **338 passed, 9 skipped, 0 failed** (was 335 passed, 9 skipped).

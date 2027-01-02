@@ -1,0 +1,127 @@
+// Ported from C++ tests/smartcoin_tests.cpp (BSIP-36 / CORE-518 feed expiry):
+// process_bitassets() only clears expired price feeds after hardfork core-518,
+// only for witness/committee fed smartcoins, and uses a strict `<` comparison.
+namespace tests.smartcoin
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+fn feed_obj() -> bitshares.protocol.PriceFeed {
+    bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(1)),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+            quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1100,
+    }
+}
+
+fn add_smartcoin(
+    mut db: bitshares.chain.Database,
+    asset_num: u64,
+    flags: u16,
+    lifetime: u32,
+    feed_times: Vec<u32>
+) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) {
+    let asset_id = bitshares.protocol.asset_id(asset_num)
+    let dyn_id = oid((2u64 << 56) | (3u64 << 48) | (100 + asset_num))
+    let dyn = bitshares.chain.AssetDynamicDataObject {}
+    dyn.id = dyn_id
+    db.asset_dynamic.insert(dyn_id, dyn)
+    let asset = bitshares.chain.AssetObject {}
+    asset.id = asset_id
+    asset.symbol = "BIT${asset_num}"
+    asset.precision = 5
+    asset.issuer = bitshares.protocol.account_id(0)
+    asset.dynamic_asset_data_id = dyn_id
+    asset.options.max_supply = 1_000_000_000
+    asset.options.flags = flags
+    let bad_id = oid((2u64 << 56) | (4u64 << 48) | (100 + asset_num))
+    asset.bitasset_data_id = .Some(bad_id)
+    db.assets.insert(asset_id, asset)
+
+    let bad = bitshares.chain.AssetBitassetDataObject {}
+    bad.id = bad_id
+    bad.asset_id = asset_id
+    bad.options.short_backing_asset = bitshares.protocol.asset_id(0)
+    bad.options.feed_lifetime_sec = lifetime
+    bad.force_settled_volume = 123
+    let i: u64 = 0
+    for t in feed_times {
+        bad.feeds.push((
+            bitshares.protocol.account_id(16 + i),
+            bitshares.protocol.TimePointSec { sec_since_epoch: t },
+            bitshares.chain.PriceFeedWithIcr { feed: feed_obj(), initial_collateral_ratio: 1750 },
+        ))
+        i += 1
+    }
+    db.asset_bitasset.insert(bad_id, bad)
+    (asset_id, bad_id)
+}
+
+/// C++ `smartcoin_tests/bsip36`: expired feeds are kept before hardfork core-518
+/// and cleared after it; the exact boundary feed_time == head - lifetime stays.
+test "process_bitassets clears expired smartcoin feeds only after core-518" {
+    let db = bitshares.chain.Database.new()
+    let hf: u32 = bitshares.chain.HARDFORK_CORE_518_TIME
+    let lifetime: u32 = 900
+    let calculated: u32 = hf - lifetime
+
+    let usd = bitshares.protocol.asset_id(1)
+    let (_asset_id, bad_id) = add_smartcoin(mut db, 1,
+        bitshares.protocol.ASSET_FLAG_WITNESS_FED_ASSET, lifetime,
+        [calculated, calculated - 1, calculated + 100])
+
+    // Before HF: nothing is removed, even though all feeds are expired by now.
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: hf - 1 }
+    db.process_bitassets()?
+    let before = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert before.feeds.len() == 3
+    assert before.force_settled_volume == 0
+
+    // After HF: feed_time < head_time - feed_lifetime_sec is removed; the
+    // boundary feed (feed_time == calculated) and the newer one remain.
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: hf }
+    db.process_bitassets()?
+    let after = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert after.feeds.len() == 2
+    assert after.feeds[0].1.sec_since_epoch == calculated
+    assert after.feeds[1].1.sec_since_epoch == calculated + 100
+    let _ = usd
+}
+
+/// C++ `smartcoin_tests/bsip36_update_feed_producers`: feeds of non-witness and
+/// non-committee fed assets are never cleared by process_bitassets().
+test "process_bitassets keeps feeds of non witness or committee fed assets" {
+    let db = bitshares.chain.Database.new()
+    let hf: u32 = bitshares.chain.HARDFORK_CORE_518_TIME
+    let lifetime: u32 = 900
+    let calculated: u32 = hf - lifetime
+    let (_a, bad_id) = add_smartcoin(mut db, 1, 0, lifetime, [calculated - 1, calculated - 200])
+
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: hf }
+    db.process_bitassets()?
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad.feeds.len() == 2
+}
+
+/// C++ process_bitassets() guards the arithmetic with
+/// `o.options.feed_lifetime_sec < head_epoch_seconds`.
+test "process_bitassets skips feed cleanup when lifetime exceeds head time" {
+    let db = bitshares.chain.Database.new()
+    let usd = bitshares.protocol.asset_id(1)
+    let (_a, bad_id) = add_smartcoin(mut db, 1,
+        bitshares.protocol.ASSET_FLAG_COMMITTEE_FED_ASSET, 2_000_000_000, [1, 2, 3])
+
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec {
+        sec_since_epoch: bitshares.chain.HARDFORK_CORE_518_TIME,
+    }
+    db.process_bitassets()?
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad.feeds.len() == 3
+    let _ = usd
+}
