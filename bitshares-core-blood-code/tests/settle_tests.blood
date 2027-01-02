@@ -1,0 +1,277 @@
+// Tests for C++ `settle_tests.cpp`: expired force-settlement orders are settled
+// against the least collateralized short, or cancelled (global settlement, null
+// settlement price, 100% offset, zero amount) by
+// `database::clear_expired_force_settlements` (db_update.cpp).
+namespace tests.settle
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+struct Fixture {
+    pub db: bitshares.chain.Database = bitshares.chain.Database {}
+    pub mia: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+    pub bad_id: bitshares.protocol.ObjectId = bitshares.protocol.ObjectId { number: 0 }
+}
+
+/// Creates a market-issued asset (id 1) backed by CORE (id 0) with a 100 MIA /
+/// 1 CORE feed and the requested settlement parameters.
+fn setup_mia(
+    mut db: bitshares.chain.Database,
+    now: u32,
+    offset: u16,
+    max_volume: u16,
+    supply: i64
+) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) fails { bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    let mia_id = bitshares.protocol.asset_id(1)
+    let core_id = bitshares.protocol.asset_id(0)
+    let dyn_id = oid((2u64 << 56) | (3u64 << 48) | 100)
+    let dyn = bitshares.chain.AssetDynamicDataObject {}
+    dyn.id = dyn_id
+    dyn.current_supply = supply
+    db.asset_dynamic.insert(dyn_id, dyn)
+    let asset = bitshares.chain.AssetObject {}
+    asset.id = mia_id
+    asset.symbol = "MIA"
+    asset.precision = 5
+    asset.issuer = bitshares.protocol.account_id(0)
+    asset.dynamic_asset_data_id = dyn_id
+    asset.options.max_supply = 1_000_000_000
+    asset.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core_id),
+        quote: bitshares.protocol.Asset.new(1, mia_id),
+    }
+    let bad_id = oid((2u64 << 56) | (4u64 << 48) | 100)
+    asset.bitasset_data_id = .Some(bad_id)
+    db.assets.insert(mia_id, asset)
+    let bad = bitshares.chain.AssetBitassetDataObject {}
+    bad.id = bad_id
+    bad.asset_id = mia_id
+    bad.options.short_backing_asset = core_id
+    bad.options.force_settlement_delay_sec = 0
+    bad.options.maximum_force_settlement_volume = max_volume
+    bad.options.force_settlement_offset_percent = offset
+    let feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(100, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        maintenance_collateral_ratio: 1850,
+        maximum_short_squeeze_ratio: 1250,
+    }
+    bad.median_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1850 }
+    bad.current_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1850 }
+    bad.current_maintenance_collateralization = bitshares.protocol.PriceFeed.maintenance_collateralization(feed)?
+    bad.current_initial_collateralization = bad.current_maintenance_collateralization
+    db.asset_bitasset.insert(bad_id, bad.clone())
+    (mia_id, bad_id)
+}
+
+fn add_call(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    borrower: bitshares.protocol.ObjectId,
+    mia_id: bitshares.protocol.ObjectId,
+    collateral: i64,
+    debt: i64
+) -> bitshares.protocol.ObjectId fails { bitshares.protocol.AssertionFailed } {
+    let core_id = bitshares.protocol.asset_id(0)
+    let call = bitshares.chain.CallOrderObject {}
+    call.id = oid(idnum)
+    call.borrower = borrower
+    call.collateral = collateral
+    call.debt = debt
+    call.call_price = bitshares.protocol.Price.from_assets(
+        bitshares.protocol.Asset.new(collateral, core_id),
+        bitshares.protocol.Asset.new(debt, mia_id)
+    )?
+    let cid = call.id
+    db.call_orders.insert(cid, call)
+    cid
+}
+
+fn add_settle(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    owner: bitshares.protocol.ObjectId,
+    mia_id: bitshares.protocol.ObjectId,
+    amount: i64,
+    date: u32
+) -> bitshares.protocol.ObjectId {
+    let fs = bitshares.chain.ForceSettlementObject {}
+    fs.id = oid(idnum)
+    fs.owner = owner
+    fs.balance = bitshares.protocol.Asset.new(amount, mia_id)
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: date }
+    let fid = fs.id
+    db.force_settlements.insert(fid, fs)
+    fid
+}
+
+/// C++ `settle_order_cancel_due_to_gs`
+test "settle order is cancelled when the asset is globally settled" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, bad_id) = setup_mia(mut db, now, 0, 2000, 1_000_000)?
+    let borrower = bitshares.protocol.account_id(1)
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 300, borrower, mia_id, 2000, 100_000)?
+    let settle_id = add_settle(mut db, 400, seller, mia_id, 11_100, now)
+    // A non-null settlement_price means the bitasset is globally settled.
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    bad.settlement_price = bad.current_feed.feed.settlement_price
+    bad.settlement_fund = 2000
+    db.asset_bitasset.insert(bad_id, bad)
+    let gs = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert gs.is_globally_settled()
+    db.process_force_settlements()?
+    // The order is cancelled and the escrowed debt refunded to its owner.
+    assert db.force_settlements.lookup(settle_id) is .None
+    assert db.get_balance(seller, mia_id).amount == 11_100
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 0
+    // No call order was touched.
+    assert db.call_orders.len() == 1
+    let call = db.call_orders.lookup(oid(300)) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 100_000 && call.collateral == 2000
+}
+
+/// C++ `settle_order_cancel_due_to_no_feed`
+test "settle order is cancelled when there is no settlement price" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, bad_id) = setup_mia(mut db, now, 0, 2000, 1_000_000)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 2000, 100_000)?
+    let settle_id = add_settle(mut db, 400, seller, mia_id, 11_100, now)
+    // The feed expired: current_feed.settlement_price is null.
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    bad.current_feed.feed.settlement_price = bitshares.protocol.Price {}
+    db.asset_bitasset.insert(bad_id, bad)
+    db.process_force_settlements()?
+    let null_feed = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bitshares.protocol.Price.is_null(null_feed.current_feed.feed.settlement_price)
+    assert db.force_settlements.lookup(settle_id) is .None
+    assert db.get_balance(seller, mia_id).amount == 11_100
+}
+
+/// C++ `settle_order_cancel_due_to_100_percent_offset`
+test "settle order is cancelled when the force settlement offset is 100 percent" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, bad_id) = setup_mia(mut db, now, 10_000, 2000, 1_000_000)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 2000, 100_000)?
+    let settle_id = add_settle(mut db, 400, seller, mia_id, 11_100, now)
+    db.process_force_settlements()?
+    // The feed is unchanged and the settle order is refunded.
+    let cur_bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bitshares.protocol.Price.eq_price(
+        cur_bad.current_feed.feed.settlement_price,
+        bitshares.protocol.Price.from_assets(
+            bitshares.protocol.Asset.new(100, mia_id),
+            bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+        )?
+    )
+    assert db.force_settlements.lookup(settle_id) is .None
+    assert db.get_balance(seller, mia_id).amount == 11_100
+    assert db.call_orders.len() == 1
+}
+
+/// C++ `settle_order_cancel_due_to_zero_amount`
+test "settle order with a zero balance is cancelled" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, _bad_id) = setup_mia(mut db, now, 0, 2000, 1_000_000)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 2000, 100_000)?
+    let settle_id = add_settle(mut db, 400, seller, mia_id, 0, now)
+    db.process_force_settlements()?
+    assert db.force_settlements.lookup(settle_id) is .None
+    assert db.get_balance(seller, mia_id).amount == 0
+    assert db.call_orders.len() == 1
+}
+
+/// C++ `clear_expired_force_settlements`: a due order settles against the least
+/// collateralized short and `force_settled_volume` tracks the settled debt.
+test "due settle order settles against the least collateralized call order" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, bad_id) = setup_mia(mut db, now, 0, 2000, 1_000_000)?
+    let borrower = bitshares.protocol.account_id(1)
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 300, borrower, mia_id, 2000, 100_000)?
+    let settle_id = add_settle(mut db, 400, seller, mia_id, 11_100, now)
+    db.process_force_settlements()?
+    // 11100 MIA at 100 MIA / 1 CORE = 111 CORE.
+    let call = db.call_orders.lookup(oid(300)) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 100_000 - 11_100
+    assert call.collateral == 2000 - 111
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 111
+    assert db.get_balance(seller, mia_id).amount == 0
+    assert db.force_settlements.lookup(settle_id) is .None
+    let driven = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert driven.force_settled_volume == 11_100
+}
+
+/// C++ `clear_expired_force_settlements`: orders are processed per settlement
+/// asset, capped by `max_force_settlement_volume`, and a not-yet-due order is
+/// left alone (and stops the loop for that asset).
+test "settle order respects the maximum force settlement volume" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    // 1% of a 100000 supply = 1000 MIA max settlement volume.
+    let (mia_id, bad_id) = setup_mia(mut db, now, 0, 100, 100_000)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 2000, 100_000)?
+    let settle_id = add_settle(mut db, 400, seller, mia_id, 5000, now)
+    db.process_force_settlements()?
+    // Only 1000 MIA is settled; the rest of the order stays open.
+    let driven = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert driven.force_settled_volume == 1000
+    let remaining = db.force_settlements.lookup(settle_id) ?? bitshares.chain.ForceSettlementObject {}
+    assert remaining.balance.amount == 4000
+    let call = db.call_orders.lookup(oid(300)) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 100_000 - 1000
+    // Re-running does not settle more: the volume limit is already reached.
+    db.process_force_settlements()?
+    let driven = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert driven.force_settled_volume == 1000
+    assert (db.force_settlements.lookup(settle_id) ?? bitshares.chain.ForceSettlementObject {}).balance.amount == 4000
+}
+
+/// C++ `clear_expired_force_settlements`: an order whose settlement date has not
+/// been reached is left untouched.
+test "settle order is not processed before its settlement date" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, bad_id) = setup_mia(mut db, now, 0, 2000, 1_000_000)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 300, bitshares.protocol.account_id(1), mia_id, 2000, 100_000)?
+    let settle_id = add_settle(mut db, 400, seller, mia_id, 11_100, now + 600)
+    db.process_force_settlements()?
+    assert db.force_settlements.lookup(settle_id) is .Some(_)
+    let driven = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert driven.force_settled_volume == 0
+    let call = db.call_orders.lookup(oid(300)) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 100_000
+    assert db.get_balance(seller, mia_id).amount == 0
+}
+
+/// C++ `clear_expired_force_settlements`: with no debt position to match the due
+/// order is cancelled and the debt refunded.
+test "due settle order without a call order is cancelled" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, bad_id) = setup_mia(mut db, now, 0, 2000, 1_000_000)?
+    let seller = bitshares.protocol.account_id(2)
+    let settle_id = add_settle(mut db, 400, seller, mia_id, 11_100, now)
+    db.process_force_settlements()?
+    assert db.force_settlements.lookup(settle_id) is .None
+    assert db.get_balance(seller, mia_id).amount == 11_100
+    let driven = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert driven.force_settled_volume == 0
+}

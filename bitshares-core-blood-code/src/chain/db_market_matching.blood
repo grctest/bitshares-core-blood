@@ -617,179 +617,194 @@ pub fn Database.check_all_call_orders(mut db: Database) -> () fails { ChainError
     }
 }
 
-pub fn Database.process_force_settlements(mut db: Database) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let now = db.head_block_time()
-    let fs_ids = db.force_settlements.keys()
-    for fid in fs_ids {
-        let fs = match db.force_settlements.lookup(fid) {
-            .Some(x) => x,
-            .None => continue,
+/// C++ `by_expiration` index ordering for force settlements:
+/// (settlement_asset_id, settlement_date, id).
+fn settle_expiration_cmp(a: ForceSettlementObject, b: ForceSettlementObject) -> std.Ordering {
+    if a.balance.asset_id.number < b.balance.asset_id.number { return .Less }
+    if a.balance.asset_id.number > b.balance.asset_id.number { return .Greater }
+    if a.settlement_date.sec_since_epoch < b.settlement_date.sec_since_epoch { return .Less }
+    if a.settlement_date.sec_since_epoch > b.settlement_date.sec_since_epoch { return .Greater }
+    if a.id.number < b.id.number { return .Less }
+    if a.id.number > b.id.number { return .Greater }
+    .Equal
+}
+
+/// C++ `database::clear_expired_force_settlements` (db_update.cpp), per market
+/// issued asset: settle the due force-settlement orders against the least
+/// collateralized short, or cancel them.
+fn Database.clear_expired_settles_for_asset(
+    mut db: Database,
+    group: Vec<bitshares.protocol.ObjectId>,
+    current_asset: bitshares.protocol.ObjectId,
+    head_time: bitshares.protocol.TimePointSec,
+    before_184: bool,
+    before_342: bool
+) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let current_asset_finished = false
+    let max_settlement_volume: i64 = 0
+    let have_max_volume = false
+    let fill_price = bitshares.protocol.Price {}
+    let have_fill_price = false
+    let settlement_price = bitshares.protocol.Price {}
+    let have_settlement_price = false
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        // C++ `settlement_index.lower_bound(current_asset)` picks the first
+        // remaining order of this asset every iteration.
+        let settle = ForceSettlementObject {}
+        let found = false
+        for oid in group {
+            if found { break }
+            match db.force_settlements.lookup(oid) {
+                .Some(o) => { settle = o; found = true },
+                .None => (),
+            }
         }
-        if fs.settlement_date.sec_since_epoch > now.sec_since_epoch { continue }
-        let debt_asset_id = fs.balance.asset_id
-        let asset_obj = match db.assets.lookup(debt_asset_id) {
+        if !found { break }
+        let mia_object = match db.assets.lookup(current_asset) {
             .Some(a) => a,
-            .None => { let _ = db.force_settlements.remove(fid); continue },
+            .None => break,
         }
-        let bad_id = match asset_obj.bitasset_data_id {
+        let bad_id = match mia_object.bitasset_data_id {
             .Some(id) => id,
-            .None => { let _ = db.force_settlements.remove(fid); continue },
+            .None => break,
         }
-        let bad = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
-        if bad.is_globally_settled() {
-            let sp = bad.settlement_price
-            if bitshares.protocol.Price.is_null(sp) || bad.settlement_fund <= 0 { continue }
-            let collateral_id = bad.options.short_backing_asset
-            let fill_price = sp
-            let cur_fs = match db.force_settlements.lookup(fid) { .Some(x) => x, .None => continue }
-            let debt = cur_fs.balance.amount
-            if debt <= 0 { let _ = db.force_settlements.remove(fid); continue }
-            let collateral = bitshares.protocol.Price.mul_asset(fill_price, bitshares.protocol.Asset.new(debt, debt_asset_id))?
-            if collateral.amount > bad.settlement_fund {
-                let inv = bitshares.protocol.Price.invert(fill_price)
-                let derived = bitshares.protocol.Price.mul_asset(inv, bitshares.protocol.Asset.new(bad.settlement_fund, collateral_id))?
-                debt = derived.amount
-                if debt > cur_fs.balance.amount { debt = cur_fs.balance.amount }
-                if debt <= 0 { continue }
-                collateral.amount = bitshares.protocol.Price.mul_asset(fill_price, bitshares.protocol.Asset.new(debt, debt_asset_id))?.amount
-            }
-            if collateral.amount <= 0 { continue }
-            let fee_percent = match bad.options.extensions.force_settle_fee_percent { .Some(v) => v, .None => 0 }
-            let mut_fee = market_calculate_percent(collateral.amount, fee_percent)
-            if mut_fee > collateral.amount { mut_fee = collateral.amount }
-            if mut_fee > 0 {
-                let dyn = db.require_dynamic(debt_asset_id)?
-                dyn.accumulated_collateral_fees += mut_fee
-                db.asset_dynamic.insert(dyn.id, dyn)
-            }
-            let owner_receives = collateral.amount - mut_fee
-            if owner_receives > 0 {
-                db.adjust_balance(cur_fs.owner, bitshares.protocol.Asset.new(owner_receives, collateral_id))?
-            }
-            add_supply(mut db, asset_obj.clone(), -debt)?
-            let bad_upd = bad
-            bad_upd.settlement_fund -= collateral.amount
-            bad_upd.force_settled_volume += debt
-            db.asset_bitasset.insert(bad_id, bad_upd)
-            cur_fs.balance.amount -= debt
-            if cur_fs.balance.amount <= 0 { let _ = db.force_settlements.remove(fid) } else { db.force_settlements.insert(fid, cur_fs) }
+        let mia = db.asset_bitasset.lookup(bad_id) ?? AssetBitassetDataObject {}
+        if mia.is_globally_settled() {
+            // C++: "Canceling a force settlement because of black swan".
+            db.cancel_settle_order(settle.id)?
             continue
         }
-        if bitshares.protocol.Price.is_null(bad.current_feed.feed.settlement_price) {
-            // Cancel and refund the escrowed debt.
-            let owner = fs.owner
-            let amount = fs.balance
-            let _ = db.force_settlements.remove(fid)
-            db.adjust_balance(owner, amount)?
+        // Has this order not reached its settlement date? Orders are ordered by
+        // date, so every remaining order of this asset is not due either.
+        if settle.settlement_date.sec_since_epoch > head_time.sec_since_epoch { break }
+        if bitshares.protocol.Price.is_null(mia.current_feed.feed.settlement_price) {
+            // C++: "Canceling a force settlement in ${asset} because settlement price is null".
+            db.cancel_settle_order(settle.id)?
             continue
         }
-        let collateral_id = bad.options.short_backing_asset
-        let offset = bad.options.force_settlement_offset_percent
-        let fill_price = bitshares.protocol.Price.div_ratio(
-            bad.current_feed.feed.settlement_price,
-            bitshares.protocol.GRAPHENE_100_PERCENT.to_i64() - offset.to_i64(),
-            bitshares.protocol.GRAPHENE_100_PERCENT.to_i64()
-        )?
-        let dyn_supply = db.require_dynamic(debt_asset_id)?
-        let max_volume = AssetBitassetDataObject.max_force_settlement_volume(bad.clone(), dyn_supply.current_supply)
-        let processed = 0
-        let settled_any = false
-        while processed < max_volume {
-            let call_opt = find_least_collateralized_call(db, debt_asset_id, false, bitshares.protocol.Price {})
-            let call = match call_opt {
+        let offset = mia.options.force_settlement_offset_percent
+        if offset.to_u64() == bitshares.protocol.GRAPHENE_100_PERCENT {
+            // C++: "Canceling a force settlement ... because settlement offset is 100%".
+            db.cancel_settle_order(settle.id)?
+            continue
+        }
+        // Note: although current supply decreases while filling settle orders, C++
+        // always calculates with the initial value.
+        if !have_max_volume {
+            let dyn = db.require_dynamic(current_asset)?
+            max_settlement_volume = AssetBitassetDataObject.max_force_settlement_volume(mia, dyn.current_supply)
+            have_max_volume = true
+        }
+        // When current_asset_finished is true this is the 2nd time the same order
+        // is being processed; C++ moves to the next asset in that case.
+        if mia.force_settled_volume >= max_settlement_volume || current_asset_finished { break }
+        if !have_fill_price {
+            fill_price = bitshares.protocol.Price.div_ratio(
+                mia.current_feed.feed.settlement_price,
+                bitshares.protocol.GRAPHENE_100_PERCENT.to_i64() - offset.to_i64(),
+                bitshares.protocol.GRAPHENE_100_PERCENT.to_i64()
+            )?
+            have_fill_price = true
+        }
+        if before_342 {
+            // Pre-CORE-342 rounding: one settle order pays the settlement price
+            // rounded down, with the offset applied afterwards.
+            let receives = bitshares.protocol.Price.mul_asset(mia.current_feed.feed.settlement_price, settle.balance)?
+            let scaled = bitshares.protocol.mul_u128(
+                receives.amount.to_u64(),
+                (bitshares.protocol.GRAPHENE_100_PERCENT.to_i64() - offset.to_i64()).to_u64()
+            )
+            let (q, _) = bitshares.protocol.divmod_u128(scaled, bitshares.protocol.GRAPHENE_100_PERCENT)
+            receives.amount = q.lo.to_i64()
+            settlement_price = bitshares.protocol.Price.from_assets(settle.balance, receives)?
+            have_settlement_price = true
+        } else if !have_settlement_price {
+            settlement_price = fill_price
+            have_settlement_price = true
+        }
+
+        let settled = mia.force_settled_volume
+        let inner_guard: u64 = 0
+        let inner_done = false
+        while !inner_done && settled < max_settlement_volume && inner_guard < 100000 {
+            inner_guard += 1
+            let cur = match db.force_settlements.lookup(settle.id) {
+                .Some(o) => o,
+                .None => break,
+            }
+            if cur.balance.amount == 0 {
+                db.cancel_settle_order(settle.id)?
+                break
+            }
+            let call = match find_least_collateralized_short_for(db, mia, true) {
                 .Some(c) => c,
-                .None => break,
+                .None => {
+                    // C++: "No debt position found when processing force settlement".
+                    db.cancel_settle_order(settle.id)?
+                    break
+                },
             }
-            // Refresh settlement object after partial fills.
-            let cur_fs = match db.force_settlements.lookup(fid) {
-                .Some(x) => x,
-                .None => break,
-            }
-            let debt = cur_fs.balance.amount
-            if debt > call.debt { debt = call.debt }
-            let max_remaining = max_volume - processed
-            if debt > max_remaining { debt = max_remaining }
-            if debt <= 0 { break }
-            let collateral = bitshares.protocol.Price.mul_asset(fill_price, bitshares.protocol.Asset.new(debt, debt_asset_id))?
-            if collateral.amount > call.collateral {
-                collateral.amount = call.collateral
-                let inv_fill = bitshares.protocol.Price.invert(fill_price)
-                let derived = bitshares.protocol.Price.mul_asset(inv_fill, collateral)?
-                debt = derived.amount
-                if debt > cur_fs.balance.amount { debt = cur_fs.balance.amount }
-                if debt > call.debt { debt = call.debt }
-                if debt > max_remaining { debt = max_remaining }
-                if debt <= 0 { break }
-                collateral = bitshares.protocol.Price.mul_asset(fill_price, bitshares.protocol.Asset.new(debt, debt_asset_id))?
-            }
-            if debt <= 0 || collateral.amount <= 0 { break }
-            // Deduct collateral and debt from the call order.
-            let call_id = call.id
-            let borrower = call.borrower
-            let updated = call
-            updated.collateral -= collateral.amount
-            updated.debt -= debt
-            add_supply(mut db, asset_obj.clone(), -debt)?
-            // Pay the settling owner, withholding the force-settlement fee.
-            let fee_percent = match bad.options.extensions.force_settle_fee_percent { .Some(v) => v, .None => 0 }
-            let mut_fee = market_calculate_percent(collateral.amount, fee_percent)
-            if mut_fee > collateral.amount { mut_fee = collateral.amount }
-            if mut_fee > 0 {
-                let dyn = db.require_dynamic(debt_asset_id)?
-                dyn.accumulated_collateral_fees += mut_fee
-                db.asset_dynamic.insert(dyn.id, dyn)
-            }
-            let owner_receives = collateral.amount - mut_fee
-            if owner_receives > 0 {
-                db.adjust_balance(cur_fs.owner, bitshares.protocol.Asset.new(owner_receives, collateral_id))?
-            }
-            let fill = bitshares.protocol.FillOrderOperation {}
-            fill.order_id = call_id
-            fill.account_id = borrower
-            fill.pays = collateral
-            fill.receives = bitshares.protocol.Asset.new(debt, debt_asset_id)
-            fill.fill_price = fill_price
-            fill.is_maker = true
-            db.record_virtual_operation(.FillOrder(fill), bitshares.protocol.OperationResult.VoidResult)
-            if updated.debt <= 0 {
-                if updated.collateral > 0 {
-                    db.adjust_balance(borrower, bitshares.protocol.Asset.new(updated.collateral, collateral_id))?
+            let max_settlement = bitshares.protocol.Asset.new(max_settlement_volume - settled, current_asset)
+            // C++ match(settle, call, settlement_price, mia, max_settlement, fill_price):
+            // is_margin_call = false, settle_is_taker = true.
+            let new_settled = match_settle_call_impl(
+                mut db, settle.id, call.id, settlement_price, bad_id,
+                max_settlement, fill_price, false, true
+            )?
+            if !before_184 && new_settled.amount == 0 {
+                // Unable to fill this settle order. C++ marks the current asset
+                // finished when the settle order hasn't been cancelled.
+                match db.force_settlements.lookup(settle.id) {
+                    .Some(_) => current_asset_finished = true,
+                    .None => (),
                 }
-                let _ = db.call_orders.remove(call_id)
-            } else {
-                updated.call_price = bitshares.protocol.Price.from_assets(
-                    bitshares.protocol.Asset.new(updated.collateral, collateral_id),
-                    bitshares.protocol.Asset.new(updated.debt, debt_asset_id)
-                )?
-                db.call_orders.insert(call_id, updated)
+                inner_done = true
+                break
             }
-            // Update force settlement object.
-            let fs2 = cur_fs
-            fs2.balance.amount -= debt
-            let remaining_fs = fs2.balance.amount
-            if remaining_fs <= 0 {
-                let _ = db.force_settlements.remove(fid)
-            } else {
-                db.force_settlements.insert(fid, fs2)
-            }
-            processed += debt
-            settled_any = true
-            if remaining_fs <= 0 { break }
+            settled += new_settled.amount
         }
-        if settled_any {
-            bad.force_settled_volume += processed
-            db.asset_bitasset.insert(bad_id, bad)
-        } else {
-            // No matching call order could settle this order: refund it.
-            let cur = match db.force_settlements.lookup(fid) {
-                .Some(x) => x,
-                .None => continue,
-            };
-            let owner = cur.owner
-            let amount = cur.balance
-            let _ = db.force_settlements.remove(fid)
-            db.adjust_balance(owner, amount)?
+        match db.asset_bitasset.lookup(bad_id) {
+            .Some(b) => {
+                if b.force_settled_volume != settled {
+                    b.force_settled_volume = settled
+                    db.asset_bitasset.insert(bad_id, b)
+                }
+            },
+            .None => (),
         }
+    }
+}
+
+/// C++ `database::clear_expired_force_settlements` (db_update.cpp): settle every
+/// due force settlement order against the least collateralized short, or cancel
+/// it, iterating the `by_expiration` index ((asset, date, id) order).
+pub fn Database.process_force_settlements(mut db: Database) -> () fails { ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    if db.force_settlements.len() == 0 { return }
+    let head_time = db.head_block_time()
+    let maint_time = db.dynamic_global_property.next_maintenance_time
+    let before_184 = maint_time.sec_since_epoch <= HARDFORK_CORE_184_TIME // something-for-nothing
+    let before_342 = maint_time.sec_since_epoch <= HARDFORK_CORE_342_TIME // better rounding
+
+    let orders: Vec<ForceSettlementObject> = []
+    for fid in db.force_settlements.keys() {
+        match db.force_settlements.lookup(fid) {
+            .Some(o) => orders.push(o),
+            .None => (),
+        }
+    }
+    orders.sort_by { a, b => settle_expiration_cmp(a, b) }
+
+    let idx: u64 = 0
+    while idx < orders.len() {
+        let current_asset = orders[idx].balance.asset_id
+        let group: Vec<bitshares.protocol.ObjectId> = []
+        while idx < orders.len() && orders[idx].balance.asset_id == current_asset {
+            group.push(orders[idx].id)
+            idx += 1
+        }
+        db.clear_expired_settles_for_asset(group, current_asset, head_time, before_184, before_342)?
     }
 }
 
@@ -1074,6 +1089,14 @@ fn match_settle_call_impl(
             }
             mut_settle_pays = mut_call_receives.clone()
         }
+    }
+    if before_342 && mut_call_pays.amount >= call.collateral {
+        // C++ `GRAPHENE_ASSERT( call_pays < call_collateral, black_swan_exception, "" )`:
+        // the least collateralized short can't cover the match price, so the
+        // force settlement order is cancelled (C++ catches the exception in
+        // clear_expired_force_settlements and cancels the settle order).
+        db.cancel_settle_order(settle.id)?
+        return bitshares.protocol.Asset.new(0, debt_id)
     }
     if mut_call_pays.amount < mut_settle_receives.amount {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "call pays less than settle receives")

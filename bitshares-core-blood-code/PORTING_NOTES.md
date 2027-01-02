@@ -696,3 +696,36 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
   blocks and inside `assert (expr?)...` expressions; only `test` blocks may use `?`
   without a `fails` row.
 - Full suite: **293 passed, 2 skipped, 0 failed** (was 287), `blood check .` clean.
+
+### chain/db_update: exact `clear_expired_force_settlements` (C++ db_update.cpp) + settle_tests
+
+- `Database.process_force_settlements` is now a line-for-line port of C++
+  `database::clear_expired_force_settlements` instead of the previous simplified
+  loop. New behaviour:
+  * iterates the C++ `by_expiration` index order (settlement asset, settlement date,
+    object id) via `settle_expiration_cmp`, processing one settlement asset at a
+    time (`clear_expired_settles_for_asset`);
+  * a globally settled asset cancels (refunds) every due order instead of paying it
+    out of `settlement_fund` — C++ logs "Canceling a force settlement because of
+    black swan";
+  * a null `current_feed.settlement_price` cancels, and so does
+    `force_settlement_offset_percent == 100%`;
+  * `max_force_settlement_volume` is computed once per asset from the initial
+    supply, `force_settled_volume >= max` (or a `current_asset_finished` asset)
+    moves to the next asset, and the resulting `force_settled_volume` is written
+    back after the inner loop;
+  * the inner loop is the C++ `while( settled < max && find_object(settle_order) )`:
+    zero-balance cancel, "no debt position found" cancel, `match(...)` with
+    `is_margin_call = false, settle_is_taker = true`, the post-CORE-184
+    `new_settled == 0` early exit and `settled += new_settled`;
+  * the pre-CORE-342 rounding branch (`pays / (pays * feed * (100% - offset))`)
+    and the pre-CORE-342 black-swan assertion in `match_settle_call_impl`
+    (`call_pays >= call_collateral` cancels the settle order).
+- `tests/settle_tests.blood` (new, 8 tests) ports C++ `settle_tests.cpp` cases:
+  `settle_order_cancel_due_to_gs`, `_no_feed`, `_zero_amount`,
+  `_100_percent_offset`, plus due-order settlement against the least
+  collateralized short, the max-volume cap, a not-yet-due order and a due order
+  with no call order. Three of them fail against the old implementation.
+- Trap: `x?` cannot be used inside `assert` in a `test` block — bind
+  `let v = db.lookup(id) ?? Default {}` first.
+- Full suite: **301 passed, 2 skipped, 0 failed** (was 293), `blood check .` clean.
