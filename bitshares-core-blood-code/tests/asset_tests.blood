@@ -65,3 +65,142 @@ test "asset api holders are ordered by balance and honour the configured limit" 
     }
     assert refused
 }
+
+fn add_test_account(mut db: bitshares.chain.Database, idnum: u64, name: str) {
+    let acc = bitshares.chain.AccountObject {}
+    acc.id = bitshares.protocol.account_id(idnum)
+    acc.name = name.clone()
+    db.accounts.insert(acc.id, acc)
+}
+
+fn uia_create_op(issuer: bitshares.protocol.ObjectId, symbol: str) -> bitshares.protocol.AssetCreateOperation {
+    let op = bitshares.protocol.AssetCreateOperation {}
+    op.fee = bitshares.protocol.Asset.new(0, bitshares.protocol.asset_id(0))
+    op.issuer = issuer
+    op.symbol = symbol.clone()
+    op.precision = 4
+    op.common_options.max_supply = 1_000_000_000
+    op.common_options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    op
+}
+
+fn create_fails(mut db: bitshares.chain.Database, op: bitshares.protocol.AssetCreateOperation) -> bool {
+    let failed = false
+    try {
+        let _ = db.apply_operation(.AssetCreate(op.clone()))?
+    } catch {
+        bitshares.chain.ChainError { .. } => { failed = true },
+        bitshares.protocol.AssertionFailed { .. } => { failed = true },
+        std.DivByZero { .. } => { failed = true },
+        std.Overflow { .. } => { failed = true },
+    }
+    failed
+}
+
+/// C++ `uia_tests/asset_name_test`: after HARDFORK_385 an asset whose symbol has a
+/// dotted suffix may only be created by the issuer of the prefix asset, and the
+/// prefix must exist. Before that hardfork "BOND.CNY" was allowed.
+test "dotted asset symbols require the prefix asset and its issuer" {
+    let db = bitshares.chain.Database.new()
+    // Zero fees so the operations succeed without funding.
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    // Time after HARDFORK_385_TIME (1445558400).
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    add_test_account(mut db, 7, "alice")
+    add_test_account(mut db, 8, "bob")
+    let alice = bitshares.protocol.account_id(7)
+    let bob = bitshares.protocol.account_id(8)
+
+    // ALPHA is created by alice.
+    let _ = db.apply_operation(.AssetCreate(uia_create_op(alice, "ALPHA")))?
+    // The prefix must exist.
+    assert create_fails(mut db, uia_create_op(alice, "MISSING.ONE"))
+    // Only the prefix issuer may create the dotted suffix.
+    assert create_fails(mut db, uia_create_op(bob, "ALPHA.ONE"))
+    // alice can create ALPHA.ONE.
+    let _ = db.apply_operation(.AssetCreate(uia_create_op(alice, "ALPHA.ONE")))?
+    // Duplicate symbols are rejected.
+    assert create_fails(mut db, uia_create_op(bob, "ALPHA"))
+    assert create_fails(mut db, uia_create_op(alice, "ALPHA"))
+
+    // Before HARDFORK_385_TIME a dotted symbol without a prefix asset is allowed.
+    let db2 = bitshares.chain.Database.new()
+    let fees2 = bitshares.protocol.FeeSchedule.get_default()
+    fees2.zero_all_fees()
+    db2.global_property.parameters.current_fees = fees2
+    db2.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_440_000_000 }
+    db2.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_440_000_000 }
+    add_test_account(mut db2, 7, "alice")
+    let _ = db2.apply_operation(.AssetCreate(uia_create_op(bitshares.protocol.account_id(7), "BOND.CNY")))?
+}
+
+/// C++ asset_create_evaluator: a bitasset may not be backed by a bitasset that is
+/// itself backed by a bitasset.
+test "a bitasset cannot be backed by a bitasset backed by a bitasset" {
+    let db = bitshares.chain.Database.new()
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: 1_700_000_000 }
+    add_test_account(mut db, 7, "issuer")
+    let issuer = bitshares.protocol.account_id(7)
+    let core = bitshares.protocol.asset_id(0)
+
+    // FIRST is a normal bitasset backed by CORE.
+    let first = bitshares.protocol.AssetCreateOperation {}
+    first.fee = bitshares.protocol.Asset.new(0, core)
+    first.issuer = issuer
+    first.symbol = "FIRST"
+    first.precision = 5
+    first.common_options.max_supply = 1_000_000_000
+    first.common_options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let opts = bitshares.protocol.BitassetOptions {}
+    opts.short_backing_asset = core
+    first.bitasset_opts = .Some(opts.clone())
+    let fres = db.apply_operation(.AssetCreate(first))?
+    let first_id = match fres { .ObjectId(id) => id, _ => bitshares.protocol.asset_id(0) }
+
+    // SECOND backed by FIRST is fine (one level).
+    let second = bitshares.protocol.AssetCreateOperation {}
+    second.fee = bitshares.protocol.Asset.new(0, core)
+    second.issuer = issuer
+    second.symbol = "SECOND"
+    second.precision = 5
+    second.common_options.max_supply = 1_000_000_000
+    second.common_options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let opts2 = bitshares.protocol.BitassetOptions {}
+    opts2.short_backing_asset = first_id
+    second.bitasset_opts = .Some(opts2)
+    let sres = db.apply_operation(.AssetCreate(second))?
+    let second_id = match sres { .ObjectId(id) => id, _ => bitshares.protocol.asset_id(0) }
+
+    // THIRD backed by SECOND would be a bitasset backed by a bitasset backed by a
+    // bitasset: rejected.
+    let third = bitshares.protocol.AssetCreateOperation {}
+    third.fee = bitshares.protocol.Asset.new(0, core)
+    third.issuer = issuer
+    third.symbol = "THIRD"
+    third.precision = 5
+    third.common_options.max_supply = 1_000_000_000
+    third.common_options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let opts3 = bitshares.protocol.BitassetOptions {}
+    opts3.short_backing_asset = second_id
+    third.bitasset_opts = .Some(opts3)
+    assert create_fails(mut db, third)
+}

@@ -27,9 +27,53 @@ pub fn apply_asset_create(mut db: Database, op: bitshares.protocol.AssetCreateOp
     }
     let _issuer = db.require_account(op.issuer)?
     let core = bitshares.protocol.asset_id(0)
-    if op.bitasset_opts is .Some(bo) { let _ = db.require_asset(bo.short_backing_asset)? }
+    match op.bitasset_opts {
+        .Some(bo) => {
+            let backing = db.require_asset(bo.short_backing_asset)?
+            if backing.is_market_issued() {
+                let backing_bad = match backing.bitasset_data_id {
+                    .Some(id) => db.asset_bitasset.lookup(id) ?? AssetBitassetDataObject {},
+                    .None => AssetBitassetDataObject {},
+                }
+                let backing_backing_id = backing_bad.options.short_backing_asset
+                let backing_backing = db.require_asset(backing_backing_id)?
+                if backing_backing.is_market_issued() {
+                    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "May not create a bitasset backed by a bitasset backed by a bitasset.")
+                }
+                if op.issuer == bitshares.protocol.account_id(bitshares.protocol.GRAPHENE_COMMITTEE_ACCOUNT)
+                    && backing_backing_id != core {
+                    fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "May not create a blockchain-controlled market asset which is not backed by CORE.")
+                }
+            }
+        },
+        .None => (),
+    }
     if (asset_by_symbol(db, op.symbol)) is .Some(_) {
         fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION, "asset symbol already exists: ${op.symbol}")
+    }
+    // This must remain due to "BOND.CNY" being allowed before this HF.
+    if now.sec_since_epoch > HARDFORK_385_TIME {
+        let parts = op.symbol.split(".")
+        if parts.len() > 1 {
+            // C++ `op.symbol.rfind('.')`: everything before the last dot.
+            let prefix = ""
+            let pi: u64 = 0
+            while pi + 1 < parts.len() {
+                if pi > 0 { prefix.push(".") }
+                prefix.push(parts[pi].clone())
+                pi += 1
+            }
+            match asset_by_symbol(db, prefix.clone()) {
+                .Some(prefix_asset) => {
+                    if prefix_asset.issuer != op.issuer {
+                        fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                            "Asset ${op.symbol} may only be created by issuer of asset ${prefix}")
+                    }
+                },
+                .None => fail ChainError.new(TRANSACTION_PROCESS_EXCEPTION,
+                    "Asset ${op.symbol} may only be created by issuer of asset ${prefix}, but asset ${prefix} has not been created"),
+            }
+        }
     }
     let asset = AssetObject {}
     asset.id = db.next_id(1, bitshares.protocol.ASSET_OBJECT_TYPE)

@@ -798,3 +798,20 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
 - Trap: `db.asset_bitasset.insert(id, bad)` moves `bad`; clone it when the struct
   is read afterwards.
 - Full suite: **307 passed, 5 skipped, 0 failed** (was 304).
+
+### asset_create: dotted symbols (HF 385) + bitasset-backed-by-bitasset restrictions
+
+- `apply_asset_create` now ports C++ `asset_create_evaluator::do_evaluate`:
+  * after `HARDFORK_385_TIME` a symbol containing a dot may only be created by the
+    issuer of the prefix asset, and the prefix asset must already exist (the
+    pre-HF "BOND.CNY" case stays allowed);
+  * a bitasset may not be backed by a bitasset that is itself backed by a
+    bitasset, and a committee-issued market asset may only be backed by something
+    backed by CORE.
+- `tests/asset_tests.blood`: two more cases (dotted symbols require the prefix
+  asset and its issuer; bitasset-backed-by-bitasset-backed-by-bitasset rejected).
+  Both fail against the previous implementation.
+- Trap: `AssetCreateOperation.validate` requires `core_exchange_rate.quote` to be
+  the placeholder `asset_id(1)` (instance 0) — the create evaluator rewrites it to
+  the new asset id.
+- Full suite: **309 passed, 5 skipped, 0 failed** (was 307).
