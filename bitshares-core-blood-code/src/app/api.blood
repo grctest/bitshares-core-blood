@@ -114,6 +114,13 @@ pub struct NetworkBroadcastApi {
     pub pending_transaction_callbacks: Vec<u64> = []
     pub pending_transaction_notifications: u64 = 0
     pub last_pending_transaction: Option<bitshares.protocol.SignedTransaction> = .None
+    /// C++ network_broadcast_api::_callbacks: transaction id -> pending callbacks,
+    /// plus the transaction expiration used by the on_applied_block expiry sweep.
+    pub pending_callbacks_by_trx: Map<bitshares.protocol.Ripemd160, Vec<u64>> = Map.new()
+    pub pending_expirations: Map<bitshares.protocol.Ripemd160, bitshares.protocol.TimePointSec> = Map.new()
+    pub delivered_confirmations: Vec<TransactionConfirmation> = []
+    pub expired_callback_ids: Vec<u64> = []
+    pub last_confirmation: Option<TransactionConfirmation> = .None
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
@@ -122,12 +129,61 @@ pub fn NetworkBroadcastApi.broadcast_transaction(mut api: NetworkBroadcastApi, t
     api.on_pending_transaction(trx.clone())
 }
 
+priv fn NetworkBroadcastApi.remove_pending_callback(mut api: NetworkBroadcastApi, id: bitshares.protocol.Ripemd160, ticket: u64) -> () {
+    match api.pending_callbacks_by_trx.lookup(id) {
+        .Some(entries) => {
+            let kept: Vec<u64> = []
+            for entry in entries {
+                if entry != ticket { kept.push(entry) }
+            }
+            if kept.len() == 0 {
+                let _ = api.pending_callbacks_by_trx.remove(id)
+                let _ = api.pending_expirations.remove(id)
+            } else {
+                api.pending_callbacks_by_trx.insert(id, kept)
+            }
+            api.pending_callbacks -= 1
+        },
+        .None => (),
+    }
+}
+
+// C++ network_broadcast_api::broadcast_transaction_with_callback_impl:
+// register the waiter under the transaction id *before* pushing. A duplicate
+// transaction is already known and may still be included, so every waiter is
+// kept (including earlier registrations of the same id); any other push error
+// removes only the newly registered ticket.
 pub fn NetworkBroadcastApi.broadcast_transaction_with_callback(mut api: NetworkBroadcastApi, callback: u64, trx: bitshares.protocol.SignedTransaction) -> () fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
-    let _ = api.db.apply_signed_transaction(trx.clone(), true)?
+    let id = bitshares.protocol.Transaction.id(trx.transaction)
+    let list = api.pending_callbacks_by_trx.lookup(id) ?? []
+    list.push(callback)
+    api.pending_callbacks_by_trx.insert(id, list)
+    api.pending_expirations.insert(id, trx.transaction.expiration)
+    api.pending_callbacks += 1
+    try {
+        let _ = api.db.apply_signed_transaction(trx.clone(), true)?
+    } catch {
+        bitshares.chain.ChainError { code, message } => {
+            if code != bitshares.chain.DUPLICATE_TRANSACTION {
+                api.remove_pending_callback(id, callback)
+            }
+            fail bitshares.chain.ChainError { code: code, message: message.clone() }
+        },
+        bitshares.protocol.AssertionFailed { code, message } => {
+            api.remove_pending_callback(id, callback)
+            fail bitshares.protocol.AssertionFailed { code: code, message: message.clone() }
+        },
+        std.DivByZero { .. } => {
+            api.remove_pending_callback(id, callback)
+            fail std.DivByZero {}
+        },
+        std.Overflow { .. } => {
+            api.remove_pending_callback(id, callback)
+            fail std.Overflow {}
+        },
+    }
     api.db.notify_on_pending_transaction(trx.clone())
     api.on_pending_transaction(trx.clone())
-    api.callbacks.push(callback)
-    api.pending_callbacks += 1
 }
 
 pub fn NetworkBroadcastApi.broadcast_transaction_synchronous(mut api: NetworkBroadcastApi, trx: bitshares.protocol.SignedTransaction) -> TransactionConfirmation fails { bitshares.chain.ChainError, bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
@@ -148,10 +204,48 @@ pub fn NetworkBroadcastApi.broadcast_block(mut api: NetworkBroadcastApi, block: 
     api.on_applied_block(block)
 }
 
+// C++ network_broadcast_api::on_applied_block: confirm waiters for transactions
+// included in the block (dropping the registration), then release waiters whose
+// transaction expired (block timestamp > expiration) as expired.
 pub fn NetworkBroadcastApi.on_applied_block(mut api: NetworkBroadcastApi, block: bitshares.protocol.SignedBlock) -> () {
-    let _ = block
-    api.callbacks.clear()
-    api.pending_callbacks = 0
+    let bn = bitshares.protocol.BlockHeader.block_num(block.header.header)
+    let trx_num: u64 = 0
+    while trx_num < block.transactions.len() {
+        let ptx = block.transactions[trx_num].clone()
+        let id = bitshares.protocol.Transaction.id(ptx.transaction)
+        match api.pending_callbacks_by_trx.lookup(id) {
+            .Some(list) => {
+                let conf = TransactionConfirmation {}
+                conf.id = id
+                conf.block_num = bn
+                conf.trx_num = trx_num.to_u32()
+                conf.trx = ptx
+                api.delivered_confirmations.push(conf.clone())
+                api.last_confirmation = .Some(conf)
+                api.pending_callbacks -= list.len()
+                let _ = api.pending_callbacks_by_trx.remove(id)
+                let _ = api.pending_expirations.remove(id)
+            },
+            .None => (),
+        }
+        trx_num += 1
+    }
+    // expiry sweep: block timestamp past the transaction expiration
+    let ids = api.pending_expirations.keys()
+    for id in ids {
+        let exp = api.pending_expirations.lookup(id) ?? bitshares.protocol.TimePointSec {}
+        if block.header.header.timestamp.sec_since_epoch > exp.sec_since_epoch {
+            match api.pending_callbacks_by_trx.lookup(id) {
+                .Some(list) => {
+                    for cb in list { api.expired_callback_ids.push(cb) }
+                    api.pending_callbacks -= list.len()
+                },
+                .None => (),
+            }
+            let _ = api.pending_callbacks_by_trx.remove(id)
+            let _ = api.pending_expirations.remove(id)
+        }
+    }
 }
 
 pub fn NetworkBroadcastApi.set_pending_transaction_callback(mut api: NetworkBroadcastApi, callback: u64) -> () {

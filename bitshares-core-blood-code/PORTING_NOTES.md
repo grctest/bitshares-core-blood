@@ -641,3 +641,21 @@ Applied high-priority fixes from `AUDIT_REMAINING.md`:
   40/127, u64/u128 extremes, price_to_string verify + throw cases).
 
 Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .` clean).
+
+### app/api: NetworkBroadcastApi callback confirmation + expiry parity
+
+- `NetworkBroadcastApi.broadcast_transaction_with_callback` now registers its waiter
+  *before* pushing the transaction, matching C++ `broadcast_transaction_with_callback_impl`.
+  A `duplicate_transaction` (code 3030001) re-raises but keeps every waiter for that
+  transaction id (including an earlier registration), while any other push failure
+  removes only the newly registered ticket (`remove_pending_callback`) and re-raises the
+  original error.
+- `NetworkBroadcastApi.on_applied_block` now ports C++ `on_applied_block`: waiters for
+  transactions included in the block are delivered one `transaction_confirmation`
+  (`id`, `block_num`, `trx_num`, `trx`) and removed; remaining waiters whose transaction
+  expiration is strictly before the block timestamp are released as expired
+  (`expired_callback_ids`); blocks at/before the expiration keep them pending.
+- `tests/app_api_extra_tests.blood`: duplicate broadcast keeps both waiters, block
+  inclusion delivers once, re-applying the same block does not redeliver, and the
+  at/before/past expiration cases are checked. Full suite:
+  **287 passed, 2 skipped, 0 failed**.

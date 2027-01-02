@@ -25,8 +25,18 @@ test "block api and network broadcast api" {
     trx2.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 11 }
     napi.broadcast_transaction_with_callback(77, trx2)?
     assert napi.pending_callback_count() == 1
-    napi.on_applied_block(bitshares.protocol.SignedBlock {})
+    // C++ on_applied_block: a block at/before the tx expiration keeps the waiter
+    let blk_before = bitshares.protocol.SignedBlock {}
+    blk_before.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 10 }
+    napi.on_applied_block(blk_before)
+    assert napi.pending_callback_count() == 1
+    // a block past the expiration releases the waiter as expired
+    let blk_after = bitshares.protocol.SignedBlock {}
+    blk_after.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 12 }
+    napi.on_applied_block(blk_after)
     assert napi.pending_callback_count() == 0
+    assert napi.expired_callback_ids.len() == 1
+    assert napi.expired_callback_ids[0] == 77
     let trx3 = trx.clone()
     trx3.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 12 }
     let conf = napi.broadcast_transaction_synchronous(trx3)?
@@ -227,4 +237,62 @@ test "orders api grouped limit orders enforces configured limit" {
     assert refused
     let ok = oapi.get_grouped_limit_orders("BTS", "BTS", 10, .None, 10)?
     assert ok.len() == 0
+}
+
+test "network broadcast api delivers confirmations for included transactions" {
+    let db = funded_db()?
+    let napi = bitshares.app.NetworkBroadcastApi { db: db.clone() }
+    let trx = bitshares.protocol.SignedTransaction {}
+    let op = bitshares.protocol.CustomOperation {}
+    op.payer = bitshares.protocol.account_id(0)
+    let base_fee = bitshares.protocol.FeeSchedule.get_default()
+    let req_fee = base_fee.calculate_fee(.Custom(op.clone()))?
+    op.fee = bitshares.protocol.Asset.new(req_fee.amount + 10_000, bitshares.protocol.asset_id(0))
+    trx.transaction.operations.push(.Custom(op))
+    trx.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 100 }
+    let id = bitshares.protocol.Transaction.id(trx.transaction)
+    // two callbacks for the same transaction: the second push throws
+    // duplicate_transaction but keeps both waiters alive (C++ parity)
+    napi.broadcast_transaction_with_callback(11, trx.clone())?
+    let dup = try { let _ = napi.broadcast_transaction_with_callback(22, trx.clone())?; false } catch {
+        bitshares.chain.ChainError { code, .. } => code == bitshares.chain.DUPLICATE_TRANSACTION,
+        bitshares.protocol.AssertionFailed { .. } => false,
+        std.DivByZero { .. } => false,
+        std.Overflow { .. } => false,
+    }
+    assert dup
+    assert napi.pending_callback_count() == 2
+    // a rejected push that is not a duplicate removes its waiter again
+    let bad_op = bitshares.protocol.CustomOperation {}
+    bad_op.payer = bitshares.protocol.account_id(99)
+    let bad_req = base_fee.calculate_fee(.Custom(bad_op.clone()))?
+    bad_op.fee = bitshares.protocol.Asset.new(bad_req.amount + 10_000, bitshares.protocol.asset_id(0))
+    let bad = bitshares.protocol.SignedTransaction {}
+    bad.transaction.operations.push(.Custom(bad_op))
+    bad.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 101 }
+    let rejected = try { let _ = napi.broadcast_transaction_with_callback(33, bad)?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert rejected
+    assert napi.pending_callback_count() == 2
+    // block including the transaction confirms both waiters once
+    let blk = bitshares.protocol.SignedBlock {}
+    blk.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 50 }
+    let ptx = bitshares.protocol.ProcessedTransaction {}
+    ptx.transaction = trx.transaction.clone()
+    blk.transactions.push(ptx)
+    napi.on_applied_block(blk.clone())
+    assert napi.pending_callback_count() == 0
+    assert napi.delivered_confirmations.len() == 1
+    assert napi.delivered_confirmations[0].id == id
+    assert napi.delivered_confirmations[0].block_num == 1
+    assert napi.delivered_confirmations[0].trx_num == 0
+    assert napi.last_confirmation is .Some(_)
+    // a later block must not deliver the same confirmation again
+    napi.on_applied_block(blk.clone())
+    assert napi.delivered_confirmations.len() == 1
+    assert napi.expired_callback_ids.len() == 0
 }
