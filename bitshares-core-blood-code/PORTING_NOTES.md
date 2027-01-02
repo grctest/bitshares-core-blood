@@ -815,3 +815,88 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
   the placeholder `asset_id(1)` (instance 0) — the create evaluator rewrites it to
   the new asset id.
 - Full suite: **309 passed, 5 skipped, 0 failed** (was 307).
+
+### is_authorized_asset: C++ fast path + BSIP-86 committee exemption (uia_tests)
+
+- `is_authorized_asset` (`src/chain/evaluator.blood`) now ports
+  `is_authorized_asset.hpp` / `is_authorized_asset.cpp` exactly: the fast path
+  returns true when the asset has no `white_list` flag **and** the account has no
+  `allowed_assets` restriction (so the blacklist is only consulted once
+  whitelisting is in play), and the committee-account exemption is gated on
+  `HARDFORK_BSIP_86_TIME`.
+- New `tests/uia_tests.blood` (4 tests, ported from C++ `uia_tests.cpp`):
+  whitelist gating, blacklist under the whitelist flag vs the fast path,
+  `transfer_restricted` (issuer-only movement), and `override_transfer`
+  (needs `ASSET_FLAG_OVERRIDE_AUTHORITY` and the issuer as `op.issuer`).
+  The blacklist test fails against the previous `is_authorized_asset`.
+- Full suite: **313 passed, 5 skipped, 0 failed** (was 309).
+
+### htlc evaluators: preimage hash check + committee htlc options (htlc_tests)
+
+- `apply_htlc_redeem` now verifies the preimage (`HtlcHash.verify`, the port of C++
+  `htlc_redeem_visitor`): previously any redeem paid out without checking the hash.
+  `src/protocol/htlc.blood` gained `sha1` (FIPS 180-4, with reference vectors),
+  `hash160` (ripemd160 of sha256) and `HtlcHash.verify` covering the four variants.
+- `apply_htlc_create` now enforces the committee options: HTLCs must be enabled
+  (`parameters.extensions.updatable_htlc_options`), `claim_period_seconds <=
+  max_timeout_secs`, `preimage_size <= max_preimage_size`, and the
+  `is_authorized_asset` checks on both accounts.
+- `apply_htlc_extend` now enforces the C++ date limits ("Extension would cause an
+  invalid date", "Extension pushes contract too far into the future").
+- Existing tests had to enable the committee HTLC options and use a matching
+  preimage hash (`tests/chain_tests.blood`, `tests/feature_checklist_tests.blood`).
+- New `tests/htlc_tests.blood` (4 tests): fulfilment with the matching preimage,
+  wrong preimage rejected, all four hash variants, committee option limits,
+  extension bounds and expiry refund.
+- Full suite: **319 passed, 5 skipped, 0 failed** (was 313).
+
+### force settlement fees: BSIP-87 fee arithmetic and claims (force_settle_fee_tests)
+
+- New `tests/force_settle_fee_tests.blood` (4 tests, ported from C++
+  `force_settle_fee_tests.cpp`) covers BSIP-87 collateral-denominated fees:
+  the 5% settlement offset applies before the 3% force-settlement fee, fees
+  accumulate across multiple settle orders, partial and full issuer claims,
+  invalid claims (negative, zero, excessive, wrong asset), and a 100% fee
+  leaving the settler with no collateral payout.
+- Confirmed the existing `fill_settle_order`, `pay_force_settle_fees`,
+  `accumulate_asset_fee`, and `apply_asset_claim_fees` paths match the C++
+  fee rounding and issuer-claim semantics; no production code change was needed.
+- Full suite: **323 passed, 5 skipped, 0 failed** (was 319).
+
+### BSIP-85/86 parameter gates and short reference suites
+
+- `apply_committee_member_update_global_parameters` now runs
+  `check_global_parameters_hf` at the operation's block time. Direct parameter
+  updates previously bypassed the hardfork gate; proposal creation checked it.
+- New `tests/bsip85_tests.blood` and `tests/bsip86_tests.blood` cover the BSIP
+  hardfork gates, 100%/30% bounds, pending-parameter acceptance, and the BSIP-86
+  network share (11.23% of a 1% market fee deposited to committee while the
+  issuer keeps the remainder).
+- Ported `tests/serialization_tests.blood` (signed-transaction digest roundtrip
+  and account-create buyback extension roundtrip).
+- Ported `tests/network_broadcast_api_tests.blood` (duplicate callback waiters
+  confirmed once; expiry sweep based on applied block timestamp; failed pushes
+  remove only their waiter).
+- Full suite: **330 passed, 5 skipped, 0 failed** (was 323).
+
+### Plugin parity and partial force-settlement/confidential suites
+
+- `market_history_plugin`: liquidity-pool history queries now use the plugin's
+  LP history index (`get_liquidity_pool_history` and
+  `get_liquidity_pool_history_by_sequence`) with C++ time/sequence ordering,
+  inclusive start, exclusive stop, operation-type filtering and limits. The
+  History API validates plugin presence and the configured API limit.
+- `market_history_plugin`: C++ default buckets are now
+  `[60,300,900,3600,14400,86400,604800]` with history-per-size 1500, and the API
+  returns the configured bucket list.
+- `account_history`: `remove_old_histories_by_account` now maintains the C++
+  `ExceededAccountObject` markers and `remove_old_histories` re-prunes them; the
+  marker object map is stored in `Database`.
+- Added `tests/force_settle_match_tests.blood`: the multi-call-order BSIP-38 TCR
+  settle case passes under VM. The tiny-call case is skipped pending the
+  `get_max_debt_to_cover` TCR fallback parity fix.
+- Added `tests/confidential_tests.blood` from the C++ confidential suite; the
+  proof-heavy cases are retained as `@skip` work items because they exceed the
+  VM step cap. The blind-wallet rewrite was rolled back after a broken partial
+  edit; wallet-blind parity remains outstanding.
+- Full suite: **334 passed, 10 skipped, 0 failed** (was 330).
