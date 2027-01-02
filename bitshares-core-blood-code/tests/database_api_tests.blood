@@ -14,7 +14,7 @@ test "database api account asset and lookup queries" {
     assert names[0] is .Some(_)
     assert names[1] is .None
     assert api.get_asset_id_from_string("BTS") == bitshares.protocol.asset_id(0)
-    let by_issuer = api.get_assets_by_issuer("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10)
+    let by_issuer = api.get_assets_by_issuer("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10)?
     assert by_issuer.len() == 1
     assert api.get_witness_count() == 0
     assert api.get_committee_count() == 0
@@ -43,28 +43,28 @@ test "database api list and filter queries" {
     assert api.get_liquidity_pools_by_share_asset([]).len() == 0
     assert api.get_account_references("committee-account").len() == 0
     assert api.get_proposed_transactions("committee-account").len() == 0
-    assert api.get_account_limit_orders("committee-account", "BTS", "USD", 10, .None, .None).len() == 0
-    assert api.get_limit_orders_by_account("committee-account", .None, .None).len() == 0
-    assert api.get_call_orders_by_account("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10).len() == 0
+    assert (api.get_account_limit_orders("committee-account", "BTS", "USD", 10, .None, .None)?).len() == 0
+    assert (api.get_limit_orders_by_account("committee-account", .None, .None)?).len() == 0
+    assert (api.get_call_orders_by_account("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10)?).len() == 0
     assert api.get_margin_positions("committee-account").len() == 0
-    assert api.get_settle_orders_by_account("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10).len() == 0
+    assert (api.get_settle_orders_by_account("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10)?).len() == 0
     assert api.get_tickets_by_account("committee-account", .None, .None).len() == 0
-    assert api.get_htlc_by_from("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10).len() == 0
-    assert api.get_htlc_by_to("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10).len() == 0
+    assert (api.get_htlc_by_from("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10)?).len() == 0
+    assert (api.get_htlc_by_to("committee-account", bitshares.protocol.ObjectId { number: 0 }, 10)?).len() == 0
     assert api.get_workers_by_account("committee-account").len() == 0
-    assert api.get_collateral_bids("BTS", 10, 0).len() == 0
-    assert api.get_top_markets(10).len() == 0
-    assert api.get_trade_history_by_sequence("BTS", "USD", 0, bitshares.protocol.TimePointSec {}, 10).len() == 0
-    let book = api.get_order_book("BTS", "USD", 10)
+    assert (api.get_collateral_bids("BTS", 10, 0)?).len() == 0
+    assert (api.get_top_markets(10)?).len() == 0
+    assert (api.get_trade_history_by_sequence("BTS", "USD", 0, bitshares.protocol.TimePointSec {}, 10)?).len() == 0
+    let book = api.get_order_book("BTS", "USD", 10)?
     assert book.bids.len() == 0 && book.asks.len() == 0
     assert api.get_vested_balances([]).len() == 0
     assert api.get_committee_member_by_account("committee-account") is .None
     assert api.get_witness_by_account("committee-account") is .None
     assert api.get_committee_members([]).len() == 0
     assert api.get_witnesses([]).len() == 0
-    assert api.lookup_committee_member_accounts("", 10).len() == 0
-    assert api.lookup_witness_accounts("", 10).len() == 0
-    assert api.lookup_vote_ids([]).len() == 0
+    assert (api.lookup_committee_member_accounts("", 10)?).len() == 0
+    assert (api.lookup_witness_accounts("", 10)?).len() == 0
+    assert (api.lookup_vote_ids([])?).len() == 0
 }
 
 test "database api subscriptions callbacks and validation" {

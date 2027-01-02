@@ -120,9 +120,9 @@ pub fn WalletApi.list_my_accounts(api: WalletApi) -> Vec<bitshares.chain.Account
     out
 }
 
-pub fn WalletApi.list_accounts(api: WalletApi, lowerbound: str, limit: u32) -> Vec<(str, bitshares.protocol.ObjectId)> {
+pub fn WalletApi.list_accounts(api: WalletApi, lowerbound: str, limit: u32) -> Vec<(str, bitshares.protocol.ObjectId)> fails { bitshares.protocol.AssertionFailed } {
     let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
-    dapi.lookup_accounts(lowerbound, limit)
+    dapi.lookup_accounts(lowerbound, limit)?
 }
 
 pub fn WalletApi.list_account_balances(api: WalletApi, account_name_or_id: str) -> Vec<bitshares.protocol.Asset> {
@@ -137,14 +137,14 @@ pub fn WalletApi.list_account_balances(api: WalletApi, account_name_or_id: str) 
     out
 }
 
-pub fn WalletApi.list_assets(api: WalletApi, lowerbound: str, limit: u32) -> Vec<bitshares.app.ExtendedAssetObject> {
+pub fn WalletApi.list_assets(api: WalletApi, lowerbound: str, limit: u32) -> Vec<bitshares.app.ExtendedAssetObject> fails { bitshares.protocol.AssertionFailed } {
     let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
-    dapi.list_assets(lowerbound, limit)
+    dapi.list_assets(lowerbound, limit)?
 }
 
-pub fn WalletApi.get_full_account(api: WalletApi, name_or_id: str) -> Option<bitshares.app.FullAccount> {
+pub fn WalletApi.get_full_account(api: WalletApi, name_or_id: str) -> Option<bitshares.app.FullAccount> fails { bitshares.protocol.AssertionFailed } {
     let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
-    let map = dapi.get_full_accounts([name_or_id.clone()])
+    let map = dapi.get_full_accounts([name_or_id.clone()])?
     map.lookup_str(name_or_id)
 }
 
@@ -189,15 +189,15 @@ pub fn WalletApi.get_bitasset_data(api: WalletApi, asset_symbol_or_id: str) -> O
     }
 }
 
-pub fn WalletApi.get_limit_orders(api: WalletApi, a: str, b: str, limit: u32) -> Vec<bitshares.chain.LimitOrderObject> {
+pub fn WalletApi.get_limit_orders(api: WalletApi, a: str, b: str, limit: u32) -> Vec<bitshares.chain.LimitOrderObject> fails { bitshares.protocol.AssertionFailed } {
     let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
-    dapi.get_limit_orders(a, b, limit)
+    dapi.get_limit_orders(a, b, limit)?
 }
-pub fn WalletApi.get_call_orders(api: WalletApi, asset_symbol_or_id: str, limit: u32) -> Vec<bitshares.chain.CallOrderObject> {
+pub fn WalletApi.get_call_orders(api: WalletApi, asset_symbol_or_id: str, limit: u32) -> Vec<bitshares.chain.CallOrderObject> fails { bitshares.protocol.AssertionFailed } {
     let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
-    dapi.get_call_orders(asset_symbol_or_id, limit)
+    dapi.get_call_orders(asset_symbol_or_id, limit)?
 }
-pub fn WalletApi.get_settle_orders(api: WalletApi, a: str, limit: u32) -> Vec<bitshares.chain.ForceSettlementObject> {
+pub fn WalletApi.get_settle_orders(api: WalletApi, a: str, limit: u32) -> Vec<bitshares.chain.ForceSettlementObject> fails { bitshares.protocol.AssertionFailed } {
     let dapi = bitshares.app.DatabaseApi.new(api.impl.db.clone())
-    dapi.get_settle_orders(a, limit)
+    dapi.get_settle_orders(a, limit)?
 }

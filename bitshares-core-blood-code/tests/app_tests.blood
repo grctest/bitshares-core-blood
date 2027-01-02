@@ -17,9 +17,9 @@ test "database api exposes chain state" {
     let accs = api.get_accounts(["committee-account".clone()])
     assert accs.len() == 1
     assert accs[0] is .Some(_)
-    let full = api.get_full_accounts(["committee-account".clone()])
+    let full = api.get_full_accounts(["committee-account".clone()])?
     assert full.len() == 1
-    let assets = api.list_assets("", 10)
+    let assets = api.list_assets("", 10)?
     assert assets.len() == 1
     assert assets[0].asset.symbol == "BTS"
 }

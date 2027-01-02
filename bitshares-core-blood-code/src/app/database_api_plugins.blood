@@ -48,7 +48,8 @@ pub fn DatabaseApi.get_ticker(api: DatabaseApi, base: str, quote: str) -> Market
     ticker
 }
 
-pub fn DatabaseApi.get_trade_history(api: DatabaseApi, a: str, b: str, start: bitshares.protocol.TimePointSec, stop: bitshares.protocol.TimePointSec, limit: u32) -> Vec<MarketTrade> {
+pub fn DatabaseApi.get_trade_history(api: DatabaseApi, a: str, b: str, start: bitshares.protocol.TimePointSec, stop: bitshares.protocol.TimePointSec, limit: u32) -> Vec<MarketTrade> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_trade_history, limit.to_u64(), "limit")?
     let aid = resolve_asset_id(api, a)
     let bid = resolve_asset_id(api, b)
     let base_asset = api.db.assets.lookup(aid) ?? bitshares.chain.AssetObject {}
@@ -78,7 +79,8 @@ pub fn DatabaseApi.get_trade_history(api: DatabaseApi, a: str, b: str, start: bi
     out
 }
 
-pub fn DatabaseApi.get_liquidity_pools(api: DatabaseApi, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<ExtendedLiquidityPoolObject> {
+pub fn DatabaseApi.get_liquidity_pools(api: DatabaseApi, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<ExtendedLiquidityPoolObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_liquidity_pools, limit.to_u64(), "limit")?
     let len = api.db.liquidity_pools.len()
     let out: Vec<ExtendedLiquidityPoolObject> = []
     let ids = api.db.liquidity_pools.keys()

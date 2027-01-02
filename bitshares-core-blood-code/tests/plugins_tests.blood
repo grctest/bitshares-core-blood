@@ -164,7 +164,7 @@ test "market history buckets ticker and order history" {
     let hist = bitshares.market_history.MarketHistoryPlugin.get_order_history(db, plugin, bitshares.protocol.asset_id(0), usd, 10)
     assert hist.len() == 2
     let dapi = bitshares.app.DatabaseApi.new(db.clone())
-    let trades = dapi.get_trade_history("BTS", "USD", bitshares.protocol.TimePointSec {}, bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }, 10)
+    let trades = dapi.get_trade_history("BTS", "USD", bitshares.protocol.TimePointSec {}, bitshares.protocol.TimePointSec { sec_since_epoch: 2000 }, 10)?
     assert trades.len() == 2
     let t = dapi.get_ticker("BTS", "USD")
     assert t.latest.len() > 0

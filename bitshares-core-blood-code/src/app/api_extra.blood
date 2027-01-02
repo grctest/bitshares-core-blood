@@ -179,24 +179,30 @@ pub fn DatabaseApi.lookup_asset_symbols(api: DatabaseApi, symbols: Vec<str>) -> 
     owned.get_assets(symbols)
 }
 
-pub fn DatabaseApi.get_key_references(api: DatabaseApi, keys: Vec<bitshares.protocol.PublicKey>) -> Vec<Vec<bitshares.protocol.ObjectId>> {
+fn key_references_impl(api: DatabaseApi, keys: Vec<bitshares.protocol.PublicKey>) -> Vec<Vec<bitshares.protocol.ObjectId>> {
     let out: Vec<Vec<bitshares.protocol.ObjectId>> = []
     for k in keys {
         let refs: Vec<bitshares.protocol.ObjectId> = []
         let ids = api.db.accounts.keys()
         for id in ids {
             let a = api.db.accounts.lookup(id) ?? bitshares.chain.AccountObject {}
-            if a.options.memo_key == k { refs.push(a.id) }
-            for kk in a.owner.key_auths.keys() { if kk == k { refs.push(a.id) } }
-            for kk in a.active.key_auths.keys() { if kk == k { refs.push(a.id) } }
+            let found = a.options.memo_key == k
+            for kk in a.owner.key_auths.keys() { if kk == k { found = true } }
+            for kk in a.active.key_auths.keys() { if kk == k { found = true } }
+            if found { refs.push(a.id) }
         }
         out.push(refs)
     }
     out
 }
 
+pub fn DatabaseApi.get_key_references(api: DatabaseApi, keys: Vec<bitshares.protocol.PublicKey>) -> Vec<Vec<bitshares.protocol.ObjectId>> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_key_references, keys.len(), "Number of querying keys")?
+    key_references_impl(api, keys)
+}
+
 pub fn DatabaseApi.is_public_key_registered(api: DatabaseApi, public_key: bitshares.protocol.PublicKey) -> bool {
-    let refs = api.get_key_references([public_key])
+    let refs = key_references_impl(api, [public_key])
     refs.len() > 0 && refs[0].len() > 0
 }
 
@@ -204,7 +210,8 @@ pub fn DatabaseApi.get_htlc(api: DatabaseApi, id: bitshares.protocol.ObjectId) -
     api.db.htlc_objects.lookup(id)
 }
 
-pub fn DatabaseApi.list_htlcs(api: DatabaseApi, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.HtlcObject> {
+pub fn DatabaseApi.list_htlcs(api: DatabaseApi, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.HtlcObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_list_htlcs, limit.to_u64(), "limit")?
     let out: Vec<bitshares.chain.HtlcObject> = []
     let ids = api.db.htlc_objects.keys()
     for id in ids {
@@ -270,7 +277,8 @@ pub fn DatabaseApi.get_vesting_balances(api: DatabaseApi, account_name_or_id: st
     out
 }
 
-pub fn DatabaseApi.get_withdraw_permissions_by_giver(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.WithdrawPermissionObject> {
+pub fn DatabaseApi.get_withdraw_permissions_by_giver(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.WithdrawPermissionObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_withdraw_permissions_by_giver, limit.to_u64(), "limit")?
     let out: Vec<bitshares.chain.WithdrawPermissionObject> = []
     let id = try { api.get_account_id_from_string(account_name_or_id)? } catch { bitshares.chain.ChainError { .. } => bitshares.protocol.ObjectId { number: 0 } }
     let ids = api.db.withdraw_permissions.keys()
@@ -284,7 +292,8 @@ pub fn DatabaseApi.get_withdraw_permissions_by_giver(api: DatabaseApi, account_n
     out
 }
 
-pub fn DatabaseApi.get_withdraw_permissions_by_recipient(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.WithdrawPermissionObject> {
+pub fn DatabaseApi.get_withdraw_permissions_by_recipient(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.WithdrawPermissionObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_withdraw_permissions_by_recipient, limit.to_u64(), "limit")?
     let out: Vec<bitshares.chain.WithdrawPermissionObject> = []
     let id = try { api.get_account_id_from_string(account_name_or_id)? } catch { bitshares.chain.ChainError { .. } => bitshares.protocol.ObjectId { number: 0 } }
     let ids = api.db.withdraw_permissions.keys()
@@ -298,7 +307,8 @@ pub fn DatabaseApi.get_withdraw_permissions_by_recipient(api: DatabaseApi, accou
     out
 }
 
-pub fn DatabaseApi.get_top_voters(api: DatabaseApi, limit: u32) -> Vec<bitshares.chain.AccountStatisticsObject> {
+pub fn DatabaseApi.get_top_voters(api: DatabaseApi, limit: u32) -> Vec<bitshares.chain.AccountStatisticsObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_top_voters, limit.to_u64(), "limit")?
     let out: Vec<bitshares.chain.AccountStatisticsObject> = []
     let ids = api.db.account_stats.keys()
     for id in ids { out.push(api.db.account_stats.lookup(id) ?? bitshares.chain.AccountStatisticsObject {}) }

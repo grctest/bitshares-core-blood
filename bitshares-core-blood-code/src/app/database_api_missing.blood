@@ -68,19 +68,24 @@ pub fn DatabaseApi.get_account_by_name(api: DatabaseApi, name: str) -> Option<bi
     bitshares.chain.account_by_name(api.db, name)
 }
 
-pub fn DatabaseApi.get_account_limit_orders(api: DatabaseApi, account_name_or_id: str, base: str, quote: str, limit: u32, ostart_id: Option<bitshares.protocol.ObjectId>, ostart_price: Option<bitshares.protocol.Price>) -> Vec<bitshares.chain.LimitOrderObject> {
-    let _ = ostart_price
+pub fn DatabaseApi.get_account_limit_orders(api: DatabaseApi, account_name_or_id: str, base: str, quote: str, limit: u32, ostart_id: Option<bitshares.protocol.ObjectId>, ostart_price: Option<bitshares.protocol.Price>) -> Vec<bitshares.chain.LimitOrderObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_account_limit_orders, limit.to_u64(), "limit")?
     let acct = dapi_account_id(api, account_name_or_id)
     let base_id = dapi_asset_id(api, base)
     let quote_id = dapi_asset_id(api, quote)
     let out: Vec<bitshares.chain.LimitOrderObject> = []
+    if ostart_price is .Some(p) {
+        if p.base.asset_id != base_id || p.quote.asset_id != quote_id {
+            fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "start price inconsistent with market")
+        }
+    }
     let ids = api.db.limit_orders.keys()
     for id in ids {
         let o = api.db.limit_orders.lookup(id) ?? bitshares.chain.LimitOrderObject {}
         let side_ok = (o.sell_price.base.asset_id == base_id && o.sell_price.quote.asset_id == quote_id)
             || (o.sell_price.base.asset_id == quote_id && o.sell_price.quote.asset_id == base_id)
         if o.seller == acct && side_ok {
-            let start_ok = match ostart_id { .Some(sid) => id <= sid, .None => true }
+            let start_ok = match ostart_id { .Some(sid) => id >= sid, .None => true }
             if start_ok {
                 out.push(o)
                 if out.len() >= limit.to_u64() { break }
@@ -123,7 +128,8 @@ pub fn DatabaseApi.get_asset_id_from_string(api: DatabaseApi, symbol_or_id: str)
     dapi_asset_id(api, symbol_or_id)
 }
 
-pub fn DatabaseApi.get_assets_by_issuer(api: DatabaseApi, issuer_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<ExtendedAssetObject> {
+pub fn DatabaseApi.get_assets_by_issuer(api: DatabaseApi, issuer_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<ExtendedAssetObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_assets, limit.to_u64(), "limit")?
     let issuer = dapi_account_id(api, issuer_name_or_id)
     let out: Vec<ExtendedAssetObject> = []
     let ids = api.db.assets.keys()
@@ -157,7 +163,8 @@ pub fn DatabaseApi.get_blinded_balances(api: DatabaseApi, commitments: Vec<bitsh
     out
 }
 
-pub fn DatabaseApi.get_call_orders_by_account(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.CallOrderObject> {
+pub fn DatabaseApi.get_call_orders_by_account(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.CallOrderObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_call_orders, limit.to_u64(), "limit")?
     let acct = dapi_account_id(api, account_name_or_id)
     let out: Vec<bitshares.chain.CallOrderObject> = []
     let ids = api.db.call_orders.keys()
@@ -171,14 +178,19 @@ pub fn DatabaseApi.get_call_orders_by_account(api: DatabaseApi, account_name_or_
     out
 }
 
-pub fn DatabaseApi.get_collateral_bids(api: DatabaseApi, a: str, limit: u32, start: u32) -> Vec<bitshares.chain.CollateralBidObject> {
-    let _ = start
+pub fn DatabaseApi.get_collateral_bids(api: DatabaseApi, a: str, limit: u32, start: u32) -> Vec<bitshares.chain.CollateralBidObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_collateral_bids, limit.to_u64(), "limit")?
     let aid = dapi_asset_id(api, a)
     let out: Vec<bitshares.chain.CollateralBidObject> = []
+    let skipped: u32 = 0
     let ids = api.db.collateral_bids.keys()
     for id in ids {
         let bid = api.db.collateral_bids.lookup(id) ?? bitshares.chain.CollateralBidObject {}
         if bid.inv_swan_price.quote.asset_id == aid {
+            if skipped < start {
+                skipped += 1
+                continue
+            }
             out.push(bid)
             if out.len() >= limit.to_u64() { break }
         }
@@ -274,7 +286,8 @@ pub fn DatabaseApi.get_credit_offers_by_owner(api: DatabaseApi, account_name_or_
     out
 }
 
-pub fn DatabaseApi.get_htlc_by_from(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.HtlcObject> {
+pub fn DatabaseApi.get_htlc_by_from(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.HtlcObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_htlc_by, limit.to_u64(), "limit")?
     let acct = dapi_account_id(api, account_name_or_id)
     let out: Vec<bitshares.chain.HtlcObject> = []
     let ids = api.db.htlc_objects.keys()
@@ -288,7 +301,8 @@ pub fn DatabaseApi.get_htlc_by_from(api: DatabaseApi, account_name_or_id: str, s
     out
 }
 
-pub fn DatabaseApi.get_htlc_by_to(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.HtlcObject> {
+pub fn DatabaseApi.get_htlc_by_to(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.HtlcObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_htlc_by, limit.to_u64(), "limit")?
     let acct = dapi_account_id(api, account_name_or_id)
     let out: Vec<bitshares.chain.HtlcObject> = []
     let ids = api.db.htlc_objects.keys()
@@ -302,9 +316,10 @@ pub fn DatabaseApi.get_htlc_by_to(api: DatabaseApi, account_name_or_id: str, sta
     out
 }
 
-pub fn DatabaseApi.get_limit_orders_by_account(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.LimitOrderObject> {
+pub fn DatabaseApi.get_limit_orders_by_account(api: DatabaseApi, account_name_or_id: str, limit: Option<u32>, start_id: Option<bitshares.protocol.ObjectId>) -> Vec<bitshares.chain.LimitOrderObject> fails { bitshares.protocol.AssertionFailed } {
+    let max = limit ?? api.app_options.api_limit_get_limit_orders_by_account
+    api_limit_check(api.app_options.api_limit_get_limit_orders_by_account, max.to_u64(), "limit")?
     let acct = dapi_account_id(api, account_name_or_id)
-    let max = limit ?? 100
     let start = start_id ?? bitshares.protocol.ObjectId { number: 0 }
     let out: Vec<bitshares.chain.LimitOrderObject> = []
     let ids = api.db.limit_orders.keys()
@@ -397,9 +412,10 @@ pub fn DatabaseApi.get_named_account_balances(api: DatabaseApi, name: str, asset
     api.get_account_balances(name, assets)
 }
 
-pub fn DatabaseApi.get_order_book(api: DatabaseApi, base: str, quote: str, limit: u32) -> OrderBook {
+pub fn DatabaseApi.get_order_book(api: DatabaseApi, base: str, quote: str, limit: u32) -> OrderBook fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_order_book, limit.to_u64(), "limit")?
     let book = OrderBook { base: base.clone(), quote: quote.clone() }
-    let orders = api.get_limit_orders(base, quote, limit * 2)
+    let orders = api.get_limit_orders(base, quote, limit)?
     let base_id = dapi_asset_id(api, base)
     let quote_id = dapi_asset_id(api, quote)
     let base_prec: u8 = (api.db.assets.lookup(base_id) ?? bitshares.chain.AssetObject {}).precision
@@ -487,7 +503,8 @@ pub fn DatabaseApi.get_samet_funds_by_owner(api: DatabaseApi, account_name_or_id
     out
 }
 
-pub fn DatabaseApi.get_settle_orders_by_account(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.ForceSettlementObject> {
+pub fn DatabaseApi.get_settle_orders_by_account(api: DatabaseApi, account_name_or_id: str, start: bitshares.protocol.ObjectId, limit: u32) -> Vec<bitshares.chain.ForceSettlementObject> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_settle_orders, limit.to_u64(), "limit")?
     let acct = dapi_account_id(api, account_name_or_id)
     let out: Vec<bitshares.chain.ForceSettlementObject> = []
     let ids = api.db.force_settlements.keys()
@@ -517,7 +534,8 @@ pub fn DatabaseApi.get_tickets_by_account(api: DatabaseApi, account_name_or_id: 
     out
 }
 
-pub fn DatabaseApi.get_top_markets(api: DatabaseApi, limit: u32) -> Vec<MarketTicker> {
+pub fn DatabaseApi.get_top_markets(api: DatabaseApi, limit: u32) -> Vec<MarketTicker> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_top_markets, limit.to_u64(), "limit")?
     let pairs: Vec<(bitshares.protocol.ObjectId, bitshares.protocol.ObjectId)> = []
     let ids = api.db.operation_history.keys()
     for id in ids {
@@ -543,7 +561,9 @@ pub fn DatabaseApi.get_top_markets(api: DatabaseApi, limit: u32) -> Vec<MarketTi
     out
 }
 
-pub fn DatabaseApi.get_trade_history_by_sequence(api: DatabaseApi, base: str, quote: str, start: i64, stop: bitshares.protocol.TimePointSec, limit: u32) -> Vec<MarketTrade> {
+pub fn DatabaseApi.get_trade_history_by_sequence(api: DatabaseApi, base: str, quote: str, start: i64, stop: bitshares.protocol.TimePointSec, limit: u32) -> Vec<MarketTrade> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_get_trade_history_by_sequence, limit.to_u64(), "limit")?
+    if start < 0 { fail bitshares.protocol.AssertionFailed.new(bitshares.protocol.ERR_VALIDATION, "start sequence must be non-negative") }
     let aid = resolve_asset_id(api, base)
     let bid = resolve_asset_id(api, quote)
     let base_asset = api.db.assets.lookup(aid) ?? bitshares.chain.AssetObject {}
@@ -708,7 +728,8 @@ pub fn DatabaseApi.lookup_account_names(api: DatabaseApi, account_names: Vec<str
     out
 }
 
-pub fn DatabaseApi.lookup_committee_member_accounts(api: DatabaseApi, lower_bound_name: str, limit: u32) -> Map<str, bitshares.protocol.ObjectId> {
+pub fn DatabaseApi.lookup_committee_member_accounts(api: DatabaseApi, lower_bound_name: str, limit: u32) -> Map<str, bitshares.protocol.ObjectId> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_lookup_committee_member_accounts, limit.to_u64(), "limit")?
     let result: Map<str, bitshares.protocol.ObjectId> = Map.new()
     let mut_list: Vec<(str, bitshares.protocol.ObjectId)> = []
     let ids = api.db.committee_members.keys()
@@ -718,7 +739,7 @@ pub fn DatabaseApi.lookup_committee_member_accounts(api: DatabaseApi, lower_boun
             .Some(a) => a.name.clone(),
             .None => "".clone(),
         }
-        if name > lower_bound_name { mut_list.push((name, c.id)) }
+        if name >= lower_bound_name { mut_list.push((name, c.id)) }
     }
     mut_list.sort_by { a, b => a.0.cmp(b.0) }
     let count: u32 = 0
@@ -730,7 +751,8 @@ pub fn DatabaseApi.lookup_committee_member_accounts(api: DatabaseApi, lower_boun
     result
 }
 
-pub fn DatabaseApi.lookup_vote_ids(api: DatabaseApi, votes: Vec<bitshares.protocol.VoteId>) -> Vec<Option<bitshares.protocol.ObjectId>> {
+pub fn DatabaseApi.lookup_vote_ids(api: DatabaseApi, votes: Vec<bitshares.protocol.VoteId>) -> Vec<Option<bitshares.protocol.ObjectId>> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_lookup_vote_ids, votes.len(), "Number of querying votes")?
     let out: Vec<Option<bitshares.protocol.ObjectId>> = []
     for v in votes {
         let found: Option<bitshares.protocol.ObjectId> = .None
@@ -758,7 +780,8 @@ pub fn DatabaseApi.lookup_vote_ids(api: DatabaseApi, votes: Vec<bitshares.protoc
     out
 }
 
-pub fn DatabaseApi.lookup_witness_accounts(api: DatabaseApi, lower_bound_name: str, limit: u32) -> Map<str, bitshares.protocol.ObjectId> {
+pub fn DatabaseApi.lookup_witness_accounts(api: DatabaseApi, lower_bound_name: str, limit: u32) -> Map<str, bitshares.protocol.ObjectId> fails { bitshares.protocol.AssertionFailed } {
+    api_limit_check(api.app_options.api_limit_lookup_witness_accounts, limit.to_u64(), "limit")?
     let result: Map<str, bitshares.protocol.ObjectId> = Map.new()
     let mut_list: Vec<(str, bitshares.protocol.ObjectId)> = []
     let ids = api.db.witnesses.keys()
@@ -768,7 +791,7 @@ pub fn DatabaseApi.lookup_witness_accounts(api: DatabaseApi, lower_bound_name: s
             .Some(a) => a.name.clone(),
             .None => "".clone(),
         }
-        if name > lower_bound_name { mut_list.push((name, w.id)) }
+        if name >= lower_bound_name { mut_list.push((name, w.id)) }
     }
     mut_list.sort_by { a, b => a.0.cmp(b.0) }
     let count: u32 = 0

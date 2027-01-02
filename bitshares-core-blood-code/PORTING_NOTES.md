@@ -659,3 +659,40 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
   inclusion delivers once, re-applying the same block does not redeliver, and the
   at/before/past expiration cases are checked. Full suite:
   **287 passed, 2 skipped, 0 failed**.
+
+### app/api: api-limit configuration parity (C++ `api_limit_tests.cpp`)
+
+- Added `bitshares.app.DatabaseApi.api_limit_check` and used it across the
+  database API: every C++ `FC_ASSERT( limit <= configured_limit )` guard now exists in
+  Blood via `api_limit_check(configured, requested, what)` (`src/app/database_api.blood`).
+  Newly guarded: `get_key_references`, `list_htlcs`,
+  `get_withdraw_permissions_by_giver/_recipient`, `get_top_voters`, `get_full_accounts`
+  (count + `more_data_available` list caps), `list_assets`, `get_limit_orders`,
+  `get_call_orders`, `get_settle_orders`, `lookup_accounts`, `get_account_limit_orders`,
+  `get_assets_by_issuer`, `get_call_orders_by_account`, `get_collateral_bids`,
+  `get_limit_orders_by_account` (`limit ?? configured`), `get_order_book`,
+  `get_settle_orders_by_account`, `get_top_markets`, `get_trade_history_by_sequence`,
+  `lookup_{witness,committee_member}_accounts`, `lookup_vote_ids`, `get_trade_history`,
+  `get_liquidity_pools`; the wallet wrappers (`list_accounts`, `list_assets`,
+  `get_full_account`, `get_limit_orders`, `get_call_orders`, `get_settle_orders`,
+  `get_order_book`) propagate the failure.
+- C++ parity fixes in the same sweep: `get_order_book` fetches `limit` (not `limit * 2`,
+  matching `database_api_impl::get_order_book`), `get_account_limit_orders` start-id is
+  inclusive (`lower_bound`) and validates the start price against the market,
+  `lookup_{witness,committee_member}_accounts` lower bound is inclusive,
+  `lookup_accounts` lower bound is inclusive, `get_collateral_bids` honours its `skip`
+  argument (counted per matching bid, like C++ `while (skip > 0 && itr != end)`), and
+  `get_full_accounts` caps every list with `more_data_available.*`.
+- `tests/api_limit_tests.blood`: 6 tests ported from C++ `api_limit_tests.cpp`
+  (key references, full accounts count/list caps, order+settlement queries, account/vote
+  lookups, market history queries, htlc/withdraw/top-voter/asset/collateral-bid limits).
+  The C++ `database_fixture` injects per-test limits; the Blood tests set the same
+  values on `DatabaseApi.app_options` (200 key refs, 2 full accounts / 1 per list,
+  350 limit orders, 150 by account, 350 call/settle, 80 order book, 250 account-limit
+  orders, 200 lookup accounts/witness/committee, 2 vote ids, 250 top markets / trade
+  history / by-sequence / withdraw permissions / collateral bids, 100 htlc).
+  Verified to fail (refuse) with the implementation stashed.
+- Trap: newly-failing API methods need `?` at every call, including inside `test`
+  blocks and inside `assert (expr?)...` expressions; only `test` blocks may use `?`
+  without a `fails` row.
+- Full suite: **293 passed, 2 skipped, 0 failed** (was 287), `blood check .` clean.

@@ -1,0 +1,216 @@
+namespace tests.api_limit
+
+// Port of C++ tests/tests/api_limit_tests.cpp: every database_api query that
+// C++ guards with `FC_ASSERT( limit <= configured_limit )` refuses a request
+// above the configured application_options limit and serves one at/below it.
+// The C++ database_fixture injects per-test limits; here we set the same
+// values on `DatabaseApi.app_options` before the call.
+
+fn refuse_keys(api: bitshares.app.DatabaseApi, n: u64) -> bool {
+    let keys: Vec<bitshares.protocol.PublicKey> = []
+    let i: u64 = 0
+    while i < n {
+        keys.push(bitshares.protocol.PublicKey {})
+        i += 1
+    }
+    try { let _ = api.get_key_references(keys)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+}
+
+test "api limit get_key_references" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    // database_fixture: api-limit-get-key-references = 200
+    api.app_options.api_limit_get_key_references = 200
+    let two: Vec<bitshares.protocol.PublicKey> = []
+    two.push(bitshares.protocol.PublicKey {})
+    two.push(bitshares.protocol.PublicKey {})
+    assert api.get_key_references(two)?.len() == 2
+    assert refuse_keys(api.clone(), 200) == false
+    // C++: 210 keys (num_keys) is over the configured 200 -> fc::exception
+    assert refuse_keys(api.clone(), 210)
+}
+
+test "api limit get_full_accounts count and list caps" {
+    let db = bitshares.chain.Database.new()
+    // two balances for committee-account so the list cap has something to cut
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    let common = bitshares.protocol.AssetOptions {}
+    common.max_supply = 1_000_000_000
+    common.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0)),
+        quote: bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(1)),
+    }
+    let create = bitshares.protocol.AssetCreateOperation {}
+    create.issuer = bitshares.protocol.account_id(0)
+    create.symbol = "APIUSD".clone()
+    create.precision = 5
+    create.common_options = common
+    let res = db.apply_operation(.AssetCreate(create))?
+    let usd = match res {
+        .ObjectId(id) => id,
+        _ => fail bitshares.protocol.AssertionFailed.new(1, "asset id"),
+    }
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(7_000, usd))?
+
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    // C++ default: api-limit-get-full-accounts = 50, lists = 500
+    assert api.app_options.api_limit_get_full_accounts == 50
+    assert api.app_options.api_limit_get_full_accounts_lists == 500
+
+    // configured limit, not the default, is what the C++ fixture exercises
+    api.app_options.api_limit_get_full_accounts = 2
+    let three: Vec<str> = ["committee-account".clone(), "witness-account".clone(), "null-account".clone()]
+    let refused = try { let _ = api.get_full_accounts(three)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert refused
+    let two: Vec<str> = ["committee-account".clone(), "witness-account".clone()]
+    let full_accounts = api.get_full_accounts(two)?
+    assert full_accounts.len() == 2
+    // C++: non-existing accounts are ignored in the results
+    let with_missing: Vec<str> = ["committee-account".clone(), "nosuchaccount".clone()]
+    assert api.get_full_accounts(with_missing)?.len() == 1
+
+    // api-limit-get-full-accounts-lists caps each list and sets more_data_available
+    api.app_options.api_limit_get_full_accounts = 50
+    api.app_options.api_limit_get_full_accounts_lists = 1
+    let one: Vec<str> = ["committee-account".clone()]
+    let capped = api.get_full_accounts(one)?
+    let fa = capped.lookup_str("committee-account") ?? bitshares.app.FullAccount {}
+    assert fa.balances.len() == 1
+    assert fa.more_data_available.balances
+}
+
+fn refuse_limit_orders(api: bitshares.app.DatabaseApi, limit: u32) -> bool {
+    try { let _ = api.get_limit_orders("BTS", "APIUSD", limit)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+}
+
+test "api limit order and settlement queries" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    // C++ fixture: api-limit-get-limit-orders = 350
+    api.app_options.api_limit_get_limit_orders = 350
+    assert refuse_limit_orders(api.clone(), 340) == false
+    assert refuse_limit_orders(api.clone(), 370)
+    // C++ fixture: api-limit-get-limit-orders-by-account = 150
+    api.app_options.api_limit_get_limit_orders_by_account = 150
+    let over = try { let _ = api.get_limit_orders_by_account("committee-account", .Some(160), .None)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert over
+    assert api.get_limit_orders_by_account("committee-account", .Some(145), .None)?.len() == 0
+    // api-limit-get-call-orders = 350
+    api.app_options.api_limit_get_call_orders = 350
+    let calls_over = try { let _ = api.get_call_orders("BTS", 370)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert calls_over
+    assert api.get_call_orders("BTS", 340)?.len() == 0
+    // api-limit-get-settle-orders = 350
+    api.app_options.api_limit_get_settle_orders = 350
+    let settles_over = try { let _ = api.get_settle_orders("BTS", 370)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert settles_over
+    assert api.get_settle_orders("BTS", 340)?.len() == 0
+    // api-limit-get-order-book = 80
+    api.app_options.api_limit_get_order_book = 80
+    let book_over = try { let _ = api.get_order_book("BTS", "APIUSD", 89)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert book_over
+    let book = api.get_order_book("BTS", "APIUSD", 78)?
+    assert book.bids.len() == 0 && book.asks.len() == 0
+    // api-limit-get-account-limit-orders = 250
+    api.app_options.api_limit_get_account_limit_orders = 250
+    let alo_over = try { let _ = api.get_account_limit_orders("committee-account", "BTS", "APIUSD", 251, .None, .None)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert alo_over
+    assert api.get_account_limit_orders("committee-account", "BTS", "APIUSD", 250, .None, .None)?.len() == 0
+}
+
+test "api limit account and vote lookups" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    // C++ fixture: api-limit-lookup-accounts = 200
+    api.app_options.api_limit_lookup_accounts = 200
+    let over = try { let _ = api.lookup_accounts("a", 220)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert over
+    assert api.lookup_accounts("a", 190)?.len() == 6
+    // api-limit-lookup-witness-accounts = 200
+    api.app_options.api_limit_lookup_witness_accounts = 200
+    let w_over = try { let _ = api.lookup_witness_accounts("a", 220)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert w_over
+    assert api.lookup_witness_accounts("a", 190)?.len() == 0
+    // api-limit-lookup-committee-member-accounts = 200
+    api.app_options.api_limit_lookup_committee_member_accounts = 200
+    let c_over = try { let _ = api.lookup_committee_member_accounts("a", 220)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert c_over
+    assert api.lookup_committee_member_accounts("a", 190)?.len() == 0
+    // api-limit-lookup-vote-ids = 2
+    api.app_options.api_limit_lookup_vote_ids = 2
+    let v_over = try {
+        let _ = api.lookup_vote_ids([bitshares.protocol.VoteId {}, bitshares.protocol.VoteId {}, bitshares.protocol.VoteId {}])?
+        false
+    } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert v_over
+    assert api.lookup_vote_ids([bitshares.protocol.VoteId {}, bitshares.protocol.VoteId {}])?.len() == 2
+}
+
+test "api limit market history queries" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    // C++ fixture: api-limit-get-top-markets = 250
+    api.app_options.api_limit_get_top_markets = 250
+    let tm_over = try { let _ = api.get_top_markets(251)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert tm_over
+    assert api.get_top_markets(250)?.len() == 0
+    // api-limit-get-trade-history = 250
+    api.app_options.api_limit_get_trade_history = 250
+    let th_over = try {
+        let _ = api.get_trade_history("BTS", "APIUSD", bitshares.protocol.TimePointSec {}, bitshares.protocol.TimePointSec { sec_since_epoch: 100 }, 251)?
+        false
+    } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert th_over
+    assert api.get_trade_history("BTS", "APIUSD", bitshares.protocol.TimePointSec {}, bitshares.protocol.TimePointSec { sec_since_epoch: 100 }, 250)?.len() == 0
+    // api-limit-get-trade-history-by-sequence = 250
+    api.app_options.api_limit_get_trade_history_by_sequence = 250
+    let ts_over = try {
+        let _ = api.get_trade_history_by_sequence("BTS", "APIUSD", 0, bitshares.protocol.TimePointSec {}, 251)?
+        false
+    } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert ts_over
+    assert api.get_trade_history_by_sequence("BTS", "APIUSD", 0, bitshares.protocol.TimePointSec {}, 250)?.len() == 0
+}
+
+test "api limit htlc withdraw asset and voter queries" {
+    let db = bitshares.chain.Database.new()
+    let api = bitshares.app.DatabaseApi.new(db.clone())
+    // C++ fixture / defaults: api-limit-list-htlcs = 100
+    assert api.app_options.api_limit_list_htlcs == 100
+    api.app_options.api_limit_list_htlcs = 100
+    let htlc_over = try { let _ = api.list_htlcs(bitshares.protocol.ObjectId { number: 0 }, 101)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert htlc_over
+    assert api.list_htlcs(bitshares.protocol.ObjectId { number: 0 }, 100)?.len() == 0
+    // api-limit-get-htlc-by = 100
+    let hf_over = try { let _ = api.get_htlc_by_from("null-account", bitshares.protocol.ObjectId { number: 0 }, 101)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert hf_over
+    assert api.get_htlc_by_from("null-account", bitshares.protocol.ObjectId { number: 0 }, 100)?.len() == 0
+    let ht_over = try { let _ = api.get_htlc_by_to("null-account", bitshares.protocol.ObjectId { number: 0 }, 101)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert ht_over
+    assert api.get_htlc_by_to("null-account", bitshares.protocol.ObjectId { number: 0 }, 100)?.len() == 0
+    // api-limit-get-withdraw-permissions-by-giver / -recipient = 101 (C++ fixture uses 250)
+    api.app_options.api_limit_get_withdraw_permissions_by_giver = 250
+    let wg_over = try { let _ = api.get_withdraw_permissions_by_giver("null-account", bitshares.protocol.ObjectId { number: 0 }, 251)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert wg_over
+    assert api.get_withdraw_permissions_by_giver("null-account", bitshares.protocol.ObjectId { number: 0 }, 250)?.len() == 0
+    api.app_options.api_limit_get_withdraw_permissions_by_recipient = 250
+    let wr_over = try { let _ = api.get_withdraw_permissions_by_recipient("null-account", bitshares.protocol.ObjectId { number: 0 }, 251)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert wr_over
+    assert api.get_withdraw_permissions_by_recipient("null-account", bitshares.protocol.ObjectId { number: 0 }, 250)?.len() == 0
+    // api-limit-get-top-voters = 200
+    let tv_over = try { let _ = api.get_top_voters(201)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert tv_over
+    assert api.get_top_voters(200)?.len() == 6
+    // api-limit-get-assets = 101 (C++ fixture uses 250 for get_assets_by_issuer)
+    let a_over = try { let _ = api.get_assets_by_issuer("committee-account", bitshares.protocol.ObjectId { number: 0 }, 102)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert a_over
+    assert api.get_assets_by_issuer("committee-account", bitshares.protocol.ObjectId { number: 0 }, 101)?.len() == 1
+    api.app_options.api_limit_get_assets = 250
+    let a2_over = try { let _ = api.get_assets_by_issuer("committee-account", bitshares.protocol.ObjectId { number: 0 }, 251)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert a2_over
+    // api-limit-get-collateral-bids = 100 default, C++ fixture 250
+    api.app_options.api_limit_get_collateral_bids = 250
+    let cb_over = try { let _ = api.get_collateral_bids("BTS", 253, 0)?; false } catch { bitshares.protocol.AssertionFailed { .. } => true }
+    assert cb_over
+    assert api.get_collateral_bids("BTS", 250, 0)?.len() == 0
+}

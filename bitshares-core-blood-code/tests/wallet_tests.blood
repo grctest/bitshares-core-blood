@@ -9,9 +9,9 @@ test "wallet registers accounts and transfers balances" {
     assert api.get_account("alice.bob") is .Some(_)
     let _trx2 = api.transfer("committee-account", "alice.bob", "10", "BTS", "hello", true)?
     assert api.list_account_balances("alice.bob")[0].amount == 1_000_000
-    let accounts = api.list_accounts("", 100)
+    let accounts = api.list_accounts("", 100)?
     assert accounts.len() >= 7
-    let full = api.get_full_account("alice.bob")
+    let full = api.get_full_account("alice.bob")?
     assert full is .Some(_)
 }
 
