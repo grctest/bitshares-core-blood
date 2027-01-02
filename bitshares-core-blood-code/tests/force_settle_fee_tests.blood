@@ -1,0 +1,226 @@
+// Ported from C++ tests/force_settle_fee_tests.cpp: BSIP-87 collateral fees
+// are charged after the settlement offset, accumulated on the debt asset, and
+// may only be claimed by its issuer.
+namespace tests.force_settle_fee
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+fn zero_fees(mut db: bitshares.chain.Database) {
+    let fees = bitshares.protocol.FeeSchedule.get_default()
+    fees.zero_all_fees()
+    db.global_property.parameters.current_fees = fees
+}
+
+/// Creates a CORE-backed market asset whose feed is 20 MIA per CORE.
+/// Therefore 2,000 MIA settles for 100 CORE before the settlement fees.
+fn setup_mia(
+    mut db: bitshares.chain.Database,
+    now: u32,
+    offset: u16,
+    force_settle_fee: u16
+) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) fails { bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    let mia_id = bitshares.protocol.asset_id(1)
+    let core_id = bitshares.protocol.asset_id(0)
+    let dyn_id = oid((2u64 << 56) | (3u64 << 48) | 787)
+    let dyn = bitshares.chain.AssetDynamicDataObject {}
+    dyn.id = dyn_id
+    dyn.current_supply = 1_000_000
+    db.asset_dynamic.insert(dyn_id, dyn)
+    let asset = bitshares.chain.AssetObject {}
+    asset.id = mia_id
+    asset.symbol = "USDBIT"
+    asset.precision = 5
+    asset.issuer = bitshares.protocol.account_id(0)
+    asset.dynamic_asset_data_id = dyn_id
+    asset.options.max_supply = 1_000_000_000
+    asset.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core_id),
+        quote: bitshares.protocol.Asset.new(1, mia_id),
+    }
+    let bad_id = oid((2u64 << 56) | (4u64 << 48) | 787)
+    asset.bitasset_data_id = .Some(bad_id)
+    db.assets.insert(mia_id, asset)
+    let bad = bitshares.chain.AssetBitassetDataObject {}
+    bad.id = bad_id
+    bad.asset_id = mia_id
+    bad.options.short_backing_asset = core_id
+    bad.options.force_settlement_delay_sec = 0
+    bad.options.maximum_force_settlement_volume = 2000
+    bad.options.force_settlement_offset_percent = offset
+    bad.options.extensions.force_settle_fee_percent = .Some(force_settle_fee)
+    let feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(20, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(1, mia_id),
+            quote: bitshares.protocol.Asset.new(1, core_id),
+        },
+        maintenance_collateral_ratio: 1750,
+        maximum_short_squeeze_ratio: 1100,
+    }
+    bad.median_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1750 }
+    bad.current_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: 1750 }
+    bad.current_maintenance_collateralization = bitshares.protocol.PriceFeed.maintenance_collateralization(feed)?
+    bad.current_initial_collateralization = bad.current_maintenance_collateralization
+    db.asset_bitasset.insert(bad_id, bad.clone())
+    (mia_id, bad_id)
+}
+
+fn add_call(
+    mut db: bitshares.chain.Database,
+    collateral: i64,
+    debt: i64
+) -> bitshares.protocol.ObjectId fails { bitshares.protocol.AssertionFailed } {
+    let mia_id = bitshares.protocol.asset_id(1)
+    let core_id = bitshares.protocol.asset_id(0)
+    let call = bitshares.chain.CallOrderObject {}
+    call.id = oid(300)
+    call.borrower = bitshares.protocol.account_id(1)
+    call.collateral = collateral
+    call.debt = debt
+    call.call_price = bitshares.protocol.Price.from_assets(
+        bitshares.protocol.Asset.new(collateral, core_id),
+        bitshares.protocol.Asset.new(debt, mia_id)
+    )?
+    let cid = call.id
+    db.call_orders.insert(cid, call)
+    cid
+}
+
+fn add_settle(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    owner: bitshares.protocol.ObjectId,
+    amount: i64,
+    date: u32
+) {
+    let fs = bitshares.chain.ForceSettlementObject {}
+    fs.id = oid(idnum)
+    fs.owner = owner
+    fs.balance = bitshares.protocol.Asset.new(amount, bitshares.protocol.asset_id(1))
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: date }
+    db.force_settlements.insert(fs.id, fs)
+}
+
+fn dynamic(db: bitshares.chain.Database, mia_id: bitshares.protocol.ObjectId) -> bitshares.chain.AssetDynamicDataObject {
+    db.require_dynamic(mia_id) ?? bitshares.chain.AssetDynamicDataObject {}
+}
+
+/// C++ `force_settle_fee_1_test`: 5% offset first, then the 3% BSIP-87 fee is
+/// rounded down on the remainder (95 * 3% = 2). The short loses only the
+/// post-offset collateral and the debt asset accumulates the 2 CORE fee.
+test "force settlement fee follows the settlement offset and accumulates" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, _bad_id) = setup_mia(mut db, now, 500, 300)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 10_000, 100_000)?
+    add_settle(mut db, 400, seller, 2000, now)
+    db.process_force_settlements()?
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 93
+    assert dynamic(db, mia_id).accumulated_collateral_fees == 2
+    let call = db.call_orders.lookup(oid(300)) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 98_000
+    let bad = db.asset_bitasset.lookup(_bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    let expected_collateral: i64 = 10_000 - 95
+    assert call.collateral == expected_collateral
+    assert bad.force_settled_volume == 2000
+}
+
+/// C++ `force_settle_fee_2_test`: fees from successive settlements accumulate,
+/// and a partial issuer claim leaves the remainder available to claim.
+test "force settlement fees accumulate across orders and are claimable" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    let now: u32 = 1_700_000_000
+    let (mia_id, _bad_id) = setup_mia(mut db, now, 500, 300)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 10_000, 100_000)?
+    add_settle(mut db, 400, seller, 2000, now)
+    add_settle(mut db, 401, seller, 1000, now)
+    db.process_force_settlements()?
+    // The two fees truncate independently: 95 * 3% = 2 and 48 * 3% = 1.
+    assert dynamic(db, mia_id).accumulated_collateral_fees == 3
+    // The offset price rounds down before applying the second fee; C++ uses
+    // the same integer price arithmetic, so the combined net payout is 139.
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 139
+
+    let partial = bitshares.protocol.AssetClaimFeesOperation {}
+    partial.issuer = bitshares.protocol.account_id(0)
+    partial.amount_to_claim = bitshares.protocol.Asset.new(1, bitshares.protocol.asset_id(0))
+    partial.claim_from_asset_id = .Some(mia_id)
+    let _ = db.apply_operation(.AssetClaimFees(partial.clone()))?
+    assert dynamic(db, mia_id).accumulated_collateral_fees == 2
+    assert db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 1
+
+    partial.amount_to_claim = bitshares.protocol.Asset.new(2, bitshares.protocol.asset_id(0))
+    let _ = db.apply_operation(.AssetClaimFees(partial))?
+    assert dynamic(db, mia_id).accumulated_collateral_fees == 0
+    assert db.get_balance(bitshares.protocol.account_id(0), bitshares.protocol.asset_id(0)).amount == 3
+}
+
+fn claim_fails(
+    mut db: bitshares.chain.Database,
+    mia_id: bitshares.protocol.ObjectId,
+    amount: i64,
+    asset_id: bitshares.protocol.ObjectId
+) -> bool {
+    let op = bitshares.protocol.AssetClaimFeesOperation {}
+    op.issuer = bitshares.protocol.account_id(0)
+    op.amount_to_claim = bitshares.protocol.Asset.new(amount, asset_id)
+    op.claim_from_asset_id = .Some(mia_id)
+    let failed = false
+    try {
+        let _ = db.apply_operation(.AssetClaimFees(op))?
+    } catch {
+        bitshares.chain.ChainError { .. } => { failed = true },
+        bitshares.protocol.AssertionFailed { .. } => { failed = true },
+        std.DivByZero { .. } => { failed = true },
+        std.Overflow { .. } => { failed = true },
+    }
+    failed
+}
+
+/// C++ `force_settle_fee_invalid_claims_test`: non-positive, excessive, and
+/// wrong-asset claims are rejected without changing the accumulated balance.
+test "force settlement claims reject invalid amounts and assets" {
+    let db = bitshares.chain.Database.new()
+    zero_fees(mut db)
+    let now: u32 = 1_700_000_000
+    let (mia_id, _bad_id) = setup_mia(mut db, now, 500, 300)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 10_000, 100_000)?
+    add_settle(mut db, 400, seller, 2000, now)
+    db.process_force_settlements()?
+    let core = bitshares.protocol.asset_id(0)
+    assert dynamic(db, mia_id).accumulated_collateral_fees == 2
+    assert claim_fails(mut db, mia_id, -1, core)
+    assert claim_fails(mut db, mia_id, 0, core)
+    assert claim_fails(mut db, mia_id, 3, core)
+    assert claim_fails(mut db, mia_id, 2, bitshares.protocol.asset_id(2))
+    assert dynamic(db, mia_id).accumulated_collateral_fees == 2
+    assert db.get_balance(bitshares.protocol.account_id(0), core).amount == 0
+}
+
+/// C++ `force_settle_fee_100_percent_test`: a 100% BSIP-87 fee consumes the
+/// complete post-offset collateral payout without charging the short's full debt.
+test "100 percent force settlement fee leaves no collateral payout" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (mia_id, _bad_id) = setup_mia(mut db, now, 500, 10_000)?
+    let seller = bitshares.protocol.account_id(2)
+    let _ = add_call(mut db, 10_000, 100_000)?
+    add_settle(mut db, 400, seller, 2000, now)
+    db.process_force_settlements()?
+    assert db.get_balance(seller, bitshares.protocol.asset_id(0)).amount == 0
+    // 100 CORE at 20 MIA/CORE less the 5% offset = 95 CORE.
+    assert dynamic(db, mia_id).accumulated_collateral_fees == 95
+    let call = db.call_orders.lookup(oid(300)) ?? bitshares.chain.CallOrderObject {}
+    assert call.debt == 98_000
+    let expected_collateral: i64 = 10_000 - 95
+    assert call.collateral == expected_collateral
+}

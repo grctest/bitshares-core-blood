@@ -1,0 +1,86 @@
+// Ported from C++ tests/network_broadcast_api_tests.cpp: callback waiters are
+// delivered once on inclusion, retained on duplicate pushes, and expired when
+// an applied block passes the transaction expiration.
+namespace tests.network_broadcast_api
+
+fn funded_db() -> bitshares.chain.Database fails { std.Overflow, bitshares.chain.ChainError } {
+    let db = bitshares.chain.Database.new()
+    db.adjust_balance(bitshares.protocol.account_id(0), bitshares.protocol.Asset.new(1_000_000, bitshares.protocol.asset_id(0)))?
+    db
+}
+
+fn valid_trx(expiration: u32) -> bitshares.protocol.SignedTransaction fails { std.DivByZero, std.Overflow, bitshares.protocol.AssertionFailed } {
+    let trx = bitshares.protocol.SignedTransaction {}
+    let op = bitshares.protocol.CustomOperation {}
+    op.payer = bitshares.protocol.account_id(0)
+    let schedule = bitshares.protocol.FeeSchedule.get_default()
+    let required = schedule.calculate_fee(.Custom(op.clone()))?
+    op.fee = bitshares.protocol.Asset.new(required.amount + 10_000, bitshares.protocol.asset_id(0))
+    trx.transaction.operations.push(.Custom(op))
+    trx.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: expiration }
+    trx
+}
+
+/// C++ `broadcast_transaction_with_callback_test` and duplicate callback test:
+/// both waiters are retained and confirmed exactly once.
+test "broadcast callback confirms duplicate waiters once" {
+    let db = funded_db()?
+    let api = bitshares.app.NetworkBroadcastApi { db: db.clone() }
+    let trx = valid_trx(100)?
+    api.broadcast_transaction_with_callback(1, trx.clone())?
+    let dup = try { let _ = api.broadcast_transaction_with_callback(2, trx.clone())?; false } catch {
+        bitshares.chain.ChainError { code, .. } => code == bitshares.chain.DUPLICATE_TRANSACTION,
+        bitshares.protocol.AssertionFailed { .. } => false,
+        std.DivByZero { .. } => false,
+        std.Overflow { .. } => false,
+    }
+    assert dup
+    assert api.pending_callback_count() == 2
+    let block = bitshares.protocol.SignedBlock {}
+    block.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 50 }
+    let processed = bitshares.protocol.ProcessedTransaction {}
+    processed.transaction = trx.transaction.clone()
+    processed.operation_results.push(bitshares.protocol.OperationResult.VoidResult)
+    block.transactions.push(processed)
+    api.on_applied_block(block.clone())
+    assert api.pending_callback_count() == 0
+    assert api.delivered_confirmations.len() == 1
+    assert api.delivered_confirmations[0].id == bitshares.protocol.Transaction.id(trx.transaction)
+    assert api.delivered_confirmations[0].trx.transaction.operations.len() == api.delivered_confirmations[0].trx.operation_results.len()
+    api.on_applied_block(block)
+    assert api.delivered_confirmations.len() == 1
+}
+
+/// C++ `broadcast_transaction_expired_callback_test`: expiry is driven by the
+/// applied block timestamp, and a rejected push must not leave a waiter behind.
+test "broadcast callbacks expire with the applied block timestamp" {
+    let db = funded_db()?
+    let api = bitshares.app.NetworkBroadcastApi { db: db.clone() }
+    let trx = valid_trx(20)?
+    api.broadcast_transaction_with_callback(9, trx.clone())?
+    assert api.pending_callback_count() == 1
+    let before = bitshares.protocol.SignedBlock {}
+    before.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 20 }
+    api.on_applied_block(before)
+    assert api.pending_callback_count() == 1
+    let after = bitshares.protocol.SignedBlock {}
+    after.header.header.timestamp = bitshares.protocol.TimePointSec { sec_since_epoch: 21 }
+    api.on_applied_block(after)
+    assert api.pending_callback_count() == 0
+    assert api.expired_callback_ids.len() == 1
+    assert api.expired_callback_ids[0] == 9
+
+    let bad = bitshares.protocol.SignedTransaction {}
+    let op = bitshares.protocol.CustomOperation {}
+    op.payer = bitshares.protocol.account_id(99)
+    bad.transaction.operations.push(.Custom(op))
+    bad.transaction.expiration = bitshares.protocol.TimePointSec { sec_since_epoch: 100 }
+    let rejected = try { let _ = api.broadcast_transaction_with_callback(10, bad)?; false } catch {
+        bitshares.chain.ChainError { .. } => true,
+        bitshares.protocol.AssertionFailed { .. } => true,
+        std.DivByZero { .. } => true,
+        std.Overflow { .. } => true,
+    }
+    assert rejected
+    assert api.pending_callback_count() == 0
+}

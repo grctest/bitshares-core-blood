@@ -1,0 +1,57 @@
+// Ported from C++ tests/serialization_tests.cpp: raw signed-transaction and
+// optional operation-extension serialization.
+namespace tests.serialization
+
+/// C++ `serialization_raw_test`: packing and unpacking a signed transaction
+/// preserves its digest.
+test "signed transaction raw roundtrip preserves digest" {
+    let t = bitshares.protocol.Transaction {}
+    let transfer = bitshares.protocol.TransferOperation {}
+    transfer.from = bitshares.protocol.account_id(1)
+    transfer.to = bitshares.protocol.account_id(2)
+    transfer.amount = bitshares.protocol.Asset.new(100, bitshares.protocol.asset_id(0))
+    t.operations.push(.Transfer(transfer))
+    let before = bitshares.protocol.Transaction.digest(t)
+    let bytes = bitshares.protocol.pack_signed_transaction_bytes(
+        bitshares.protocol.SignedTransaction { transaction: t.clone() }
+    )
+    let unpacked = bitshares.protocol.unpack_signed_transaction_bytes(bytes)?
+    assert unpacked.transaction.operations.len() == 1
+    let after = bitshares.protocol.Transaction.digest(unpacked.transaction)
+    assert after.bytes == before.bytes
+    assert bitshares.protocol.pack_signed_transaction_bytes(unpacked) == bytes
+}
+
+/// C++ `extension_serialization_test`: account-create extension variants keep
+/// their fields through raw serialization.
+test "account create buyback extension roundtrips" {
+    let op = bitshares.protocol.AccountCreateOperation {}
+    op.registrar = bitshares.protocol.account_id(1234)
+    op.name = "rex"
+    let bbo = bitshares.protocol.BuybackAccountOptions {}
+    bbo.asset_to_buy = bitshares.protocol.asset_id(1000)
+    bbo.asset_to_buy_issuer = bitshares.protocol.account_id(2000)
+    bbo.markets.push(bitshares.protocol.asset_id(0))
+    bbo.markets.push(bitshares.protocol.asset_id(777))
+    op.buyback_options = .Some(bbo)
+    let bytes = bitshares.protocol.pack_operation_bytes(.AccountCreate(op))
+    let decoded = bitshares.protocol.unpack_operation_bytes(bytes)?
+    match decoded {
+        .AccountCreate(o) => {
+            assert o.registrar.instance() == 1234
+            assert o.name == "rex"
+            match o.buyback_options {
+                .Some(bb) => {
+                    assert bb.asset_to_buy.instance() == 1000
+                    assert bb.asset_to_buy_issuer.instance() == 2000
+                    assert bb.markets.len() == 2
+                    if bb.markets[0].instance() == 0 { assert bb.markets[1].instance() == 777 }
+                    else { assert bb.markets[0].instance() == 777 && bb.markets[1].instance() == 0 }
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert bitshares.protocol.pack_operation_bytes(decoded) == bytes
+}

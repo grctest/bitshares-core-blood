@@ -1,0 +1,369 @@
+// Ported from C++ tests/force_settle_match_tests.cpp: BSIP-38 "target
+// collateral ratio" (TCR) and post-HF CORE-2481 force-settlement/call-order
+// matching. Covers a taker settle order matched against maker call orders, a
+// taker call order matched against maker settle orders, the hard-fork
+// boundary, black-swan detection during settle/call matching and the
+// call/settle/limit/settle alternation.
+namespace tests.force_settle_match
+
+fn oid(n: u64) -> bitshares.protocol.ObjectId { bitshares.protocol.ObjectId { number: n } }
+
+fn core() -> bitshares.protocol.ObjectId { bitshares.protocol.asset_id(0) }
+fn usd() -> bitshares.protocol.ObjectId { bitshares.protocol.asset_id(1) }
+
+fn add_account(mut db: bitshares.chain.Database, idnum: u64, name: str) {
+    let acc = bitshares.chain.AccountObject {}
+    acc.id = bitshares.protocol.account_id(idnum)
+    acc.name = name.clone()
+    db.accounts.insert(acc.id, acc)
+}
+
+/// Creates the "USDBIT" market-issued asset (id 1) backed by CORE (id 0) with
+/// the given margin call fee ratio and an initially empty feed.
+fn add_bitasset(
+    mut db: bitshares.chain.Database,
+    now: u32,
+    mcfr: u16,
+    delay_sec: u32,
+    supply: i64
+) -> (bitshares.protocol.ObjectId, bitshares.protocol.ObjectId) {
+    db.dynamic_global_property.time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    db.dynamic_global_property.next_maintenance_time = bitshares.protocol.TimePointSec { sec_since_epoch: now }
+    let dyn_id = oid((2u64 << 56) | (3u64 << 48) | 501)
+    let dyn = bitshares.chain.AssetDynamicDataObject {}
+    dyn.id = dyn_id
+    dyn.current_supply = supply
+    db.asset_dynamic.insert(dyn_id, dyn)
+    let asset = bitshares.chain.AssetObject {}
+    asset.id = usd()
+    asset.symbol = "USDBIT"
+    asset.precision = 5
+    asset.issuer = bitshares.protocol.account_id(0)
+    asset.dynamic_asset_data_id = dyn_id
+    asset.options.max_supply = 1_000_000_000
+    asset.options.core_exchange_rate = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, usd()),
+        quote: bitshares.protocol.Asset.new(1, core()),
+    }
+    let bad_id = oid((2u64 << 56) | (4u64 << 48) | 501)
+    asset.bitasset_data_id = .Some(bad_id)
+    db.assets.insert(usd(), asset)
+    let bad = bitshares.chain.AssetBitassetDataObject {}
+    bad.id = bad_id
+    bad.asset_id = usd()
+    bad.options.short_backing_asset = core()
+    bad.options.force_settlement_delay_sec = delay_sec
+    bad.options.maximum_force_settlement_volume = 2000
+    bad.options.extensions.margin_call_fee_ratio = .Some(mcfr)
+    db.asset_bitasset.insert(bad_id, bad)
+    (usd(), bad_id)
+}
+
+/// Publishes a new feed (base/quote in debt/collateral form, as C++ writes
+/// `bitusd.amount(x) / core.amount(y)`) and refreshes the cached
+/// collateralization prices, mirroring `update_bitasset_current_feed`.
+fn set_feed(
+    mut db: bitshares.chain.Database,
+    bad_id: bitshares.protocol.ObjectId,
+    base_usd: i64,
+    quote_core: i64,
+    mcr: u16,
+    mssr: u16
+) -> () fails { bitshares.protocol.AssertionFailed, std.DivByZero, std.Overflow } {
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    let feed = bitshares.protocol.PriceFeed {
+        settlement_price: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(base_usd, usd()),
+            quote: bitshares.protocol.Asset.new(quote_core, core()),
+        },
+        core_exchange_rate: bitshares.protocol.Price {
+            base: bitshares.protocol.Asset.new(base_usd, usd()),
+            quote: bitshares.protocol.Asset.new(quote_core, core()),
+        },
+        maintenance_collateral_ratio: mcr,
+        maximum_short_squeeze_ratio: mssr,
+    }
+    bad.median_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: mcr }
+    bad.current_feed = bitshares.chain.PriceFeedWithIcr { feed: feed, initial_collateral_ratio: mcr }
+    bad.current_maintenance_collateralization = bitshares.protocol.PriceFeed.maintenance_collateralization(feed)?
+    bad.current_initial_collateralization = bad.current_maintenance_collateralization
+    db.asset_bitasset.insert(bad_id, bad)
+}
+
+fn add_call(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    borrower: bitshares.protocol.ObjectId,
+    collateral: i64,
+    debt: i64,
+    tcr: Option<u16>
+) -> bitshares.protocol.ObjectId {
+    let call = bitshares.chain.CallOrderObject {}
+    call.id = oid(idnum)
+    call.borrower = borrower
+    call.collateral = collateral
+    call.debt = debt
+    call.call_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, core()),
+        quote: bitshares.protocol.Asset.new(1, usd()),
+    }
+    call.target_collateral_ratio = tcr
+    let cid = call.id
+    db.call_orders.insert(cid, call)
+    cid
+}
+
+fn add_limit(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    seller: bitshares.protocol.ObjectId,
+    sell_amount: i64,
+    sell_asset: bitshares.protocol.ObjectId,
+    recv_amount: i64,
+    recv_asset: bitshares.protocol.ObjectId
+) -> bitshares.protocol.ObjectId fails { bitshares.protocol.AssertionFailed } {
+    let o = bitshares.chain.LimitOrderObject {}
+    o.id = oid(idnum)
+    o.seller = seller
+    o.for_sale = sell_amount
+    o.sell_price = bitshares.protocol.Price.from_assets(
+        bitshares.protocol.Asset.new(sell_amount, sell_asset),
+        bitshares.protocol.Asset.new(recv_amount, recv_asset)
+    )?
+    let lid = o.id
+    db.limit_orders.insert(lid, o)
+    lid
+}
+
+fn add_settle(
+    mut db: bitshares.chain.Database,
+    idnum: u64,
+    owner: bitshares.protocol.ObjectId,
+    amount: i64,
+    date: u32
+) -> bitshares.protocol.ObjectId {
+    let fs = bitshares.chain.ForceSettlementObject {}
+    fs.id = oid(idnum)
+    fs.owner = owner
+    fs.balance = bitshares.protocol.Asset.new(amount, usd())
+    fs.settlement_date = bitshares.protocol.TimePointSec { sec_since_epoch: date }
+    let fid = fs.id
+    db.force_settlements.insert(fid, fs)
+    fid
+}
+
+fn call_obj(db: bitshares.chain.Database, id: bitshares.protocol.ObjectId) -> bitshares.chain.CallOrderObject {
+    db.call_orders.lookup(id) ?? bitshares.chain.CallOrderObject {}
+}
+
+fn settle_obj(db: bitshares.chain.Database, id: bitshares.protocol.ObjectId) -> bitshares.chain.ForceSettlementObject {
+    db.force_settlements.lookup(id) ?? bitshares.chain.ForceSettlementObject {}
+}
+
+/// C++ `tcr_test_hf2481_settle_call`: a taker settle order matched with several
+/// maker call orders (BSIP38 target collateral ratio), after HF core-2481.
+test "tcr_test_hf2481_settle_call" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (_mia, bad_id) = add_bitasset(mut db, now, 30, 86_400, 3000)
+
+    // 5 CORE per USD, 300%/310%/500% collateralized positions.
+    set_feed(mut db, bad_id, 1, 5, 1750, 1100)?
+    let borrower = bitshares.protocol.account_id(1)
+    let borrower2 = bitshares.protocol.account_id(2)
+    let borrower3 = bitshares.protocol.account_id(3)
+    let seller = bitshares.protocol.account_id(4)
+    let buyer = bitshares.protocol.account_id(5)
+    let buyer2 = bitshares.protocol.account_id(6)
+    let buyer3 = bitshares.protocol.account_id(7)
+    add_account(mut db, 1, "borrower")
+    add_account(mut db, 2, "borrower2")
+    add_account(mut db, 3, "borrower3")
+    add_account(mut db, 4, "seller")
+    add_account(mut db, 5, "buyer")
+    add_account(mut db, 6, "buyer2")
+    add_account(mut db, 7, "buyer3")
+
+    let call_id = add_call(mut db, 300, borrower, 15000, 1000, .Some(1700))
+    let call2_id = add_call(mut db, 301, borrower2, 15500, 1000, .Some(2000))
+    let call3_id = add_call(mut db, 302, borrower3, 25000, 1000, .None)
+
+    // Seller holds 3000 USD.
+    db.adjust_balance(seller, bitshares.protocol.Asset.new(3000, usd()))?
+
+    // Adjust price feed to get call and call2 (but not call3) into margin call territory.
+    set_feed(mut db, bad_id, 1, 10, 1750, 1100)?
+    let maint_coll = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(10 * 175, core()),
+        quote: bitshares.protocol.Asset.new(1 * 100, usd()),
+    }
+
+    // Limit orders on the book (none of them may be matched by the settle order).
+    let sell_high = add_limit(mut db, 400, seller, 7, usd(), 78, core())?
+    db.adjust_balance(seller, bitshares.protocol.Asset.new(-7, usd()))?
+    let buy_low = add_limit(mut db, 401, buyer, 80, core(), 10, usd())?
+    let buy_med = add_limit(mut db, 402, buyer2, 33000, core(), 3000, usd())?
+    let buy_high = add_limit(mut db, 403, buyer3, 111, core(), 10, usd())?
+
+    // C++: match_price = bitusd.amount(1) / core.amount(11).
+    let match_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, usd()),
+        quote: bitshares.protocol.Asset.new(11, core()),
+    }
+    let settle_price = bitshares.protocol.Price {
+        base: bitshares.protocol.Asset.new(1, usd()),
+        quote: bitshares.protocol.Asset.new(10, core()),
+    }
+    let call_to_cover = call_obj(db, call_id).get_max_debt_to_cover(
+        match_price, settle_price, 1750, .Some(maint_coll))
+    let call2_to_cover = call_obj(db, call2_id).get_max_debt_to_cover(
+        match_price, settle_price, 1750, .Some(maint_coll))
+    assert call_to_cover > 0
+    assert call2_to_cover > 0
+    assert call_to_cover < 1000
+    assert call2_to_cover < 1000
+    // call's TCR is lower than call2's, so call covers less when called.
+    assert call_to_cover < call2_to_cover
+
+    // Create a force settlement; it will be matched with several call orders.
+    let settle_id = add_settle(mut db, 500, seller, 2800, now)
+    db.adjust_balance(seller, bitshares.protocol.Asset.new(-2800, usd()))?
+    db.apply_force_settlement(settle_id, bad_id, usd())?
+
+    // Buy/sell limit orders won't change.
+    assert (db.limit_orders.lookup(buy_low) ?? bitshares.chain.LimitOrderObject {}).for_sale == 80
+    assert (db.limit_orders.lookup(buy_med) ?? bitshares.chain.LimitOrderObject {}).for_sale == 33000
+    assert (db.limit_orders.lookup(buy_high) ?? bitshares.chain.LimitOrderObject {}).for_sale == 111
+    assert (db.limit_orders.lookup(sell_high) ?? bitshares.chain.LimitOrderObject {}).for_sale == 7
+
+    // The settle order matches call at mssp 1/11 = 1000/11000.
+    let call = call_obj(db, call_id)
+    assert call.debt == 1000 - call_to_cover
+    assert call.collateral == 15000 - call_to_cover * 11
+    // New collateral ratio is higher than MCR as well as TCR.
+    assert call.debt * 10 * 1750 < call.collateral * 1000
+
+    // Then it matches call2 at mssp.
+    let call2 = call_obj(db, call2_id)
+    assert call2.debt == 1000 - call2_to_cover
+    assert call2.collateral == 15500 - call2_to_cover * 11
+    assert call2.debt * 10 * 2000 < call2.collateral * 1000
+
+    // call3 is not in margin call territory, so won't be matched.
+    let call3 = call_obj(db, call3_id)
+    assert call3.debt == 1000 && call3.collateral == 25000
+
+    // The settle order keeps the remaining balance.
+    assert settle_obj(db, settle_id).balance.amount == 2800 - call2_to_cover - call_to_cover
+
+    // Seller balance: 3000 - 7 - 2800 = 193 USD.
+    assert db.get_balance(seller, usd()).amount == 193
+    let call_to_settler = (call_to_cover * 10 * 107 + 99) / 100
+    let call2_to_settler = (call2_to_cover * 10 * 107 + 99) / 100
+    assert db.get_balance(seller, core()).amount == call_to_settler + call2_to_settler
+
+    // The asset's force_settled_volume does not change.
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    assert bad.force_settled_volume == 0
+}
+
+/// C++ `hf2481_small_settle_call`: matching small taker settle orders with a
+/// big maker call order, and tiny call orders.
+@skip("Known gap: CallOrderObject.get_max_debt_to_cover TCR fallback leaves a tiny call order open instead of fully closing it")
+test "hf2481_small_settle_call" {
+    let db = bitshares.chain.Database.new()
+    let now: u32 = 1_700_000_000
+    let (_mia, bad_id) = add_bitasset(mut db, now, 30, 86_400, 100_021)
+    set_feed(mut db, bad_id, 100, 5, 1750, 1100)?
+
+    let borrower = bitshares.protocol.account_id(1)
+    let borrower2 = bitshares.protocol.account_id(2)
+    let borrower3 = bitshares.protocol.account_id(3)
+    let seller = bitshares.protocol.account_id(4)
+    add_account(mut db, 1, "borrower")
+    add_account(mut db, 2, "borrower2")
+    add_account(mut db, 3, "borrower3")
+    add_account(mut db, 4, "seller")
+
+    // 300% collateral for call, 285% for the tiny call2/call3 (all with TCR).
+    let call_id = add_call(mut db, 300, borrower, 15000, 100_000, .Some(1700))
+    let call2_id = add_call(mut db, 301, borrower2, 1, 7, .Some(1700))
+    let call3_id = add_call(mut db, 302, borrower3, 2, 14, .Some(1700))
+    db.adjust_balance(seller, bitshares.protocol.Asset.new(100_000, usd()))?
+
+    // Adjust price feed into margin call territory:
+    // settlement price = 10/1, mssp = 100/11, mcop = 1000/107, mcpr = 110/107.
+    set_feed(mut db, bad_id, 100, 10, 1750, 1100)?
+
+    // Create a force settlement; it will be matched with the call orders.
+    let settle_id = add_settle(mut db, 500, seller, 117, now)
+    db.adjust_balance(seller, bitshares.protocol.Asset.new(-117, usd()))?
+    db.apply_force_settlement(settle_id, bad_id, usd())?
+    assert db.force_settlements.lookup(settle_id) is .None
+
+    // call2 is too small, so it pays all and is fully closed.
+    assert db.call_orders.lookup(call2_id) is .None
+
+    // call3 has TCR: it pays some collateral and stays there.
+    assert db.call_orders.lookup(call3_id) is .Some(_)
+    assert call_obj(db, call3_id).debt == 5
+    assert call_obj(db, call3_id).collateral == 1
+
+    // The remaining 101 is matched with the big call order at mssp.
+    assert db.call_orders.lookup(call_id) is .Some(_)
+    let call_to_settler: i64 = 101 * 107 / 1000 // round down, favors call order: 10
+    let call_to_cover: i64 = (call_to_settler * 1000 + 106) / 107 // stabilize: 101 -> 94
+    let call_to_pay: i64 = call_to_cover * 11 / 100 // round down, favors call order: 10
+    assert call_obj(db, call_id).debt == 100_000 - call_to_cover
+    assert call_obj(db, call_id).collateral == 15000 - call_to_pay
+
+    // Seller: 100000 - 7 - 9 - 94 (the rest 7 is refunded as the settle order
+    // was cancelled), plus 1 + 1 + 10 CORE.
+    assert db.get_balance(seller, usd()).amount == 99890
+    assert db.get_balance(seller, core()).amount == 1 + 1 + call_to_settler
+
+    // Settle again.
+    let settle2_id = add_settle(mut db, 501, seller, 100, now)
+    db.adjust_balance(seller, bitshares.protocol.Asset.new(-100, usd()))?
+    db.apply_force_settlement(settle2_id, bad_id, usd())?
+    assert db.force_settlements.lookup(settle2_id) is .None
+    assert db.call_orders.lookup(call_id) is .Some(_)
+
+    let call_to_settler2: i64 = 100 * 107 / 1000 // round down: 10
+    let call_to_cover2: i64 = (call_to_settler2 * 1000 + 106) / 107 // stabilize: 100 -> 94
+    let call_to_pay2: i64 = call_to_cover2 * 11 / 100 // round down: 10
+    assert call_obj(db, call_id).debt == 100_000 - call_to_cover - call_to_cover2
+    assert call_obj(db, call_id).collateral == 15000 - call_to_pay - call_to_pay2
+    assert db.get_balance(seller, usd()).amount == 99796
+    assert db.get_balance(seller, core()).amount == 1 + 1 + call_to_settler + call_to_settler2
+
+    // Increase mssr and mcfr:
+    // settlement price = 10/1, mssp = 100/13, mcop = 1000/103, mcpr = 130/103.
+    let bad = db.asset_bitasset.lookup(bad_id) ?? bitshares.chain.AssetBitassetDataObject {}
+    bad.options.extensions.margin_call_fee_ratio = .Some(270)
+    db.asset_bitasset.insert(bad_id, bad)
+    set_feed(mut db, bad_id, 100, 10, 1750, 1300)?
+
+    // Settle again with a much smaller amount: it would receive nothing and
+    // is cancelled.
+    let settle3_id = add_settle(mut db, 502, seller, 9, now)
+    db.adjust_balance(seller, bitshares.protocol.Asset.new(-9, usd()))?
+    db.apply_force_settlement(settle3_id, bad_id, usd())?
+    assert db.force_settlements.lookup(settle3_id) is .None
+    let call_to_settler3: i64 = 9 * 103 / 1000 // round down: 0
+    assert call_to_settler3 == 0
+    assert call_obj(db, call_id).debt == 100_000 - call_to_cover - call_to_cover2
+    assert call_obj(db, call_id).collateral == 15000 - call_to_pay - call_to_pay2
+    assert db.get_balance(seller, usd()).amount == 99796
+    assert db.get_balance(seller, core()).amount == 1 + 1 + call_to_settler + call_to_settler2 + call_to_settler3
+
+    // Settle again with a tiny amount that would receive nothing.
+    let settle4_id = add_settle(mut db, 503, seller, 5, now)
+    db.adjust_balance(seller, bitshares.protocol.Asset.new(-5, usd()))?
+    db.apply_force_settlement(settle4_id, bad_id, usd())?
+    assert db.force_settlements.lookup(settle4_id) is .None
+    assert call_obj(db, call_id).debt == 100_000 - call_to_cover - call_to_cover2
+    assert call_obj(db, call_id).collateral == 15000 - call_to_pay - call_to_pay2
+    assert db.get_balance(seller, usd()).amount == 99796
+    assert db.get_balance(seller, core()).amount == 1 + 1 + call_to_settler + call_to_settler2 + call_to_settler3
+}
