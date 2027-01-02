@@ -269,7 +269,6 @@ test "tcr_test_hf2481_settle_call" {
 
 /// C++ `hf2481_small_settle_call`: matching small taker settle orders with a
 /// big maker call order, and tiny call orders.
-@skip("Known gap: CallOrderObject.get_max_debt_to_cover TCR fallback leaves a tiny call order open instead of fully closing it")
 test "hf2481_small_settle_call" {
     let db = bitshares.chain.Database.new()
     let now: u32 = 1_700_000_000

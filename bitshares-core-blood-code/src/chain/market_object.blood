@@ -125,6 +125,18 @@ fn gmdtc_to_cover_for(o: CallOrderObject, to_pay: i64, match_price: bitshares.pr
     } catch { _ => o.debt }
 }
 
+fn gmdtc_to_pay_floor_for(o: CallOrderObject, to_cover: i64, match_price: bitshares.protocol.Price) -> i64 {
+    // asset( to_cover, debt_type() ) * match_price (round down)
+    try {
+        bitshares.protocol.Price.mul_asset(match_price,
+            bitshares.protocol.Asset { amount: to_cover, asset_id: o.debt_type() })?.amount
+    } catch {
+        bitshares.protocol.AssertionFailed { .. } => o.collateral,
+        std.DivByZero { .. } => o.collateral,
+        std.Overflow { .. } => o.collateral,
+    }
+}
+
 /// Maximum quantity of debt to cover to satisfy target_collateral_ratio.
 /// Ported from C++ `call_order_object::get_max_debt_to_cover` (market_object.cpp).
 pub fn CallOrderObject.get_max_debt_to_cover(
@@ -196,7 +208,7 @@ pub fn CallOrderObject.get_max_debt_to_cover(
 
     // stabilize: to_pay = to_cover * match_price; to_cover = to_pay * match_price;
     //             to_pay = to_cover.multiply_and_round_up(match_price)
-    let mut_to_pay = gmdtc_to_cover_for(o, mut_to_cover, match_price)
+    let mut_to_pay = gmdtc_to_pay_floor_for(o, mut_to_cover, match_price)
     mut_to_cover = gmdtc_to_cover_for(o, mut_to_pay, match_price)
     mut_to_pay = gmdtc_to_pay_for(o, mut_to_cover, match_price)
 
@@ -323,7 +335,7 @@ pub fn CallOrderObject.get_max_debt_to_cover(
         if gmdtc_result_is_good(o, mut_to_cover, mut_to_pay, tcr, feed_price, after_hf, target_collateralization) {
             return mut_to_cover
         }
-        let nd3 = mut_d1 + mut_d2
+        let nd3 = mut_d2 + mut_d3
         mut_d1 = mut_d2
         mut_d2 = mut_d3
         mut_d3 = nd3

@@ -214,7 +214,7 @@ Still missing (C++ `tests/tests/*`): `api_limit_tests`, `app_util_tests`, `asset
 `asset_tests`, `authority_tests`, `basic_tests`, `bitasset_tests`, `block_tests`,
 `bsip48_75_tests`, `call_order_tests`,
 `confidential_tests`, `custom_authority_tests`, `custom_operations`,
-`database_api_tests`, `database_tests`, `force_settle_match_tests`, `grouped_orders_api_tests`, `history_api_tests`, `htlc_tests`,
+`database_api_tests`, `database_tests`, `grouped_orders_api_tests`, `history_api_tests`, `htlc_tests`,
 `login_api_tests`, `margin_call_fee_tests`,
 `market_fee_sharing_tests`, `market_rounding_tests`, `market_tests`,
 `operation_tests`, `operation_tests2`,
@@ -225,7 +225,7 @@ tests, `generate-empty-blocks` tests.
 
 Ported since the last handover: `api_limit_tests`, `asset_tests`/`asset_api_tests`,
 `app_util_tests`, `basic_tests`, `bsip85_tests`, `bsip86_tests`, `call_order_tests`,
-`database_tests`, `force_settle_fee_tests`, `grouped_orders_api_tests`,
+`database_tests`, `force_settle_fee_tests`, `force_settle_match_tests`, `grouped_orders_api_tests`,
 `login_api_tests`, `network_broadcast_api_tests`, `serialization_tests`, `settle_tests`
 (`tests/settle_tests.blood`, 8 tests: cancel-due-to-gs / no-feed / zero-amount /
 100%-percent-offset, settlement vs least-collateralized short, max volume cap,

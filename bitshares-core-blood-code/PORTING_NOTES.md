@@ -900,3 +900,18 @@ Full suite after this batch: **262 passed, 2 skipped, 0 failed** (`blood check .
   VM step cap. The blind-wallet rewrite was rolled back after a broken partial
   edit; wallet-blind parity remains outstanding.
 - Full suite: **334 passed, 10 skipped, 0 failed** (was 330).
+
+### get_max_debt_to_cover TCR parity fixes (force_settle_match full green)
+
+- Fixed two C++ translation bugs in `CallOrderObject.get_max_debt_to_cover`
+  (`src/chain/market_object.blood`):
+  - the stabilization step computed `to_pay = asset(to_cover, debt_type()) * match_price`
+    (round down) using the collateral->debt floor helper; added
+    `gmdtc_to_pay_floor_for` for the correct debt->collateral round-down conversion.
+  - the forward search after the binary search advanced its Fibonacci step using
+    `d1 + d2` instead of the C++ `for`-increment `d2 + d3`, repeating/delaying the
+    step sequence.
+- `tests/force_settle_match_tests.blood` `hf2481_small_settle_call` is no longer
+  `@skip`ped and passes under the VM lane (tiny TCR call order now keeps debt 5 /
+  collateral 1 instead of being fully closed).
+- Full suite: **335 passed, 9 skipped, 0 failed** (was 334 passed, 10 skipped).
